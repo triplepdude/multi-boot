@@ -10,7 +10,7 @@
 #   2. It must get on the internet, including over WiFi.
 #   3. It must look like a finished piece of software.
 #
-# Everything else is the provisioning tooling `lodestone` shells out to, and the
+# Everything else is the provisioning tooling `oubliette` shells out to, and the
 # minimum needed to boot.
 
 @base
@@ -25,7 +25,7 @@ systemd-sysv
 dbus
 # Chooses the C.UTF-8 locale rather than shipping every locale, which is ~200 MB.
 locales
-# `lodestone` reads /proc and /sys; busybox's versions of some tools are not enough.
+# `oubliette` reads /proc and /sys; busybox's versions of some tools are not enough.
 util-linux
 coreutils
 # Looking at what went wrong, on the machine it went wrong on.
@@ -79,8 +79,8 @@ ca-certificates
 systemd-resolved
 
 @tools
-# The tools `lodestone` runs. Each is a hard requirement of provisioning, not a
-# convenience: see lode-sys, where every one of them is wrapped.
+# The tools `oubliette` runs. Each is a hard requirement of provisioning, not a
+# convenience: see oubliette-sys, where every one of them is wrapped.
 cryptsetup-bin
 gdisk
 parted

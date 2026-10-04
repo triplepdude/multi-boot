@@ -1,0 +1,18 @@
+[package]
+name = "oubliette-iso"
+description = "ISO9660 probing and boot-recipe detection for untrusted disk images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+oubliette-manifest = { path = "../oubliette-manifest", version = "0.1.0" }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

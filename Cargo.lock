@@ -292,37 +292,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
-name = "lode-boot"
+name = "memchr"
+version = "2.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "once_cell_polyfill"
+version = "1.70.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "oubliette-boot"
 version = "0.1.0"
 dependencies = [
- "lode-manifest",
+ "oubliette-manifest",
  "thiserror",
 ]
 
 [[package]]
-name = "lode-catalog"
+name = "oubliette-catalog"
 version = "0.1.0"
 dependencies = [
- "lode-layout",
- "lode-manifest",
+ "oubliette-layout",
+ "oubliette-manifest",
  "serde",
  "thiserror",
  "toml",
 ]
 
 [[package]]
-name = "lode-cli"
+name = "oubliette-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "hex",
- "lode-boot",
- "lode-iso",
- "lode-layout",
- "lode-manifest",
- "lode-sys",
- "lode-unlock",
- "lode-vault",
+ "oubliette-boot",
+ "oubliette-iso",
+ "oubliette-layout",
+ "oubliette-manifest",
+ "oubliette-sys",
+ "oubliette-unlock",
+ "oubliette-vault",
  "rand_core",
  "sha2",
  "thiserror",
@@ -330,17 +342,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "lode-installer"
+name = "oubliette-installer"
 version = "0.1.0"
 dependencies = [
  "hex",
- "lode-catalog",
- "lode-cli",
- "lode-iso",
- "lode-layout",
- "lode-manifest",
- "lode-sys",
- "lode-vault",
+ "oubliette-catalog",
+ "oubliette-cli",
+ "oubliette-iso",
+ "oubliette-layout",
+ "oubliette-manifest",
+ "oubliette-sys",
+ "oubliette-vault",
  "rand_core",
  "serde",
  "serde_json",
@@ -351,54 +363,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "lode-iso"
+name = "oubliette-iso"
 version = "0.1.0"
 dependencies = [
  "hex",
- "lode-manifest",
+ "oubliette-manifest",
  "sha2",
  "thiserror",
 ]
 
 [[package]]
-name = "lode-layout"
+name = "oubliette-layout"
 version = "0.1.0"
 dependencies = [
- "lode-vault",
+ "oubliette-vault",
  "thiserror",
 ]
 
 [[package]]
-name = "lode-manifest"
+name = "oubliette-manifest"
 version = "0.1.0"
 dependencies = [
  "hex",
- "lode-layout",
- "lode-vault",
+ "oubliette-layout",
+ "oubliette-vault",
  "serde",
  "thiserror",
  "toml",
 ]
 
 [[package]]
-name = "lode-sys"
+name = "oubliette-sys"
 version = "0.1.0"
 dependencies = [
- "lode-layout",
- "lode-vault",
+ "oubliette-layout",
+ "oubliette-vault",
  "thiserror",
 ]
 
 [[package]]
-name = "lode-unlock"
+name = "oubliette-unlock"
 version = "0.1.0"
 dependencies = [
- "lode-vault",
+ "oubliette-vault",
  "zeroize",
 ]
 
 [[package]]
-name = "lode-vault"
+name = "oubliette-vault"
 version = "0.1.0"
 dependencies = [
  "argon2",
@@ -410,18 +422,6 @@ dependencies = [
  "thiserror",
  "zeroize",
 ]
-
-[[package]]
-name = "memchr"
-version = "2.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "once_cell_polyfill"
-version = "1.70.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "password-hash"

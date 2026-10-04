@@ -38,7 +38,7 @@ offset 16384:  53 4b 55 4c ba be    "SKUL\xba\xbe"   secondary header
 
 Both are plaintext at fixed offsets. A region holding N raw detached headers can
 therefore be counted with `grep`, which means raw multi-header regions provide **zero**
-secrecy about how many containers exist. `lode_vault::find_luks_magic` is this
+secrecy about how many containers exist. `oubliette_vault::find_luks_magic` is this
 adversary's tool, kept in the library so our own tests can run it against our own
 output.
 
@@ -93,7 +93,7 @@ The expensive step runs exactly once per attempt, however many slots exist:
 
 ```
 master_key = Argon2id(passphrase, vault_salt, m, t, p)[..32]              once
-slot_key_i = HKDF-SHA256(ikm = master_key, info = "lodestone:vault:slot" ‖ LE32(i))
+slot_key_i = HKDF-SHA256(ikm = master_key, info = "oubliette:vault:slot" ‖ LE32(i))
 ```
 
 One shared salt rather than one per slot, which is the structure Shufflecake (Catena et
@@ -204,7 +204,7 @@ The kernel enforces the bound, and the header then records `offset: 0, length: (
 device)` — **no location information at all**. That is strictly better than the
 `--offset` approach it replaced: a harder bound and less metadata.
 
-As defence in depth the extent is also sealed into the slot beside its header, because
+As defense in depth the extent is also sealed into the slot beside its header, because
 `cryptsetup --test-passphrase` reads only the header and never the data device. A
 passphrase that opens a header says nothing about which ciphertext that header is for.
 Nothing in LUKS2 prevents a mismatch, so we prevent it.
@@ -256,7 +256,7 @@ count-deniability to mean anything, provisioning overwrites the **entire** persi
 partition with CSPRNG output, slack included.
 
 This is the slow step: a full write pass, which on USB 2 is tens of minutes for a large
-stick. `lodestone plan` states the estimate up front, because a silent half-hour looks
+stick. `oubliette plan` states the estimate up front, because a silent half-hour looks
 like a hang. `--no-random-fill` exists and prints, every time, that the stick's
 count-deniability does not hold.
 
@@ -269,7 +269,7 @@ property is free, but only if the fill comes first.
 ## Two manifests, kept apart by construction
 
 A single manifest describing the stick, written to the stick, would undo the vault. A
-readable file saying `name = "real", slot = 5, role = "duress"` hands over a labelled map
+readable file saying `name = "real", slot = 5, role = "duress"` hands over a labeled map
 of exactly what the vault hides, with no passphrase required — worse than the plaintext
 token we already rejected, because it names the slots.
 
@@ -277,12 +277,12 @@ token we already rejected, because it names the slots.
   assignments, roles. This is what makes a stick reproducible.
 - **`PublicManifest`** goes on the stick and carries only what is already observable
   without it — the vault salt and KDF parameters, which are required to attempt an
-  unlock at all; the geometry, which is in the partition table; and the ISO catalogue,
+  unlock at all; the geometry, which is in the partition table; and the ISO catalog,
   whose files are sitting right there.
 
 `Recipe::public_manifest` is the only path between them and copies each field
 explicitly, so a newly added private field has nowhere to leak to. A test asserts it
-against the serialised bytes, including that no container *size* appears — sizes alone
+against the serialized bytes, including that no container *size* appears — sizes alone
 would reveal how persistence is divided.
 
 Publishing `vault_slots` is deliberate: it states capacity, which a 16 MiB region of
@@ -290,7 +290,7 @@ random bytes already implies, and says nothing about occupancy.
 
 ## Everything privileged goes through one trait
 
-`lode_sys::Runner` has two implementations: `Live` executes, `DryRun` records. That buys
+`oubliette_sys::Runner` has two implementations: `Live` executes, `DryRun` records. That buys
 a dry run which is the same code with the side effects removed rather than a second
 implementation left to drift, and it makes "did we pass `--sizelimit`?" a unit test
 instead of something discovered by losing a container.
@@ -301,7 +301,7 @@ argument — the mistake is unrepresentable rather than discouraged — and `Sec
 
 Decrypted headers must exist as files, because `cryptsetup --header` takes a path. They
 go to `/run` or `/dev/shm`, 0600, zeroed before unlink, and the tool says so plainly when
-it has had to fall back to disk. On a journalling disk filesystem the scrub is not
+it has had to fall back to disk. On a journaling disk filesystem the scrub is not
 reliable, and the honest fix is to not be there.
 
 ## What testing found that reasoning did not
@@ -324,7 +324,7 @@ Recorded because it is the argument for the integration tests existing at all.
   test was wrong: `cryptsetup` reads only the header. That is why the extent is sealed
   beside it.
 - **A scratch tag of `..` escaped the scratch directory.** Namespacing scratch dirs
-  needed a tag sanitiser; allowing `.` for ordinary names let `..` through a character
+  needed a tag sanitizer; allowing `.` for ordinary names let `..` through a character
   filter untouched. `.` is now excluded outright, removing the class of problem rather
   than special-casing its two spellings.
 
@@ -339,13 +339,13 @@ they were code is worse than no document.
 - **FIDO2 enrollment does not exist.** The design calls for it — a token's unlock key
   mixes in no host identifier, so unlike a TPM it does not bind the stick to one
   machine — but nothing is implemented.
-- **The catalogue is not authenticated.** `Catalogue::signature` is declared and
+- **The catalog is not authenticated.** `Catalog::signature` is declared and
   nothing verifies it. A per-entry SHA-256 stops a tampered *image*; only a signature
-  stops a tampered *catalogue* pointing at an attacker's image whose hash matches what
-  the catalogue claims. Until that exists, a catalogue is exactly as trustworthy as
+  stops a tampered *catalog* pointing at an attacker's image whose hash matches what
+  the catalog claims. Until that exists, a catalog is exactly as trustworthy as
   where it came from, and nothing in the interface may imply otherwise. This is the
   largest open gap in the project.
-- **`lodestone status` cannot read its manifest off a stick**, because that needs
+- **`oubliette status` cannot read its manifest off a stick**, because that needs
   mounting exFAT and the command-line tool deliberately mounts nothing. The graphical
   installer has no such constraint — it runs from an image whose kernel reads exFAT —
   which is why copying images onto the payload is automatic there and manual here.

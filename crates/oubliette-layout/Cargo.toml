@@ -1,0 +1,16 @@
+[package]
+name = "oubliette-layout"
+description = "Partition and container layout planner for a multi-boot encrypted stick"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+oubliette-vault = { path = "../oubliette-vault", version = "0.1.0" }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

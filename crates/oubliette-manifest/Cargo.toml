@@ -1,0 +1,20 @@
+[package]
+name = "oubliette-manifest"
+description = "Declarative stick definition, split into a private build recipe and a public on-stick manifest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+oubliette-vault = { path = "../oubliette-vault", version = "0.1.0" }
+oubliette-layout = { path = "../oubliette-layout", version = "0.1.0" }
+serde = { workspace = true }
+toml = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

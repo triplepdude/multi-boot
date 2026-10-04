@@ -1,0 +1,22 @@
+[package]
+name = "oubliette-vault"
+description = "Encrypted LUKS2 detached-header vault: fixed-size, uniformly random, count-deniable slots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+argon2 = { workspace = true }
+chacha20 = { version = "0.9", default-features = false }
+hkdf = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+rand_core = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

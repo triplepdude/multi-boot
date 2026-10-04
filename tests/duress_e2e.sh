@@ -7,17 +7,17 @@
 # unit test passed. Only driving the real helper against a real stick showed it.
 #
 # Needs root (loop devices, sgdisk) and the provisioning tools. Skips otherwise unless
-# LODE_REQUIRE_E2E=1.
+# OUBLIETTE_REQUIRE_E2E=1.
 
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-LODESTONE="${LODESTONE:-$ROOT/target/debug/lodestone}"
-UNLOCK="${UNLOCK:-$ROOT/target/x86_64-unknown-linux-musl/initramfs/lode-unlock}"
+OUBLIETTE="${OUBLIETTE:-$ROOT/target/debug/oubliette}"
+UNLOCK="${UNLOCK:-$ROOT/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock}"
 
 require() {
-    if [ "${LODE_REQUIRE_E2E:-}" = "1" ]; then
-        echo "FAIL: LODE_REQUIRE_E2E=1 but $1" >&2
+    if [ "${OUBLIETTE_REQUIRE_E2E:-}" = "1" ]; then
+        echo "FAIL: OUBLIETTE_REQUIRE_E2E=1 but $1" >&2
         exit 1
     fi
     echo "skipping: $1" >&2
@@ -28,8 +28,8 @@ require() {
 for t in losetup sgdisk mkfs.vfat mkfs.exfat cryptsetup blkid grub-mkimage mcopy mtype; do
     command -v "$t" >/dev/null 2>&1 || require "$t is not installed"
 done
-[ -x "$LODESTONE" ] || require "$LODESTONE is not built (cargo build -p lode-cli)"
-[ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p lode-unlock --profile initramfs --target x86_64-unknown-linux-musl)"
+[ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
+[ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl)"
 
 WORK=$(mktemp -d)
 LOOP=""
@@ -94,17 +94,17 @@ printf 'work-passphrase\ncover-passphrase\npanic-passphrase\n' > "$WORK/pw.txt"
 
 truncate -s $((1024 * MIB)) "$WORK/stick.img"
 LOOP=$(losetup -fP --show "$WORK/stick.img")
-"$LODESTONE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \
+"$OUBLIETTE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \
     --passphrase-file "$WORK/pw.txt" > "$WORK/provision.log" 2>&1 ||
     { cat "$WORK/provision.log" >&2; fail "provisioning failed"; }
 ok "provisioned a stick with three containers"
 
-MTOOLS_SKIP_CHECK=1 mtype -i "${LOOP}p1" ::/EFI/lodestone/boot.conf > "$WORK/boot.conf" 2>/dev/null ||
+MTOOLS_SKIP_CHECK=1 mtype -i "${LOOP}p1" ::/EFI/oubliette/boot.conf > "$WORK/boot.conf" 2>/dev/null ||
     fail "boot.conf was not installed on the ESP"
 [ -s "$WORK/boot.conf" ] || fail "boot.conf is empty"
 ok "boot.conf was installed on the ESP for the initramfs hooks"
 
-UUID=$(grep '^LODE_PAYLOAD_UUID=' "$WORK/boot.conf" | cut -d= -f2)
+UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$WORK/boot.conf" | cut -d= -f2)
 [ -n "$UUID" ] || fail "boot.conf has no payload UUID"
 # The helper finds the stick through /dev/disk/by-uuid, which udev does not populate
 # for a loop device here, so stand the link up ourselves.

@@ -9,13 +9,13 @@ env:
   CARGO_TERM_COLOR: always
   # Fail rather than skip. The suites that need cryptsetup and loop devices are the
   # ones that catch real bugs, and a silent skip in CI is worse than no CI: it reports
-  # green while testing nothing. Both tests honour these flags.
-  LODE_REQUIRE_CRYPTSETUP: "1"
-  LODE_REQUIRE_E2E: "1"
-  LODE_REQUIRE_XORRISO: "1"
-  LODE_REQUIRE_GRUB: "1"
-  LODE_REQUIRE_QEMU: "1"
-  LODE_REQUIRE_IMAGE: "1"
+  # green while testing nothing. Both tests honor these flags.
+  OUBLIETTE_REQUIRE_CRYPTSETUP: "1"
+  OUBLIETTE_REQUIRE_E2E: "1"
+  OUBLIETTE_REQUIRE_XORRISO: "1"
+  OUBLIETTE_REQUIRE_GRUB: "1"
+  OUBLIETTE_REQUIRE_QEMU: "1"
+  OUBLIETTE_REQUIRE_IMAGE: "1"
 
 jobs:
   check:
@@ -48,8 +48,8 @@ jobs:
             grub-common grub2-common grub-efi-amd64-bin mtools \
             qemu-system-x86 ovmf
       - name: record tool versions
-        # Behaviour differs between cryptsetup releases, and the geometry constants in
-        # lode-vault were measured against a specific one. If a future version changes
+        # Behavior differs between cryptsetup releases, and the geometry constants in
+        # oubliette-vault were measured against a specific one. If a future version changes
         # them, this is where to look first.
         run: |
           cryptsetup --version
@@ -59,20 +59,20 @@ jobs:
           grub-mkimage --version
           mcopy --version 2>&1 | head -1 || true
       - name: validate generated GRUB configs with GRUB's own parser
-        run: cargo test -p lode-boot --test grub_syntax
+        run: cargo test -p oubliette-boot --test grub_syntax
       - name: probe real ISO images
-        run: cargo test -p lode-iso --test real_images
+        run: cargo test -p oubliette-iso --test real_images
       - name: cryptsetup interop
-        run: cargo test -p lode-vault --test cryptsetup_interop
+        run: cargo test -p oubliette-vault --test cryptsetup_interop
       - name: end to end on a loop device
         # Needs root for losetup and sgdisk.
-        run: sudo -E env "PATH=$PATH" cargo test -p lode-cli --test end_to_end -- --test-threads=1
+        run: sudo -E env "PATH=$PATH" cargo test -p oubliette-cli --test end_to_end -- --test-threads=1
       - name: build the static initramfs helper
         run: |
           rustup target add x86_64-unknown-linux-musl
-          cargo build -p lode-cli
-          cargo build -p lode-unlock --profile initramfs --target x86_64-unknown-linux-musl
-          ls -l target/x86_64-unknown-linux-musl/initramfs/lode-unlock
+          cargo build -p oubliette-cli
+          cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
+          ls -l target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock
       - name: the whole duress chain, through the static helper
         run: sudo -E env "PATH=$PATH" ./tests/duress_e2e.sh
       - name: boot a provisioned stick under UEFI firmware
@@ -112,9 +112,9 @@ jobs:
         # Printed so a failure in the boot test can be read against the package set,
         # and so a surprising addition is visible in the log.
         run: |
-          echo "packages: $(wc -l < out/lodestone-installer.packages)"
+          echo "packages: $(wc -l < out/oubliette-installer.packages)"
           echo "--- non-free ---"
-          awk -F'\t' '$3 ~ /non-free/ {print $1"="$2}' out/lodestone-installer.packages
+          awk -F'\t' '$3 ~ /non-free/ {print $1"="$2}' out/oubliette-installer.packages
           ls -l out/
       - name: boot it under UEFI firmware
         run: sudo -E env "PATH=$PATH" ./tests/image_boot.sh
@@ -123,11 +123,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: installer-image
-          # The ISO itself is ~650 MB, which is more than an artefact should carry on
+          # The ISO itself is ~650 MB, which is more than an artifact should carry on
           # every run. The manifest and the logs are what a failure needs.
           path: |
-            out/lodestone-installer.packages
-            out/lodestone-installer.iso.sha256
+            out/oubliette-installer.packages
+            out/oubliette-installer.iso.sha256
           if-no-files-found: warn
 
   docs:
@@ -149,7 +149,7 @@ jobs:
           # Let shellcheck read each file's shebang rather than forcing a dialect:
           # the dracut module-setup is bash (dracut sources it with bash and provides
           # bash-only helpers) while the initramfs hooks must be POSIX sh.
-          found=$(find boot scripts image tests -type f \( -name '*.sh' -o -name 'lode-askpass' -o -path '*/usr/local/bin/*' \) 2>/dev/null || true)
+          found=$(find boot scripts image tests -type f \( -name '*.sh' -o -name 'oubliette-askpass' -o -path '*/usr/local/bin/*' \) 2>/dev/null || true)
           if [ -n "$found" ]; then
             echo "$found"
             # shellcheck disable=SC2086
@@ -160,7 +160,7 @@ jobs:
       - name: shellcheck the test harness
         run: shellcheck tests/askpass_hook.sh
       - name: the duress hook behaves, against a stubbed helper
-        run: ./tests/askpass_hook.sh boot/initramfs/lode-askpass
+        run: ./tests/askpass_hook.sh boot/initramfs/oubliette-askpass
 
   supply-chain:
     name: dependency policy
@@ -175,13 +175,13 @@ jobs:
           command: check
       - name: no prebuilt binaries in tree
         # A release that ships binaries the user cannot reproduce from source is not
-        # auditable, whatever its licence says. The policy is enforced here rather
+        # auditable, whatever its license says. The policy is enforced here rather
         # than merely stated in a document.
         run: |
           set -euo pipefail
           hits=$(git ls-files | grep -Ei '\.(efi|exe|dll|so|a|o|bin|img|iso|ko)$' || true)
           if [ -n "$hits" ]; then
-            echo "prebuilt binary artefacts committed to the tree:"
+            echo "prebuilt binary artifacts committed to the tree:"
             echo "$hits"
             exit 1
           fi

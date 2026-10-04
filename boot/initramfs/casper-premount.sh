@@ -1,11 +1,11 @@
 #!/bin/sh
-# casper premount hook: installed as /scripts/casper-premount/05lodestone.
+# casper premount hook: installed as /scripts/casper-premount/05oubliette.
 #
 # casper needs no patching for encrypted persistence, which is the useful discovery
 # here. find_cow_device() in scripts/casper-helpers checks /dev/disk/by-label/<label>
 # FIRST and accepts any block device found there, and setup_overlay() only requires
 # `[ -b "$cowprobe" ]`. So all that is needed is for the unlocked container's
-# filesystem -- labelled `writable` -- to exist as a block device before casper looks.
+# filesystem -- labeled `writable` -- to exist as a block device before casper looks.
 # Nothing about casper's persistence logic changes.
 #
 # Must run before casper's own setup_overlay, hence the 05 prefix.
@@ -26,7 +26,7 @@
 # Anything installing this hook into an existing initramfs must therefore rewrite
 # ORDER as well, prepending:
 #
-#     /scripts/casper-premount/05lodestone "$@"
+#     /scripts/casper-premount/05oubliette "$@"
 #     [ -e /conf/param.conf ] && . /conf/param.conf
 #
 # and it must do so by reading the ORDER already in the target image rather than from
@@ -48,25 +48,25 @@ prereqs)
     ;;
 esac
 
-[ -f /etc/lodestone/boot.conf ] || exit 0
-. /etc/lodestone/boot.conf
+[ -f /etc/oubliette/boot.conf ] || exit 0
+. /etc/oubliette/boot.conf
 
-LODE_UNLOCK="/usr/lib/lodestone/lode-unlock"
-[ -x "$LODE_UNLOCK" ] || exit 0
+OUBLIETTE_UNLOCK="/usr/lib/oubliette/oubliette-unlock"
+[ -x "$OUBLIETTE_UNLOCK" ] || exit 0
 
-: "${LODE_MAPPER:=lodestone}"
+: "${OUBLIETTE_MAPPER:=oubliette}"
 
 # casper only reaches here when `persistent` was asked for.
 if ! grep -qw persistent /proc/cmdline; then
     exit 0
 fi
 
-if [ -b "/dev/mapper/$LODE_MAPPER" ]; then
+if [ -b "/dev/mapper/$OUBLIETTE_MAPPER" ]; then
     exit 0
 fi
 
-"$LODE_UNLOCK" --config /etc/lodestone/boot.conf --open --mapper "$LODE_MAPPER" || {
-    echo "lodestone: persistence not unlocked; this session will not be saved" >&2
+"$OUBLIETTE_UNLOCK" --config /etc/oubliette/boot.conf --open --mapper "$OUBLIETTE_MAPPER" || {
+    echo "oubliette: persistence not unlocked; this session will not be saved" >&2
     exit 0
 }
 

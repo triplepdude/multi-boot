@@ -13,7 +13,7 @@
 # Run 2 -- what the booted system does, with the kernel and initramfs taken out of
 # the image and an extra kernel argument added:
 #   4. the installer's server answers on loopback
-#   5. the API serves the catalogue
+#   5. the API serves the catalog
 #   6. a request without the per-run token, and one from a foreign origin, are refused
 #   7. disk enumeration blocks the live medium and offers the blank disk
 #   8. device firmware is present, NetworkManager is up, a DRM device exists
@@ -26,23 +26,23 @@
 # modifies the image.
 #
 # Needs root, qemu-system-x86_64, OVMF and a built image. Skips otherwise unless
-# LODE_REQUIRE_IMAGE=1.
+# OUBLIETTE_REQUIRE_IMAGE=1.
 
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-ISO="${LODE_IMAGE:-$ROOT/out/lodestone-installer.iso}"
+ISO="${OUBLIETTE_IMAGE:-$ROOT/out/oubliette-installer.iso}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 # The image decompresses a large squashfs and runs a browser. 2 GiB is the point below
 # which failures stop being about the image and start being about memory.
-MEMORY="${LODE_IMAGE_MEMORY:-2048}"
-BOOT_TIMEOUT="${LODE_IMAGE_BOOT_TIMEOUT:-180}"
-PROBE_TIMEOUT="${LODE_IMAGE_PROBE_TIMEOUT:-420}"
+MEMORY="${OUBLIETTE_IMAGE_MEMORY:-2048}"
+BOOT_TIMEOUT="${OUBLIETTE_IMAGE_BOOT_TIMEOUT:-180}"
+PROBE_TIMEOUT="${OUBLIETTE_IMAGE_PROBE_TIMEOUT:-420}"
 
 require() {
-    if [ "${LODE_REQUIRE_IMAGE:-}" = "1" ]; then
-        echo "FAIL: LODE_REQUIRE_IMAGE=1 but $1" >&2
+    if [ "${OUBLIETTE_REQUIRE_IMAGE:-}" = "1" ]; then
+        echo "FAIL: OUBLIETTE_REQUIRE_IMAGE=1 but $1" >&2
         exit 1
     fi
     echo "skipping: $1" >&2
@@ -136,7 +136,7 @@ run_qemu "$BOOT_TIMEOUT"
 saw "GNU GRUB" || fail "the firmware never loaded BOOTX64.EFI from the appended ESP"
 ok "the firmware loaded BOOTX64.EFI from the ESP appended to the image"
 
-saw "Install with lodestone" || fail "GRUB did not load the generated menu"
+saw "Install with oubliette" || fail "GRUB did not load the generated menu"
 ok "GRUB loaded the generated menu"
 
 # GRUB must have handed over rather than dropped to its own prompt. The menu boots
@@ -152,9 +152,9 @@ ok "GRUB executed the entry without dropping to a prompt"
 # a misplaced key in one of our units is silently inert. That is how StartLimitBurst
 # in [Service] went unnoticed: the restart limit it was meant to impose simply did not
 # exist. Any such warning naming a file of ours fails the run.
-if console | grep -E "Unknown key|Unknown lvalue|Failed to parse" | grep -q "lode-"; then
+if console | grep -E "Unknown key|Unknown lvalue|Failed to parse" | grep -q "oubliette-"; then
     echo "FAIL: systemd rejected part of one of our unit files:" >&2
-    console | grep -E "Unknown key|Unknown lvalue|Failed to parse" | grep "lode-" >&2
+    console | grep -E "Unknown key|Unknown lvalue|Failed to parse" | grep "oubliette-" >&2
     exit 1
 fi
 ok "systemd accepted every setting in our unit files"
@@ -166,7 +166,7 @@ fi
 # ============================================================ run 2: the booted system
 
 # The kernel and initramfs come out of the image under test, so run 2 is still testing
-# the built artefact rather than a separately assembled one.
+# the built artifact rather than a separately assembled one.
 echo
 echo "run 2: asking the booted system questions"
 if [ "$(sha256sum "$ISO" | cut -d' ' -f1)" != "$ISO_BEFORE" ]; then
@@ -195,7 +195,7 @@ SHIPPED=$(sed -n 's|^[[:space:]]*linux[[:space:]]\+/live/vmlinuz[[:space:]]\+||p
 ok "using the image's own command line: $SHIPPED"
 
 # The checks that have to run inside the image are a unit in the image:
-# lode-selftest.service, gated on `lode.selftest` on the kernel command line and
+# oubliette-selftest.service, gated on `oubliette.selftest` on the kernel command line and
 # inert without it. That is a feature rather than a test hook -- someone whose screen
 # stayed black can boot with it and get the facts that decide why -- and it avoids
 # three failure modes that `systemd.run=` has, each of which cost a run here:
@@ -212,19 +212,19 @@ ok "using the image's own command line: $SHIPPED"
 # the serial port this script reads. The shipped line names tty0 last, which is right
 # for a screen.
 APPEND="$(printf '%s' "$SHIPPED" | sed 's/\bquiet\b//; s/\bsplash\b//')"
-APPEND="$APPEND lode.selftest=1 plymouth.enable=0 console=ttyS0,115200"
+APPEND="$APPEND oubliette.selftest=1 plymouth.enable=0 console=ttyS0,115200"
 
 run_qemu "$PROBE_TIMEOUT" \
     -kernel "$WORK/vmlinuz" \
     -initrd "$WORK/initrd.img" \
     -append "$APPEND"
 
-saw "lode-selftest" || fail "lode-selftest.service never ran"
+saw "oubliette-selftest" || fail "oubliette-selftest.service never ran"
 
-exp() { console | sed -n "s/^.*lode-selftest $1: \\(.*\\)\$/\\1/p" | tail -1; }
+exp() { console | sed -n "s/^.*oubliette-selftest $1: \\(.*\\)\$/\\1/p" | tail -1; }
 
-saw "lode-selftest done: ok" || fail "the self-test started but did not finish"
-ok "lode-selftest.service ran to completion inside the booted image"
+saw "oubliette-selftest done: ok" || fail "the self-test started but did not finish"
+ok "oubliette-selftest.service ran to completion inside the booted image"
 
 [ "$(exp server)" = "200" ] || fail "the installer server answered '$(exp server)', not 200"
 ok "the installer's server answers on loopback"
@@ -241,9 +241,9 @@ ok "an API request without the token is refused"
     fail "an /api request from a foreign origin got $(exp foreign-origin), not 403"
 ok "an API request from a foreign origin is refused even with the token"
 
-cat_count=$(exp catalogue)
-[ "${cat_count:-0}" -ge 1 ] || fail "the catalogue API returned '$cat_count' entries"
-ok "the catalogue API serves $cat_count operating systems"
+cat_count=$(exp catalog)
+[ "${cat_count:-0}" -ge 1 ] || fail "the catalog API returned '$cat_count' entries"
+ok "the catalog API serves $cat_count operating systems"
 
 disks=$(exp disks)
 case "$disks" in
@@ -264,9 +264,9 @@ ok "device firmware is present ($fw entries under /lib/firmware)"
 [ "$(exp network-manager)" = "active" ] || fail "NetworkManager is '$(exp network-manager)'"
 ok "NetworkManager is running"
 
-case "$(exp lodestone)" in
-    *lodestone*) ok "the lodestone binary runs: $(exp lodestone)" ;;
-    *)           fail "lodestone did not run: $(exp lodestone)" ;;
+case "$(exp oubliette)" in
+    *oubliette*) ok "the oubliette binary runs: $(exp oubliette)" ;;
+    *)           fail "oubliette did not run: $(exp oubliette)" ;;
 esac
 
 # A login prompt on the serial port would be a passwordless root shell reachable

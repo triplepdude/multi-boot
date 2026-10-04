@@ -3,12 +3,12 @@
 A multi-boot USB tool with encrypted, multi-container persistence, a duress
 passphrase, and portability of one encrypted workload across many x86_64 machines.
 
-The working name for the tool is **lodestone**. It is a placeholder; the crate prefix
-`lode-` and the binary name are the only places it appears.
+The working name for the tool is **oubliette**. It is a placeholder; the crate prefix
+`oubliette-` and the binary name are the only places it appears.
 
 > **Status: early, but it builds a bootable stick and has a graphical installer.**
 >
-> `lodestone provision` writes a GPT, a FAT32 ESP and an exFAT payload partition,
+> `oubliette provision` writes a GPT, a FAT32 ESP and an exFAT payload partition,
 > fills the persistence region with CSPRNG output, creates LUKS2 containers and seals
 > their headers into a count-deniable vault — then builds GRUB from source with
 > `grub-mkimage` and installs it with a generated menu that boots unmodified ISO
@@ -70,7 +70,7 @@ each is checked by a test.
 `grep`, so it offers no secrecy about how many containers exist.
 
 **Token metadata is plaintext.** `cryptsetup token export --header H` returns the token
-JSON with no passphrase at all. Duress policy stored in a token would be a labelled map
+JSON with no passphrase at all. Duress policy stored in a token would be a labeled map
 of which passphrase does what, readable by anyone holding the stick.
 
 **Every keyslot unwraps the same volume key.** Two passphrases on one container cannot
@@ -103,7 +103,7 @@ not have opened this" requires having already opened it.
 Containers are bounded by a size-limited loop device, not by LUKS2. `luksFormat`
 rejects both `--size` and `--device-size`, so a detached header's data segment is always
 "whole device"; a container given only an offset would map to the end of the partition
-and overwrite its neighbour. `losetup --offset --sizelimit` makes the kernel enforce the
+and overwrite its neighbor. `losetup --offset --sizelimit` makes the kernel enforce the
 bound, and leaves the header recording offset 0 with no length — so it carries no clue
 about where the container lives.
 
@@ -127,7 +127,7 @@ afterwards.
 destroys key material, not ciphertext; it is useless against an adversary who imaged the
 stick first; and on USB flash the overwrite may not destroy the old physical blocks at
 all, because the flash translation layer is free to retain them and there is no portable
-way to compel an erase. In some jurisdictions triggering it is itself an offence.
+way to compel an erase. In some jurisdictions triggering it is itself an offense.
 
 ## How the booting works
 
@@ -176,16 +176,16 @@ still missing — reproducible builds above all.
 
 | crate | what it does |
 |---|---|
-| `lode-vault` | the count-deniable header vault. No primitives implemented here; RustCrypto only |
-| `lode-layout` | pure partition and container layout planning, no side effects |
-| `lode-manifest` | the private recipe and the reduced public manifest, kept apart by construction |
-| `lode-sys` | typed, recordable wrappers around `cryptsetup`, `sgdisk`, `losetup`, `mkfs` |
-| `lode-cli` | the `lodestone` binary |
-| `lode-iso` | ISO9660 probing and boot-recipe detection, written as an untrusted-input parser |
-| `lode-boot` | generates the GRUB menu; every config validated by `grub-script-check` |
-| `lode-unlock` | the static helper that runs inside a distro's initramfs, 505 KiB |
-| `lode-catalog` | the installer's planner: OS catalogue, per-OS encryption, space arithmetic |
-| `lode-installer` | the graphical installer: a loopback web UI over the planner and provisioner |
+| `oubliette-vault` | the count-deniable header vault. No primitives implemented here; RustCrypto only |
+| `oubliette-layout` | pure partition and container layout planning, no side effects |
+| `oubliette-manifest` | the private recipe and the reduced public manifest, kept apart by construction |
+| `oubliette-sys` | typed, recordable wrappers around `cryptsetup`, `sgdisk`, `losetup`, `mkfs` |
+| `oubliette-cli` | the `oubliette` binary |
+| `oubliette-iso` | ISO9660 probing and boot-recipe detection, written as an untrusted-input parser |
+| `oubliette-boot` | generates the GRUB menu; every config validated by `grub-script-check` |
+| `oubliette-unlock` | the static helper that runs inside a distro's initramfs, 505 KiB |
+| `oubliette-catalog` | the installer's planner: OS catalog, per-OS encryption, space arithmetic |
+| `oubliette-installer` | the graphical installer: a loopback web UI over the planner and provisioner |
 
 `image/` builds the bootable installer image. `boot/` holds the initramfs hooks that
 run inside a booted distribution. `tests/` holds the harnesses that need root.
@@ -196,6 +196,6 @@ does not protect, [ARCHITECTURE](docs/ARCHITECTURE.md) and
 [BOOT-CHAIN](docs/BOOT-CHAIN.md) for how, [OPENNESS](docs/OPENNESS.md) for what is
 auditable.
 
-## Licence
+## License
 
 Apache-2.0. See [LICENSE](LICENSE).

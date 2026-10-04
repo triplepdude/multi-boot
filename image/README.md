@@ -54,11 +54,11 @@ Around a gigabyte, and most of it is firmware. Two ways to make it smaller:
 ```sh
 # No non-free firmware. Expect no WiFi and no display on most GPUs made after
 # about 2015 -- which is to say, expect it not to work on a laptop.
-sudo LODE_FREE_FIRMWARE_ONLY=1 ./build.sh
+sudo OUBLIETTE_FREE_FIRMWARE_ONLY=1 ./build.sh
 
 # No graphical stack. The server still runs; reach it over an SSH port-forward,
 # or use the command-line tool. About 400 MB smaller.
-sudo LODE_SKIP_GROUPS=ui ./build.sh
+sudo OUBLIETTE_SKIP_GROUPS=ui ./build.sh
 ```
 
 ## The one place this is not free software
@@ -73,19 +73,19 @@ on laptops. Three things keep it from being quiet about it:
 - Every build prints the non-free packages it included, with versions, at the end.
 - The full package list is written next to the image as `*.packages`, so an image can
   be audited without unpacking it.
-- `LODE_FREE_FIRMWARE_ONLY=1` omits the lot, and warns about what will stop working.
+- `OUBLIETTE_FREE_FIRMWARE_ONLY=1` omits the lot, and warns about what will stop working.
 
 ## Build options
 
 | variable | default | what it does |
 |---|---|---|
-| `LODE_SUITE` | `trixie` | Debian suite |
-| `LODE_MIRROR` | `deb.debian.org` | archive to build from; point at snapshot.debian.org to pin versions |
-| `LODE_KEYRING` | *(auto)* | archive keyring; see below |
-| `LODE_FREE_FIRMWARE_ONLY` | `0` | omit non-free firmware |
-| `LODE_SKIP_GROUPS` | *(none)* | comma-separated groups from `packages.list` to leave out |
-| `LODE_COMPRESSION` | `zstd` | squashfs compressor |
-| `LODE_KEEP_WORK` | `0` | keep the chroot and staging tree for inspection |
+| `OUBLIETTE_SUITE` | `trixie` | Debian suite |
+| `OUBLIETTE_MIRROR` | `deb.debian.org` | archive to build from; point at snapshot.debian.org to pin versions |
+| `OUBLIETTE_KEYRING` | *(auto)* | archive keyring; see below |
+| `OUBLIETTE_FREE_FIRMWARE_ONLY` | `0` | omit non-free firmware |
+| `OUBLIETTE_SKIP_GROUPS` | *(none)* | comma-separated groups from `packages.list` to leave out |
+| `OUBLIETTE_COMPRESSION` | `zstd` | squashfs compressor |
+| `OUBLIETTE_KEEP_WORK` | `0` | keep the chroot and staging tree for inspection |
 | `SOURCE_DATE_EPOCH` | last commit | timestamp baked into the squashfs and ISO |
 
 ### Archive keys
@@ -99,14 +99,14 @@ When that happens the script fetches Debian's archive keys from
 `build.sh`. The pinning is the part that matters: TLS alone would mean trusting
 whatever that host served, whereas the fingerprints are in the repository where a
 change to them is a reviewable diff. A key that is not on the list is fatal, not a
-warning. Pass `LODE_KEYRING=/path/to/keyring.gpg` to supply your own instead.
+warning. Pass `OUBLIETTE_KEYRING=/path/to/keyring.gpg` to supply your own instead.
 
 ## Reproducibility
 
-`SOURCE_DATE_EPOCH` is honoured by `mksquashfs` and `xorriso`, and defaults to the
+`SOURCE_DATE_EPOCH` is honored by `mksquashfs` and `xorriso`, and defaults to the
 last commit's timestamp, so two builds from the same commit with the same package
 versions produce the same image. Pinning the package versions themselves needs
-`LODE_MIRROR` pointed at a snapshot.debian.org timestamp.
+`OUBLIETTE_MIRROR` pointed at a snapshot.debian.org timestamp.
 
 Byte-for-byte reproducibility is **not** claimed yet;
 [docs/OPENNESS.md](../docs/OPENNESS.md) records what is and is not true today.
@@ -114,7 +114,7 @@ Byte-for-byte reproducibility is **not** claimed yet;
 ## Nothing prebuilt
 
 `BOOTX64.EFI` is compiled during the build from the modules in `grub-efi-amd64-bin`.
-The `lodestone`, `lode-installer` and `lode-unlock` binaries are compiled from this
+The `oubliette`, `oubliette-installer` and `oubliette-unlock` binaries are compiled from this
 repository, statically against musl so they do not depend on the build host's glibc
 being older than the image's. Nothing in `image/` is a committed binary, and CI fails
 the build if one appears.
@@ -135,7 +135,7 @@ than by someone standing at the machine. Output goes out; nothing comes in.
 
 ## The self-test
 
-`lode-selftest.service` is gated on `lode.selftest` on the kernel command line and is
+`oubliette-selftest.service` is gated on `oubliette.selftest` on the kernel command line and is
 inert without it. Asked for, it prints whether the server answered, whether the two
 API refusals work, how many firmware directories are present, whether NetworkManager
 is up, which network interfaces exist, and whether there is a DRM device — the facts
@@ -143,7 +143,7 @@ that decide why the installer did not appear, on the console, without needing a
 working browser to read a journal.
 
 It exists for the person holding the machine. `tests/image_boot.sh` also greps it,
-which is why each line is a fixed `lode-selftest <name>: <value>` rather than prose:
+which is why each line is a fixed `oubliette-selftest <name>: <value>` rather than prose:
 one format, parsed in one place.
 
 ## Testing it

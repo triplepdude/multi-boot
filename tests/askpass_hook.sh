@@ -1,9 +1,9 @@
 #!/bin/sh
-# Exercise boot/initramfs/lode-askpass against a stubbed helper.
+# Exercise boot/initramfs/oubliette-askpass against a stubbed helper.
 #
 # The hook is the piece that runs in someone's initramfs at a border crossing, so its
-# behaviour is worth testing rather than reasoning about. A stub helper stands in for
-# lode-unlock so the logic can be driven without a vault.
+# behavior is worth testing rather than reasoning about. A stub helper stands in for
+# oubliette-unlock so the logic can be driven without a vault.
 #
 # Properties checked:
 #   1. The passphrase typed is always emitted unchanged, whatever the role.
@@ -15,7 +15,7 @@
 
 set -eu
 
-HOOK="${1:?usage: askpass_hook.sh <path to lode-askpass>}"
+HOOK="${1:?usage: askpass_hook.sh <path to oubliette-askpass>}"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -29,10 +29,10 @@ ok() {
     echo "ok - $1"
 }
 
-# A stub lode-unlock. Prints the role from ROLE_FOR_STUB, records how it was called.
+# A stub oubliette-unlock. Prints the role from ROLE_FOR_STUB, records how it was called.
 make_stub() {
-    mkdir -p "$WORK/usr/lib/lodestone"
-    cat > "$WORK/usr/lib/lodestone/lode-unlock" <<'STUB'
+    mkdir -p "$WORK/usr/lib/oubliette"
+    cat > "$WORK/usr/lib/oubliette/oubliette-unlock" <<'STUB'
 #!/bin/sh
 echo "ARGV: $*" >> "$STUB_LOG"
 cat >> "$STUB_STDIN"
@@ -44,9 +44,9 @@ for a in "$@"; do
 done
 printf '%s' "${ROLE_FOR_STUB:-}"
 STUB
-    chmod +x "$WORK/usr/lib/lodestone/lode-unlock"
-    mkdir -p "$WORK/etc/lodestone"
-    echo 'LODE_PAYLOAD_UUID=1A2B-3C4D' > "$WORK/etc/lodestone/boot.conf"
+    chmod +x "$WORK/usr/lib/oubliette/oubliette-unlock"
+    mkdir -p "$WORK/etc/oubliette"
+    echo 'OUBLIETTE_PAYLOAD_UUID=1A2B-3C4D' > "$WORK/etc/oubliette/boot.conf"
 }
 
 # Run the hook with paths redirected into the work dir.
@@ -54,8 +54,8 @@ run_hook() {
     _role="$1"
     _pass="$2"
     sed \
-        -e "s|^LODE_UNLOCK=.*|LODE_UNLOCK=\"$WORK/usr/lib/lodestone/lode-unlock\"|" \
-        -e "s|^LODE_CONF=.*|LODE_CONF=\"$WORK/etc/lodestone/boot.conf\"|" \
+        -e "s|^OUBLIETTE_UNLOCK=.*|OUBLIETTE_UNLOCK=\"$WORK/usr/lib/oubliette/oubliette-unlock\"|" \
+        -e "s|^OUBLIETTE_CONF=.*|OUBLIETTE_CONF=\"$WORK/etc/oubliette/boot.conf\"|" \
         -e "s|^DIVERTED_ASKPASS=.*|DIVERTED_ASKPASS=\"$WORK/real-askpass\"|" \
         "$HOOK" > "$WORK/hook"
     chmod +x "$WORK/hook"
@@ -95,18 +95,18 @@ grep -q "secret-sauce" "$WORK/stdin" || fail "passphrase did not reach the helpe
 ok "the passphrase reaches the helper on stdin and never in argv"
 
 # 4: a missing helper must not break a legitimate unlock.
-mv "$WORK/usr/lib/lodestone/lode-unlock" "$WORK/helper-moved-aside"
+mv "$WORK/usr/lib/oubliette/oubliette-unlock" "$WORK/helper-moved-aside"
 out=$(run_hook normal "still works")
 [ "$out" = "still works" ] || fail "a missing helper broke the unlock: '$out'"
 ok "a missing helper does not break a legitimate unlock"
-mv "$WORK/helper-moved-aside" "$WORK/usr/lib/lodestone/lode-unlock"
+mv "$WORK/helper-moved-aside" "$WORK/usr/lib/oubliette/oubliette-unlock"
 
 # 4b: and so must a missing config.
-mv "$WORK/etc/lodestone/boot.conf" "$WORK/conf-moved-aside"
+mv "$WORK/etc/oubliette/boot.conf" "$WORK/conf-moved-aside"
 out=$(run_hook normal "also works")
 [ "$out" = "also works" ] || fail "a missing config broke the unlock: '$out'"
 ok "a missing config does not break a legitimate unlock"
-mv "$WORK/conf-moved-aside" "$WORK/etc/lodestone/boot.conf"
+mv "$WORK/conf-moved-aside" "$WORK/etc/oubliette/boot.conf"
 
 # A no-match (empty role) behaves like normal.
 out=$(run_hook "" "wrong one")

@@ -19,18 +19,18 @@
 # The test ISO carries a stub kernel, so booting past step 5 is not expected; the chain
 # up to and including sourcing the distro's own config is what is being verified.
 #
-# Needs root, qemu-system-x86_64 and OVMF. Skips otherwise unless LODE_REQUIRE_QEMU=1.
+# Needs root, qemu-system-x86_64 and OVMF. Skips otherwise unless OUBLIETTE_REQUIRE_QEMU=1.
 
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-LODESTONE="${LODESTONE:-$ROOT/target/debug/lodestone}"
+OUBLIETTE="${OUBLIETTE:-$ROOT/target/debug/oubliette}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 
 require() {
-    if [ "${LODE_REQUIRE_QEMU:-}" = "1" ]; then
-        echo "FAIL: LODE_REQUIRE_QEMU=1 but $1" >&2
+    if [ "${OUBLIETTE_REQUIRE_QEMU:-}" = "1" ]; then
+        echo "FAIL: OUBLIETTE_REQUIRE_QEMU=1 but $1" >&2
         exit 1
     fi
     echo "skipping: $1" >&2
@@ -44,7 +44,7 @@ for t in qemu-system-x86_64 losetup sgdisk mkfs.vfat mkfs.exfat cryptsetup blkid
 done
 [ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
 [ -r "$OVMF_VARS" ] || require "$OVMF_VARS is not readable (install ovmf)"
-[ -x "$LODESTONE" ] || require "$LODESTONE is not built (cargo build -p lode-cli)"
+[ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
 
 WORK=$(mktemp -d)
 LOOP=""
@@ -78,13 +78,13 @@ echo stub > "$WORK/tree/casper/vmlinuz"
 echo stub > "$WORK/tree/casper/initrd"
 echo stub > "$WORK/tree/casper/filesystem.squashfs"
 cat > "$WORK/tree/boot/grub/loopback.cfg" <<'CFG'
-menuentry "LODESTONE-LOOPBACK-REACHED" {
+menuentry "OUBLIETTE-LOOPBACK-REACHED" {
     linux /casper/vmlinuz iso-scan/filename=${iso_path} --- quiet
     initrd /casper/initrd
 }
 CFG
 dd if=/dev/zero of="$WORK/tree/EFI/BOOT/BOOTX64.EFI" bs=1k count=32 status=none
-xorriso -as mkisofs -quiet -V "Lodestone Test Image" -o "$WORK/test.iso" "$WORK/tree" 2>/dev/null ||
+xorriso -as mkisofs -quiet -V "Oubliette Test Image" -o "$WORK/test.iso" "$WORK/tree" 2>/dev/null ||
     fail "could not build the test ISO"
 ok "built a casper-shaped test ISO carrying its own loopback.cfg"
 
@@ -112,17 +112,17 @@ role = "normal"
 EOF
 printf 'work-passphrase\n' > "$WORK/pw.txt"
 
-"$LODESTONE" catalog-add --recipe "$WORK/recipe.toml" --iso "$WORK/test.iso" \
+"$OUBLIETTE" catalog-add --recipe "$WORK/recipe.toml" --iso "$WORK/test.iso" \
     --name test.iso > "$WORK/catalog.log" 2>&1 ||
     { cat "$WORK/catalog.log" >&2; fail "catalog-add failed"; }
 grep -q "Casper" "$WORK/catalog.log" || fail "the image was not identified as casper"
 grep -q "own loopback:   true" "$WORK/catalog.log" ||
     fail "its own loopback.cfg was not detected"
-ok "catalogued the image as casper with its own loopback.cfg"
+ok "cataloged the image as casper with its own loopback.cfg"
 
 truncate -s $((1024 * MIB)) "$WORK/stick.img"
 LOOP=$(losetup -fP --show "$WORK/stick.img")
-"$LODESTONE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \
+"$OUBLIETTE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \
     --passphrase-file "$WORK/pw.txt" > "$WORK/provision.log" 2>&1 ||
     { cat "$WORK/provision.log" >&2; fail "provisioning failed"; }
 ok "provisioned the stick"
@@ -136,13 +136,13 @@ done
 [ -b "${LOOP}p2" ] || fail "the payload partition node never appeared"
 
 # The payload is exFAT and mtools cannot write exFAT, which is the open gap that stops
-# `lodestone` copying images itself. For this test, reformat it as FAT32 so the image
+# `oubliette` copying images itself. For this test, reformat it as FAT32 so the image
 # can be placed, then reinstall the boot chain so grub.cfg carries the new UUID.
-mkfs.vfat -F32 -n LODE-DATA "${LOOP}p2" >/dev/null 2>&1 || fail "could not format the payload"
+mkfs.vfat -F32 -n OUBL-DATA "${LOOP}p2" >/dev/null 2>&1 || fail "could not format the payload"
 MTOOLS_SKIP_CHECK=1 mmd -i "${LOOP}p2" ::/isos 2>/dev/null || true
 MTOOLS_SKIP_CHECK=1 mcopy -o -i "${LOOP}p2" "$WORK/test.iso" ::/isos/test.iso 2>/dev/null ||
     fail "could not copy the image onto the payload"
-"$LODESTONE" boot-install --recipe "$WORK/recipe.toml" --device "$LOOP" \
+"$OUBLIETTE" boot-install --recipe "$WORK/recipe.toml" --device "$LOOP" \
     > "$WORK/bootinstall.log" 2>&1 ||
     { cat "$WORK/bootinstall.log" >&2; fail "boot-install failed"; }
 ok "placed the image and reinstalled the boot chain"
@@ -166,7 +166,7 @@ grep -q "GNU GRUB" "$WORK/console.txt" ||
     fail "GRUB never started: the firmware did not load /EFI/BOOT/BOOTX64.EFI"
 ok "the firmware loaded BOOTX64.EFI and GRUB started"
 
-grep -q "Lodestone Test Image" "$WORK/console.txt" ||
+grep -q "Oubliette Test Image" "$WORK/console.txt" ||
     fail "our generated menu entry did not appear, so grub.cfg was not found or not parsed"
 ok "GRUB loaded our generated menu"
 
@@ -178,7 +178,7 @@ if grep -q "not found" "$WORK/console.txt"; then
 fi
 ok "GRUB located the payload partition by filesystem UUID and found the image"
 
-grep -q "LODESTONE-LOOPBACK-REACHED" "$WORK/console.txt" ||
+grep -q "OUBLIETTE-LOOPBACK-REACHED" "$WORK/console.txt" ||
     fail "the ISO's own loopback.cfg was never sourced: the loopback hand-off failed"
 ok "GRUB loopback-mounted the unmodified ISO and sourced its own loopback.cfg"
 

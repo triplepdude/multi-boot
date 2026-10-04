@@ -24,18 +24,18 @@
 #
 # ## Reproducibility
 #
-# SOURCE_DATE_EPOCH is honoured by mksquashfs and xorriso, and set from the last git
+# SOURCE_DATE_EPOCH is honored by mksquashfs and xorriso, and set from the last git
 # commit when not supplied. That makes the image deterministic given the same package
 # versions; pinning the packages themselves needs snapshot.debian.org, which
-# LODE_MIRROR can be pointed at. Full byte-for-byte reproducibility is not claimed —
+# OUBLIETTE_MIRROR can be pointed at. Full byte-for-byte reproducibility is not claimed —
 # see docs/OPENNESS.md for what is and is not true today.
 #
 # ## Usage
 #
-#   sudo ./image/build.sh                       # build out/lodestone-installer.iso
-#   sudo LODE_FREE_FIRMWARE_ONLY=1 ./image/build.sh    # omit non-free firmware
-#   sudo LODE_SKIP_GROUPS=ui ./image/build.sh   # no graphical stack, ~400 MB smaller
-#   sudo LODE_MIRROR=http://snapshot.debian.org/archive/debian/20261001T000000Z \
+#   sudo ./image/build.sh                       # build out/oubliette-installer.iso
+#   sudo OUBLIETTE_FREE_FIRMWARE_ONLY=1 ./image/build.sh    # omit non-free firmware
+#   sudo OUBLIETTE_SKIP_GROUPS=ui ./image/build.sh   # no graphical stack, ~400 MB smaller
+#   sudo OUBLIETTE_MIRROR=http://snapshot.debian.org/archive/debian/20261001T000000Z \
 #        ./image/build.sh                       # pin to an archive snapshot
 
 set -euo pipefail
@@ -45,25 +45,25 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 
-: "${LODE_SUITE:=trixie}"
-: "${LODE_MIRROR:=http://deb.debian.org/debian}"
-: "${LODE_OUT:=$REPO/out}"
-: "${LODE_WORK:=$LODE_OUT/work}"
-: "${LODE_NAME:=lodestone-installer}"
+: "${OUBLIETTE_SUITE:=trixie}"
+: "${OUBLIETTE_MIRROR:=http://deb.debian.org/debian}"
+: "${OUBLIETTE_OUT:=$REPO/out}"
+: "${OUBLIETTE_WORK:=$OUBLIETTE_OUT/work}"
+: "${OUBLIETTE_NAME:=oubliette-installer}"
 # The ISO9660 volume identifier. live-boot finds the medium by looking for this, so
 # it must match what the kernel command line says.
-: "${LODE_VOLID:=LODESTONE}"
-: "${LODE_FREE_FIRMWARE_ONLY:=0}"
-: "${LODE_SKIP_GROUPS:=}"
-: "${LODE_KEEP_WORK:=0}"
+: "${OUBLIETTE_VOLID:=OUBLIETTE}"
+: "${OUBLIETTE_FREE_FIRMWARE_ONLY:=0}"
+: "${OUBLIETTE_SKIP_GROUPS:=}"
+: "${OUBLIETTE_KEEP_WORK:=0}"
 # Skip the bootstrap and reuse an existing chroot. For iterating on the parts after
 # it -- the squashfs, the boot menu, the ESP, the image -- without re-downloading
-# every package. It implies LODE_KEEP_WORK.
-: "${LODE_REUSE_ROOT:=0}"
+# every package. It implies OUBLIETTE_KEEP_WORK.
+: "${OUBLIETTE_REUSE_ROOT:=0}"
 # zstd at level 19: about 15% smaller than xz here and several times faster to
 # decompress, which matters because every file read on a live system goes through it.
-: "${LODE_COMPRESSION:=zstd}"
-: "${LODE_COMPRESSION_LEVEL:=19}"
+: "${OUBLIETTE_COMPRESSION:=zstd}"
+: "${OUBLIETTE_COMPRESSION_LEVEL:=19}"
 
 if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
     SOURCE_DATE_EPOCH="$(cd "$REPO" && git log -1 --format=%ct 2>/dev/null || echo 0)"
@@ -71,7 +71,7 @@ fi
 export SOURCE_DATE_EPOCH
 
 COMPONENTS="main,non-free-firmware"
-if [ "$LODE_FREE_FIRMWARE_ONLY" = "1" ]; then
+if [ "$OUBLIETTE_FREE_FIRMWARE_ONLY" = "1" ]; then
     COMPONENTS="main"
 fi
 
@@ -129,45 +129,45 @@ TRIXIE_FINGERPRINTS=(
     41587F7DB8C774BCCF131416762F67A0B2C39DE4  # 13/trixie stable release key
 )
 
-: "${LODE_KEYRING:=}"
+: "${OUBLIETTE_KEYRING:=}"
 
 ensure_keyring() {
     # Nothing is fetched from the archive when the chroot is being reused.
-    if [ "$LODE_REUSE_ROOT" = "1" ]; then
+    if [ "$OUBLIETTE_REUSE_ROOT" = "1" ]; then
         return
     fi
     # An explicit keyring is taken as given: someone who passed one has already
     # decided what to trust.
-    if [ -n "$LODE_KEYRING" ]; then
-        [ -r "$LODE_KEYRING" ] || die "LODE_KEYRING=$LODE_KEYRING is not readable"
-        say "using the keyring given in LODE_KEYRING"
+    if [ -n "$OUBLIETTE_KEYRING" ]; then
+        [ -r "$OUBLIETTE_KEYRING" ] || die "OUBLIETTE_KEYRING=$OUBLIETTE_KEYRING is not readable"
+        say "using the keyring given in OUBLIETTE_KEYRING"
         return
     fi
 
-    if [ "$LODE_SUITE" != "trixie" ]; then
+    if [ "$OUBLIETTE_SUITE" != "trixie" ]; then
         # No pinned fingerprints for another suite, so the host's keyring is all
         # there is. Said out loud rather than silently assumed.
-        warn "no pinned archive keys for '$LODE_SUITE'; relying on this host's keyring"
+        warn "no pinned archive keys for '$OUBLIETTE_SUITE'; relying on this host's keyring"
         return
     fi
 
     # Does the host already trust the suite? Cheapest test is to ask apt to verify
     # the real InRelease file with the system keyring.
-    local probe="$LODE_WORK/keycheck"
+    local probe="$OUBLIETTE_WORK/keycheck"
     mkdir -p "$probe"
-    if curl -sfL --max-time 60 "$LODE_MIRROR/dists/$LODE_SUITE/InRelease" \
+    if curl -sfL --max-time 60 "$OUBLIETTE_MIRROR/dists/$OUBLIETTE_SUITE/InRelease" \
             -o "$probe/InRelease" 2>/dev/null &&
        gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg \
             "$probe/InRelease" >/dev/null 2>&1; then
-        say "this host's keyring verifies $LODE_SUITE"
+        say "this host's keyring verifies $OUBLIETTE_SUITE"
         rm -rf "$probe"
         return
     fi
 
-    say "fetching Debian's archive keys (this host's keyring does not cover $LODE_SUITE)"
+    say "fetching Debian's archive keys (this host's keyring does not cover $OUBLIETTE_SUITE)"
     command -v gpg >/dev/null || die "gpg is needed to verify the archive keys"
 
-    local keydir="$LODE_WORK/keys"
+    local keydir="$OUBLIETTE_WORK/keys"
     mkdir -p "$keydir"
     local fetched=0 k
     for k in "${TRIXIE_KEY_FILES[@]}"; do
@@ -180,16 +180,16 @@ ensure_keyring() {
     done
     [ "$fetched" -gt 0 ] || die "could not fetch any archive keys from ftp-master.debian.org.
 Supply one yourself instead:
-  LODE_KEYRING=/path/to/debian-archive-keyring.gpg ./image/build.sh"
+  OUBLIETTE_KEYRING=/path/to/debian-archive-keyring.gpg ./image/build.sh"
 
-    LODE_KEYRING="$keydir/trixie.gpg"
-    rm -f "$LODE_KEYRING"
-    cat "$keydir"/*.asc | gpg --no-default-keyring --keyring "$LODE_KEYRING" \
+    OUBLIETTE_KEYRING="$keydir/trixie.gpg"
+    rm -f "$OUBLIETTE_KEYRING"
+    cat "$keydir"/*.asc | gpg --no-default-keyring --keyring "$OUBLIETTE_KEYRING" \
         --quiet --import 2>/dev/null
 
     # Every fingerprint that arrived.
     local got
-    got=$(gpg --no-default-keyring --keyring "$LODE_KEYRING" --list-keys \
+    got=$(gpg --no-default-keyring --keyring "$OUBLIETTE_KEYRING" --list-keys \
           --with-colons 2>/dev/null | awk -F: '$1=="fpr"{print $10}' | sort -u)
     [ -n "$got" ] || die "the fetched keys contained no usable key material"
 
@@ -219,9 +219,9 @@ this is not Debian's key material."
     # would otherwise break every build until this script was updated.
     if [ -s "$probe/InRelease" ]; then
         local good
-        good=$(gpgv --keyring "$LODE_KEYRING" "$probe/InRelease" 2>&1 |
+        good=$(gpgv --keyring "$OUBLIETTE_KEYRING" "$probe/InRelease" 2>&1 |
                grep -c 'Good signature' || true)
-        [ "${good:-0}" -ge 1 ] || die "the fetched keys do not verify $LODE_SUITE's InRelease"
+        [ "${good:-0}" -ge 1 ] || die "the fetched keys do not verify $OUBLIETTE_SUITE's InRelease"
         say "$good of the archive's signatures verify against the pinned keys"
     fi
 
@@ -230,17 +230,17 @@ this is not Debian's key material."
 }
 
 # A full build needs room for the chroot (~4 GB), the squashfs (~1 GB) and the ISO.
-avail=$(df -B1 --output=avail "$(dirname "$LODE_OUT")" | tail -1)
+avail=$(df -B1 --output=avail "$(dirname "$OUBLIETTE_OUT")" | tail -1)
 need=$((9 * 1024 * 1024 * 1024))
 if [ "$avail" -lt "$need" ]; then
-    die "need about 9 GiB free under $(dirname "$LODE_OUT"), have $((avail / 1024 / 1024 / 1024)) GiB"
+    die "need about 9 GiB free under $(dirname "$OUBLIETTE_OUT"), have $((avail / 1024 / 1024 / 1024)) GiB"
 fi
 
 # ------------------------------------------------------------------ the package set
 
-# Read packages.list, honouring @groups and LODE_SKIP_GROUPS.
+# Read packages.list, honoring @groups and OUBLIETTE_SKIP_GROUPS.
 read_packages() {
-    local skip=",${LODE_SKIP_GROUPS},"
+    local skip=",${OUBLIETTE_SKIP_GROUPS},"
     local group="" line
     while IFS= read -r line; do
         line="${line%%#*}"
@@ -260,9 +260,9 @@ read_packages() {
 }
 
 mapfile -t PACKAGES < <(read_packages)
-[ ${#PACKAGES[@]} -gt 0 ] || die "no packages selected; check LODE_SKIP_GROUPS"
+[ ${#PACKAGES[@]} -gt 0 ] || die "no packages selected; check OUBLIETTE_SKIP_GROUPS"
 
-if [ "$LODE_FREE_FIRMWARE_ONLY" = "1" ]; then
+if [ "$OUBLIETTE_FREE_FIRMWARE_ONLY" = "1" ]; then
     # Dropped rather than left to fail: these live only in non-free-firmware, so with
     # that component gone apt would stop with "unable to locate package" and the
     # reason would not be obvious.
@@ -275,59 +275,59 @@ if [ "$LODE_FREE_FIRMWARE_ONLY" = "1" ]; then
         esac
     done
     PACKAGES=("${filtered[@]}")
-    warn "LODE_FREE_FIRMWARE_ONLY: omitting ${dropped[*]}.
+    warn "OUBLIETTE_FREE_FIRMWARE_ONLY: omitting ${dropped[*]}.
          Expect no WiFi and no display on most GPUs made after about 2015."
 fi
 
-if [ "$LODE_REUSE_ROOT" = "1" ]; then
-    [ -d "$LODE_WORK/root/usr" ] || die "LODE_REUSE_ROOT=1 but $LODE_WORK/root is not a root filesystem.
+if [ "$OUBLIETTE_REUSE_ROOT" = "1" ]; then
+    [ -d "$OUBLIETTE_WORK/root/usr" ] || die "OUBLIETTE_REUSE_ROOT=1 but $OUBLIETTE_WORK/root is not a root filesystem.
 Run a full build first."
-    LODE_KEEP_WORK=1
+    OUBLIETTE_KEEP_WORK=1
 else
-    rm -rf "$LODE_WORK"
+    rm -rf "$OUBLIETTE_WORK"
 fi
-mkdir -p "$LODE_WORK" "$LODE_OUT"
+mkdir -p "$OUBLIETTE_WORK" "$OUBLIETTE_OUT"
 ensure_keyring
 
-say "building $LODE_NAME from Debian $LODE_SUITE"
-echo "    mirror       $LODE_MIRROR"
+say "building $OUBLIETTE_NAME from Debian $OUBLIETTE_SUITE"
+echo "    mirror       $OUBLIETTE_MIRROR"
 echo "    components   $COMPONENTS"
 echo "    packages     ${#PACKAGES[@]}"
 echo "    timestamp    $SOURCE_DATE_EPOCH"
 
 # ------------------------------------------------------------------ our binaries
 
-say "building the lodestone binaries"
+say "building the oubliette binaries"
 # Statically linked against musl so they do not depend on the build host's glibc
 # being older than the image's. Nothing here links to C, so no cross C toolchain is
 # needed.
 ( cd "$REPO" && cargo build --release --target x86_64-unknown-linux-musl \
-    -p lode-cli -p lode-installer )
+    -p oubliette-cli -p oubliette-installer )
 ( cd "$REPO" && cargo build --profile initramfs --target x86_64-unknown-linux-musl \
-    -p lode-unlock )
+    -p oubliette-unlock )
 
 BIN_DIR="$REPO/target/x86_64-unknown-linux-musl/release"
-UNLOCK_BIN="$REPO/target/x86_64-unknown-linux-musl/initramfs/lode-unlock"
-for b in "$BIN_DIR/lodestone" "$BIN_DIR/lode-installer" "$UNLOCK_BIN"; do
+UNLOCK_BIN="$REPO/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock"
+for b in "$BIN_DIR/oubliette" "$BIN_DIR/oubliette-installer" "$UNLOCK_BIN"; do
     [ -x "$b" ] || die "expected $b to have been built"
 done
 
 # ------------------------------------------------------------------ the root filesystem
 
-ROOT="$LODE_WORK/root"
+ROOT="$OUBLIETTE_WORK/root"
 mkdir -p "$ROOT"
 
 # Written to a file because it runs inside the chroot, where the build script's
 # variables do not exist.
-CUSTOMISE="$LODE_WORK/customise.sh"
-cat > "$CUSTOMISE" <<'HOOK'
+CUSTOMIZE="$OUBLIETTE_WORK/customize.sh"
+cat > "$CUSTOMIZE" <<'HOOK'
 #!/bin/sh
 # Runs inside the chroot, after packages are installed.
 set -eu
 
 # The hostname a machine shows while it is being installed from.
-echo lodestone > /etc/hostname
-printf '127.0.0.1\tlocalhost lodestone\n' > /etc/hosts
+echo oubliette > /etc/hostname
+printf '127.0.0.1\tlocalhost oubliette\n' > /etc/hosts
 
 # No password on the console shell. The image is read-only and holds no secrets, and
 # shipping a password would mean publishing it.
@@ -341,13 +341,13 @@ if [ -f /etc/locale.gen ]; then
 fi
 printf 'LANG=C.UTF-8\n' > /etc/default/locale
 
-systemctl enable lode-installer.service >/dev/null
-systemctl enable lode-kiosk.service >/dev/null
+systemctl enable oubliette-installer.service >/dev/null
+systemctl enable oubliette-kiosk.service >/dev/null
 systemctl enable NetworkManager.service >/dev/null
 systemctl enable systemd-resolved.service >/dev/null
 systemctl enable getty@tty2.service >/dev/null
-# Inert unless `lode.selftest` is on the kernel command line.
-systemctl enable lode-selftest.service >/dev/null
+# Inert unless `oubliette.selftest` is on the kernel command line.
+systemctl enable oubliette-selftest.service >/dev/null
 
 # systemd-resolved owns resolv.conf; on a read-only root the symlink has to exist
 # before boot or name resolution silently does not work.
@@ -394,11 +394,11 @@ apt-get clean
 rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man \
        /usr/share/info /usr/share/locale/??* /usr/share/locale/??_* 2>/dev/null || true
 HOOK
-chmod +x "$CUSTOMISE"
+chmod +x "$CUSTOMIZE"
 
-if [ "$LODE_REUSE_ROOT" = "1" ]; then
+if [ "$OUBLIETTE_REUSE_ROOT" = "1" ]; then
 
-say "reusing the existing root filesystem (LODE_REUSE_ROOT=1)"
+say "reusing the existing root filesystem (OUBLIETTE_REUSE_ROOT=1)"
 
 else
 
@@ -409,20 +409,20 @@ say "bootstrapping the root filesystem (this is the slow part)"
 # shellcheck disable=SC2016
 HOOKS=(
     --customize-hook="sync-in '$HERE/overlay' /"
-    --customize-hook="upload '$BIN_DIR/lodestone' /usr/bin/lodestone"
-    --customize-hook="upload '$BIN_DIR/lode-installer' /usr/bin/lode-installer"
-    --customize-hook='mkdir -p "$1/usr/lib/lodestone"'
-    --customize-hook="upload '$UNLOCK_BIN' /usr/lib/lodestone/lode-unlock"
-    --customize-hook="upload '$REPO/boot/initramfs/lode-askpass' /usr/lib/lodestone/lode-askpass"
-    --customize-hook='chmod 0755 "$1/usr/bin/lodestone" "$1/usr/bin/lode-installer" "$1/usr/lib/lodestone/lode-unlock" "$1/usr/lib/lodestone/lode-askpass"'
-    --customize-hook="copy-in '$CUSTOMISE' /tmp"
-    --customize-hook='chroot "$1" /tmp/customise.sh'
-    --customize-hook='rm "$1/tmp/customise.sh"'
+    --customize-hook="upload '$BIN_DIR/oubliette' /usr/bin/oubliette"
+    --customize-hook="upload '$BIN_DIR/oubliette-installer' /usr/bin/oubliette-installer"
+    --customize-hook='mkdir -p "$1/usr/lib/oubliette"'
+    --customize-hook="upload '$UNLOCK_BIN' /usr/lib/oubliette/oubliette-unlock"
+    --customize-hook="upload '$REPO/boot/initramfs/oubliette-askpass' /usr/lib/oubliette/oubliette-askpass"
+    --customize-hook='chmod 0755 "$1/usr/bin/oubliette" "$1/usr/bin/oubliette-installer" "$1/usr/lib/oubliette/oubliette-unlock" "$1/usr/lib/oubliette/oubliette-askpass"'
+    --customize-hook="copy-in '$CUSTOMIZE' /tmp"
+    --customize-hook='chroot "$1" /tmp/customize.sh'
+    --customize-hook='rm "$1/tmp/customize.sh"'
 )
 
 KEYRING_ARGS=()
-if [ -n "$LODE_KEYRING" ]; then
-    KEYRING_ARGS=(--keyring "$LODE_KEYRING")
+if [ -n "$OUBLIETTE_KEYRING" ]; then
+    KEYRING_ARGS=(--keyring "$OUBLIETTE_KEYRING")
 fi
 
 mmdebstrap \
@@ -435,7 +435,7 @@ mmdebstrap \
     --dpkgopt='path-exclude=/usr/share/doc/*' \
     --dpkgopt='path-exclude=/usr/share/man/*' \
     "${HOOKS[@]}" \
-    "$LODE_SUITE" "$ROOT" "$LODE_MIRROR"
+    "$OUBLIETTE_SUITE" "$ROOT" "$OUBLIETTE_MIRROR"
 
 fi
 
@@ -444,8 +444,8 @@ fi
 say "recording the manifest"
 # shellcheck disable=SC2016  # ${Package} is dpkg-query's own format syntax.
 chroot "$ROOT" dpkg-query -W -f='${Package}\t${Version}\t${Section}\n' \
-    | sort > "$LODE_OUT/$LODE_NAME.packages"
-nonfree=$(awk -F'\t' '$3 ~ /non-free/ {print $1"="$2}' "$LODE_OUT/$LODE_NAME.packages")
+    | sort > "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages"
+nonfree=$(awk -F'\t' '$3 ~ /non-free/ {print $1"="$2}' "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages")
 if [ -n "$nonfree" ]; then
     # Printed, not just filed. The one place this project is not fully free software
     # is device firmware, and it should be impossible to ship it without noticing.
@@ -466,21 +466,21 @@ say "kernel $KERNEL"
 
 # ------------------------------------------------------------------ the squashfs
 
-STAGE="$LODE_WORK/stage"
+STAGE="$OUBLIETTE_WORK/stage"
 mkdir -p "$STAGE/live" "$STAGE/EFI/BOOT"
 
-say "compressing the root filesystem ($LODE_COMPRESSION -$LODE_COMPRESSION_LEVEL)"
+say "compressing the root filesystem ($OUBLIETTE_COMPRESSION -$OUBLIETTE_COMPRESSION_LEVEL)"
 # /boot is excluded: the kernel and initramfs are copied out alongside the squashfs
 # because the bootloader has to read them before any of this is mounted, so a copy
 # inside it would be dead weight.
 mksquashfs "$ROOT" "$STAGE/live/filesystem.squashfs" \
-    -comp "$LODE_COMPRESSION" -Xcompression-level "$LODE_COMPRESSION_LEVEL" \
+    -comp "$OUBLIETTE_COMPRESSION" -Xcompression-level "$OUBLIETTE_COMPRESSION_LEVEL" \
     -b 1M -no-recovery -noappend -quiet \
     -e boot/vmlinuz-\* boot/initrd.img-\*
 
 cp "$ROOT/boot/$KERNEL" "$STAGE/live/vmlinuz"
 cp "$ROOT/boot/$INITRD" "$STAGE/live/initrd.img"
-cp "$LODE_OUT/$LODE_NAME.packages" "$STAGE/packages.txt"
+cp "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages" "$STAGE/packages.txt"
 
 # ------------------------------------------------------------------ the boot chain
 
@@ -495,7 +495,7 @@ cp "$LODE_OUT/$LODE_NAME.packages" "$STAGE/packages.txt"
 # simply inert. The order matters: the last `console=` becomes /dev/console, so tty0
 # is named last to keep the screen as the system console on real hardware.
 #
-# This is output only: the customise hook masks serial-getty, because systemd would
+# This is output only: the customize hook masks serial-getty, because systemd would
 # otherwise read console=ttyS0 and offer a login there, and root has no password.
 CMDLINE="boot=live components quiet splash console=ttyS0,115200 console=tty0"
 
@@ -512,21 +512,21 @@ insmod gzio
 insmod part_gpt
 insmod iso9660
 
-menuentry "Install with lodestone" {
+menuentry "Install with oubliette" {
     linux /live/vmlinuz $CMDLINE
     initrd /live/initrd.img
 }
 
-menuentry "Install with lodestone (copy to RAM first)" {
+menuentry "Install with oubliette (copy to RAM first)" {
     linux /live/vmlinuz $CMDLINE toram
     initrd /live/initrd.img
 }
 
-menuentry "Install with lodestone (no graphics)" {
+menuentry "Install with oubliette (no graphics)" {
     # For a machine whose GPU has no kernel driver, or where the screen stays black.
     # systemd.mask= rather than a different target, so the server still runs and the
     # console says how to reach it.
-    linux /live/vmlinuz $CMDLINE systemd.mask=lode-kiosk.service nomodeset
+    linux /live/vmlinuz $CMDLINE systemd.mask=oubliette-kiosk.service nomodeset
     initrd /live/initrd.img
 }
 
@@ -553,7 +553,7 @@ grub-mkimage \
 # the result bootable both as a CD and as a USB stick written with dd: the firmware
 # finds a real ESP in the GPT rather than having to understand El Torito.
 say "building the EFI system partition"
-ESP="$LODE_WORK/esp.img"
+ESP="$OUBLIETTE_WORK/esp.img"
 # FAT32, and at least 48 MiB.
 #
 # The size is not cosmetic. FAT32 needs more than 65524 clusters to be valid at all,
@@ -566,19 +566,19 @@ esp_content_mib=$(( $(du -sm "$STAGE/EFI" | cut -f1) + 8 ))
 esp_mib=48
 [ "$esp_content_mib" -gt "$esp_mib" ] && esp_mib="$esp_content_mib"
 rm -f "$ESP"
-mkfs.vfat -C -F 32 -n LODE-ESP "$ESP" $(( esp_mib * 1024 )) >/dev/null
+mkfs.vfat -C -F 32 -n OUBL-ESP "$ESP" $(( esp_mib * 1024 )) >/dev/null
 mmd -i "$ESP" ::/EFI ::/EFI/BOOT
 mcopy -o -i "$ESP" "$STAGE/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -o -i "$ESP" "$STAGE/EFI/BOOT/grub.cfg" ::/EFI/BOOT/grub.cfg
 
 # ------------------------------------------------------------------ the image
 
-ISO="$LODE_OUT/$LODE_NAME.iso"
+ISO="$OUBLIETTE_OUT/$OUBLIETTE_NAME.iso"
 say "assembling $ISO"
 rm -f "$ISO"
 xorriso -as mkisofs \
     -iso-level 3 \
-    -volid "$LODE_VOLID" \
+    -volid "$OUBLIETTE_VOLID" \
     -full-iso9660-filenames \
     -rational-rock \
     -partition_offset 16 \
@@ -594,9 +594,9 @@ xorriso -as mkisofs \
 
 sha256sum "$ISO" | tee "$ISO.sha256"
 
-if [ "$LODE_KEEP_WORK" != "1" ]; then
-    say "cleaning up the build tree (LODE_KEEP_WORK=1 to keep it)"
-    rm -rf "$LODE_WORK"
+if [ "$OUBLIETTE_KEEP_WORK" != "1" ]; then
+    say "cleaning up the build tree (OUBLIETTE_KEEP_WORK=1 to keep it)"
+    rm -rf "$OUBLIETTE_WORK"
 fi
 
 size=$(stat -c %s "$ISO")

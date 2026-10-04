@@ -1,7 +1,7 @@
 #!/bin/bash
-# dracut module-setup.sh for lodestone.
+# dracut module-setup.sh for oubliette.
 #
-# Installed as /usr/lib/dracut/modules.d/91lodestone/module-setup.sh. Bash rather than
+# Installed as /usr/lib/dracut/modules.d/91oubliette/module-setup.sh. Bash rather than
 # POSIX sh because dracut sources these with bash and provides bash-only helpers
 # (inst, inst_hook, inst_simple).
 #
@@ -27,20 +27,20 @@ depends() {
 }
 
 install() {
-    inst_hook pre-mount 05 "$moddir/lodestone-pre-mount.sh"
+    inst_hook pre-mount 05 "$moddir/oubliette-pre-mount.sh"
 
     # The duress check, at the point a passphrase is typed.
-    if [[ -x /usr/lib/lodestone/lode-unlock ]]; then
-        inst_simple /usr/lib/lodestone/lode-unlock /usr/lib/lodestone/lode-unlock
+    if [[ -x /usr/lib/oubliette/oubliette-unlock ]]; then
+        inst_simple /usr/lib/oubliette/oubliette-unlock /usr/lib/oubliette/oubliette-unlock
     fi
-    if [[ -r /etc/lodestone/boot.conf ]]; then
-        inst_simple /etc/lodestone/boot.conf /etc/lodestone/boot.conf
+    if [[ -r /etc/oubliette/boot.conf ]]; then
+        inst_simple /etc/oubliette/boot.conf /etc/oubliette/boot.conf
     fi
 
     # Divert askpass if the distro ships one.
     if [[ -x /lib/cryptsetup/askpass ]]; then
         inst_simple /lib/cryptsetup/askpass /lib/cryptsetup/askpass.real
-        inst_simple "$moddir/lode-askpass" /lib/cryptsetup/askpass
+        inst_simple "$moddir/oubliette-askpass" /lib/cryptsetup/askpass
     fi
 
     # stty, for suppressing echo without a termios call.

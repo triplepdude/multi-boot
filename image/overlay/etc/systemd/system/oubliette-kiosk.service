@@ -1,0 +1,39 @@
+# The browser that shows the installer.
+#
+# Starts after the server is listening, not merely after it is launched: cog shows a
+# "could not connect" page rather than retrying, so starting it early means the user
+# sees an error and has to know to reload.
+[Unit]
+Description=oubliette installer interface
+After=oubliette-installer.service systemd-udev-settle.service
+Wants=oubliette-installer.service
+Conflicts=getty@tty1.service
+OnFailure=oubliette-kiosk-fallback.service
+
+# Give up after a few tries rather than cycling forever behind a black screen; the
+# fallback unit then puts the instructions on a console where they can be read.
+#
+# These two belong in [Unit], not [Service]. systemd accepted them in [Service] for
+# years and now warns "Unknown key ... ignoring" -- so the limit silently did not
+# apply, which is exactly the failure this is meant to prevent. Caught by reading the
+# boot's own warnings in tests/image_boot.sh.
+StartLimitBurst=3
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/oubliette-kiosk
+Restart=on-failure
+RestartSec=2
+
+# cog's drm platform takes the KMS device directly, so it needs a VT of its own and
+# must not have a getty fighting it for the console.
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -76,9 +76,9 @@ casper's premount stage so the inner filesystem appears as `/dev/mapper/<name>` 
 step, not any persistence logic.
 
 Worth knowing: casper's *file*-based persistence (a `casper-rw` file rather than a
-labelled partition) only works on vfat — `find_cow_device()` filters
+labeled partition) only works on vfat — `find_cow_device()` filters
 `case "$(get_fstype ${devname})" in vfat) :;; *) continue;; esac`. Another reason this
-project uses a raw partition and a labelled filesystem inside a container.
+project uses a raw partition and a labeled filesystem inside a container.
 
 **dracut.** `rd.live.overlay=` hands its device spec straight to
 `mount -n -t auto "$devspec" /run/initramfs/overlayfs`, so it accepts
@@ -88,8 +88,8 @@ live ISO is inherently non-hostonly and gets LUKS support for free — an unmodi
 Fedora live ISO can do encrypted persistence with nothing but kernel parameters:
 
 ```
-rd.luks.uuid=<uuid> rd.luks.name=<uuid>=lodestone
-rd.live.overlay=/dev/mapper/lodestone:/overlay.img
+rd.luks.uuid=<uuid> rd.luks.name=<uuid>=oubliette
+rd.live.overlay=/dev/mapper/oubliette:/overlay.img
 ```
 
 Three traps here, all of which have bitten people:
@@ -120,7 +120,7 @@ for.
 ### Where injection is still needed, it is small and documented
 
 For dracut, extra kernel parameters can be added by a second initrd containing nothing
-but `/etc/cmdline.d/99-lodestone.conf`. `getcmdline()` in `dracut-lib.sh` composes
+but `/etc/cmdline.d/99-oubliette.conf`. `getcmdline()` in `dracut-lib.sh` composes
 `CMDLINE="$CMDLINE_ETC_D $CMDLINE_ETC $CMDLINE_PROC $CMDLINE_RUN"`, and
 `dracut.usage.adoc` blesses the recipe explicitly. GRUB supports multiple `initrd`
 arguments, so the addendum is simply appended.
@@ -142,7 +142,7 @@ the obvious alternative does not work.
 
 **The mechanism, and why it is sound.** UEFI 2.10 §13.3.2 *requires* firmware to parse
 El Torito and produce a logical `EFI_BLOCK_IO_PROTOCOL` device for each El Torito
-volume, and §13.3.2.1 says a boot catalogue entry with Platform ID `0xEF` is interpreted
+volume, and §13.3.2.1 says a boot catalog entry with Platform ID `0xEF` is interpreted
 as an EFI System Partition rather than loaded and jumped to. So a driver that publishes
 `EFI_BLOCK_IO_PROTOCOL` over an ISO file gets the El Torito and FAT layering **from the
 firmware**, provided it then calls `ConnectController()` — installing the protocol alone
@@ -157,7 +157,7 @@ so Windows Setup cannot reach `\sources\install.wim`. It boots WinPE; it does no
 Windows installer ISO. Tools that do get there rely on a Windows-side helper running
 after the installer has started.
 
-**So, two mechanisms, honestly labelled.** Extract-to-partition is the default for
+**So, two mechanisms, honestly labeled.** Extract-to-partition is the default for
 Windows installer ISOs: it works with Secure Boot on and needs no driver of ours. The
 virtual block device is the optional path for people who want the no-extraction
 experience and will enroll a key to get it.
@@ -212,7 +212,7 @@ sbctl status            # confirm Setup Mode, after clearing PK in firmware setu
 sbctl create-keys
 sbctl enroll-keys -m    # -m keeps the Microsoft UEFI CA in db
 # reboot, enable Secure Boot in firmware setup
-sbctl sign -s /path/to/lodestone-blockio.efi
+sbctl sign -s /path/to/oubliette-blockio.efi
 ```
 
 `-m` is effectively mandatory on real hardware: without the Microsoft CA in `db`, signed
@@ -231,13 +231,13 @@ normally, because we add no driver to that path.
 ## Legacy BIOS
 
 Not worth building. Intel directed removal of the CSM by 2020 and 2020+ platforms ship
-UEFI Class 3 with no legacy support at all. Syslinux MEMDISK, the BIOS analogue of the
+UEFI Class 3 with no legacy support at all. Syslinux MEMDISK, the BIOS analog of the
 virtual block device, is RAM-only and explicitly loses the drive once Windows NT+ or
 most Linux distros load protected-mode storage drivers.
 
 The layout planner already supports an optional BIOS boot partition
 (`legacy_bios = true`) so a plain GRUB BIOS path can be added for pre-2014 hardware
-without repartitioning. INT 13h virtualisation is out of scope.
+without repartitioning. INT 13h virtualization is out of scope.
 
 ### A trap in initramfs-tools: the hook directory is not globbed
 
@@ -308,7 +308,7 @@ Upstream code: dracut-ng 112 (`modules.d/70dmsquash-live/*`, `modules.d/70crypt/
 shim (`verify.c`, `mok.c`); iPXE (`interface/efi/efi_block.c`, `src/efiblock.c` of
 wimboot); OpenCorePkg (`Library/OcAppleDiskImageLib/OcAppleDiskImageBlockIo.c`).
 
-Existing multi-boot tools were read as a **behavioural reference only** — to work out
+Existing multi-boot tools were read as a **behavioral reference only** — to work out
 what the problem requires — and never as a source of code. See
 [OPENNESS.md](OPENNESS.md).
 

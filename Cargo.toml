@@ -1,16 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/lode-vault",
-    "crates/lode-layout",
-    "crates/lode-manifest",
-    "crates/lode-iso",
-    "crates/lode-boot",
-    "crates/lode-unlock",
-    "crates/lode-catalog",
-    "crates/lode-installer",
-    "crates/lode-sys",
-    "crates/lode-cli",
+    "crates/oubliette-vault",
+    "crates/oubliette-layout",
+    "crates/oubliette-manifest",
+    "crates/oubliette-iso",
+    "crates/oubliette-boot",
+    "crates/oubliette-unlock",
+    "crates/oubliette-catalog",
+    "crates/oubliette-installer",
+    "crates/oubliette-sys",
+    "crates/oubliette-cli",
 ]
 
 [workspace.package]
@@ -40,9 +40,9 @@ toml = "0.8"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 
-# Size-optimised profile for the initramfs helper. Profiles are only honoured at the
-# workspace root, so it lives here rather than in lode-unlock's own manifest.
-#   cargo build -p lode-unlock --profile initramfs --target x86_64-unknown-linux-musl
+# Size-optimized profile for the initramfs helper. Profiles are only honored at the
+# workspace root, so it lives here rather than in oubliette-unlock's own manifest.
+#   cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
 [profile.initramfs]
 inherits = "release"
 opt-level = "z"

@@ -19,8 +19,8 @@ hedging is as useless as one full of unsourced confidence.
   duress wipe achieves nothing. They hold the original vault.
 - **Against anyone who can image the stick twice:** deniability is gone. The design is
   single-snapshot secure only, and that bound is inherent, not an implementation gap.
-- **Against a legal system that can compel disclosure:** this is not a legal defence,
-  and a wipe may be a separate offence. See below.
+- **Against a legal system that can compel disclosure:** this is not a legal defense,
+  and a wipe may be a separate offense. See below.
 
 ## What the design does achieve
 
@@ -39,7 +39,7 @@ approaches leak:
   `SKUL\xba\xbe` at offset 16384. A region of N raw detached headers is countable with
   `grep`.
 - Token metadata is plaintext. `cryptsetup token export` returns it with no passphrase,
-  so policy stored there is a labelled map of which passphrase does what.
+  so policy stored there is a labeled map of which passphrase does what.
 
 The cryptsetup FAQ (§5.18) and the LUKS2 specification are explicit that LUKS is not
 designed for deniability, and upstream has declined to add it. That assessment is
@@ -54,7 +54,7 @@ output; if it ever finds anything, the build fails.
 
 ### A duress passphrase that opens something plausible
 
-Covered in detail in [DURESS.md](DURESS.md). Briefly: a decoy opens, the behaviour is
+Covered in detail in [DURESS.md](DURESS.md). Briefly: a decoy opens, the behavior is
 indistinguishable from a normal unlock, and other slots are scrubbed.
 
 ### Portable unlocking
@@ -86,7 +86,7 @@ USB stick.
 
 So: this project does not claim to securely erase anything. It claims to **attempt** an
 overwrite and to record whether the writes were acknowledged, which is the most a host
-can honestly know. That acknowledgement is returned on the unlock outcome rather than
+can honestly know. That acknowledgment is returned on the unlock outcome rather than
 printed, because a duress unlock that printed something a normal unlock does not would
 announce the feature to whoever is watching — see [DURESS.md](DURESS.md), "On reporting
 the scrub".
@@ -99,17 +99,17 @@ load-bearing rather than lawyerly.
 "The Block-based Mobile PDE Systems Are Not Secure — Experimental Attacks" (arXiv
 2203.16349) ran VeraCrypt hidden volumes over a real open-source FTL on a USB
 development board and recovered **three distinct raw-NAND signatures proving a hidden
-volume existed**. The one that generalises: a flash block in which only *some* pages
+volume existed**. The one that generalizes: a flash block in which only *some* pages
 fail to decrypt under the decoy key, which cannot happen without a second, hidden mode
 of writing — a block is either in use by the visible filesystem or it is not.
 
 Critically, those signatures depend only on the FTL's log-structured page allocation
 plus possession of the decoy key. **Not** on multiple snapshots, and **not** on
-host-OS artefacts. One image of the raw NAND is enough.
+host-OS artifacts. One image of the raw NAND is enough.
 
 Jia, Xia, Chen and Liu (DEFTL, ACM CCS 2017) make the structural argument: block-layer
 hidden volumes are broken on NAND because the FTL does out-of-place writes beneath them.
-VeraCrypt's own security requirements name wear-levelling on USB flash drives explicitly
+VeraCrypt's own security requirements name wear-leveling on USB flash drives explicitly
 as a deniability break.
 
 So the honest statement is: hidden at the block layer, **not** hidden against an
@@ -168,12 +168,12 @@ Out of scope entirely. The design assumes the passphrase is in the user's head.
 Stated because a tool that ships a duress feature without mentioning this is being
 careless with its users.
 
-**Refusing to disclose a key can itself be an offence.** UK RIPA 2000 Part III §53
-makes knowingly failing to comply with a §49 disclosure notice a criminal offence, with
+**Refusing to disclose a key can itself be an offense.** UK RIPA 2000 Part III §53
+makes knowingly failing to comply with a §49 disclosure notice a criminal offense, with
 up to two years, or five in a national-security or child-indecency case — and §53(5A)
 carries a possession presumption that shifts practical burden onto the defendant.
 
-**Triggering a duress wipe can be a separate offence.** This is no longer hypothetical.
+**Triggering a duress wipe can be a separate offense.** This is no longer hypothetical.
 In January 2025 a US citizen allegedly gave CBP a GrapheneOS duress password at Atlanta
 Hartsfield-Jackson; the device wiped, and he was charged under 18 U.S.C. §2232
 (destruction of property to prevent seizure). Court filings describe the wipe as

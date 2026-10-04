@@ -10,16 +10,16 @@ practice and what is enforced mechanically rather than merely intended.
 A multi-boot USB tool runs before the operating system does. It writes a bootloader, it
 asks for a passphrase, and on some paths it would publish a block device to the
 firmware. Code in that position deserves to be readable by the people relying on it,
-and "readable" means more than a licence file — it means you can get from the published
-artefact back to source you have seen.
+and "readable" means more than a license file — it means you can get from the published
+artifact back to source you have seen.
 
 It is also, in practice, the thing that keeps tools of this kind out of distribution
 repositories. Committed binaries accumulate for ordinary reasons — a build is slow, a
 toolchain is awkward, a component "almost never changes" — and each one is a place
-where the published artefact and the readable source quietly stop corresponding. A
-project can be entirely sincere about its licence and still be unverifiable.
+where the published artifact and the readable source quietly stop corresponding. A
+project can be entirely sincere about its license and still be unverifiable.
 
-That is a statement about what a user can check, not a judgement about anyone's
+That is a statement about what a user can check, not a judgment about anyone's
 intentions, and it is the specific failure this project is built to avoid.
 
 ## What is enforced in CI
@@ -35,7 +35,7 @@ images, LUKS headers, disk images — are **generated at test time** by `xorriso
 
 **A small dependency graph.** 66 third-party crates, 76 entries in `Cargo.lock`
 including our own ten. Small enough that a reviewer could read all of it. Every addition
-is a decision rather than a convenience: `lode-layout` and `lode-sys` each depend on
+is a decision rather than a convenience: `oubliette-layout` and `oubliette-sys` each depend on
 `thiserror` and nothing else.
 
 The graphical installer is where that policy was most at risk, because a GUI toolkit
@@ -43,12 +43,12 @@ multiplies a graph like this several times over — the options surveyed ran fro
 200 extra crates for a pure-Rust toolkit upwards. It was resolved by not taking a
 toolkit at all: the interface is HTML and CSS rendered by a browser that comes from
 the installer image as a package, and the HTTP server that serves it is about 500
-lines in `lode-installer`, written here precisely so that the one network-facing
+lines in `oubliette-installer`, written here precisely so that the one network-facing
 surface in a program that formats disks is readable in full. The whole installer added
 three crates: `serde_json`, `itoa` and `ryu`, all from serde's maintainers, with
 `serde` already a dependency.
 
-**Permissive licences only.** `deny.toml` allows Apache-2.0, MIT, BSD-2/3-Clause, ISC,
+**Permissive licenses only.** `deny.toml` allows Apache-2.0, MIT, BSD-2/3-Clause, ISC,
 Unicode-3.0 and Zlib. Verified against the real graph with `cargo-deny`: every crate is
 covered.
 
@@ -61,7 +61,7 @@ not auditable by version.
 **No primitive implemented here.** All cryptography comes from RustCrypto (`argon2`,
 `chacha20`, `hkdf`, `sha2`) plus `subtle`. The project's own crypto code is a thin,
 documented wrapper, and the reasoning for every part of it — including why there is no
-MAC — is in `crates/lode-vault/src/lib.rs`.
+MAC — is in `crates/oubliette-vault/src/lib.rs`.
 
 **`openssl-sys` is banned outright.** Everything here is RustCrypto, so a dependency on
 the system OpenSSL means something unintended crept in. Better to fail the build than to
@@ -69,7 +69,7 @@ find out later.
 
 **Advisories and yanked crates fail the build**, via `cargo-deny` with `yanked = "deny"`.
 
-**Tool versions are recorded.** `lode-vault`'s geometry constants were measured against
+**Tool versions are recorded.** `oubliette-vault`'s geometry constants were measured against
 a specific `cryptsetup`, and CI prints the versions it used so a future divergence has an
 obvious first place to look.
 
@@ -89,14 +89,14 @@ It shells out rather than binding libraries, so these matter as much as the Rust
 
 All are standard, widely packaged, and built from source by every distribution that ships
 them. Shelling out is deliberate: `cryptsetup` the binary is what distributions audit,
-ship and patch, and matching its behaviour exactly matters more here than avoiding a few
+ship and patch, and matching its behavior exactly matters more here than avoiding a few
 subprocesses on a path that runs rarely.
 
-## Licence compatibility, and reading other projects
+## License compatibility, and reading other projects
 
 This project is Apache-2.0. Several of the most useful references are copyleft —
 Shufflecake is GPLv2+, wimboot and iPXE are GPL-2.0+, `efifs` is GPLv3+, and the
-established multi-boot tools are GPL as well. Those have been used as **behavioural
+established multi-boot tools are GPL as well. Those have been used as **behavioral
 references only**: read to understand what the problem requires, never as a source of
 code. Where a design here resembles one of them, it is because the constraints are the
 same, and the document that explains it says so and cites the original.
@@ -114,7 +114,7 @@ packages someone else built.
 What is true of it:
 
 - **Nothing prebuilt comes from this repository.** `BOOTX64.EFI` is compiled during
-  the build from the modules in `grub-efi-amd64-bin`. The three `lodestone` binaries
+  the build from the modules in `grub-efi-amd64-bin`. The three `oubliette` binaries
   are compiled from this tree. Nothing under `image/` is a committed binary, and the
   CI check above covers that directory like any other.
 - **The package list is a readable file with reasons.** `image/packages.list` names
@@ -124,8 +124,8 @@ What is true of it:
   the image with the exact name, version and section of all 370-odd packages, so an
   image can be audited without being unpacked.
 - **The build is deterministic given the same inputs.** `SOURCE_DATE_EPOCH` defaults
-  to the last commit and is honoured by `mksquashfs` and `xorriso`. Pinning the
-  package *versions* needs `LODE_MIRROR` pointed at a snapshot.debian.org timestamp,
+  to the last commit and is honored by `mksquashfs` and `xorriso`. Pinning the
+  package *versions* needs `OUBLIETTE_MIRROR` pointed at a snapshot.debian.org timestamp,
   which the build supports but does not default to.
 - **The archive keys are pinned by fingerprint.** A build host whose keyring does not
   cover the suite fetches Debian's keys over HTTPS, and then checks them against
@@ -142,7 +142,7 @@ And the part that is not:
   work — which would make an installer that cannot install on a laptop. Three things
   keep the exception from being quiet: every build prints the non-free packages with
   versions at the end, the full list is written beside the image, and
-  `LODE_FREE_FIRMWARE_ONLY=1` omits all of it and warns about what stops working.
+  `OUBLIETTE_FREE_FIRMWARE_ONLY=1` omits all of it and warns about what stops working.
 - **Debian's binary packages are trusted, not verified.** They are signed by the
   archive and reproducible by Debian's own infrastructure, which is a far better
   position than a vendor's unexplained blob, but it is not the same as having built
@@ -155,7 +155,7 @@ Honest about what is not done:
 - **Reproducible builds.** A release whose bytes anyone can independently reproduce is
   worth more than any amount of dependency policy, and it is the real answer to the
   criticism above. Not yet attempted.
-- **`cargo-vet` review records.** `cargo-deny` checks licences, sources and advisories;
+- **`cargo-vet` review records.** `cargo-deny` checks licenses, sources and advisories;
   it does not establish that a human has *read* anything. `cargo-vet` tracks exactly
   that, and importing the Mozilla and Google audit sets would cover much of this graph.
 - **An SBOM per release.** SPDX or CycloneDX, so downstreams can diff it.
@@ -163,22 +163,22 @@ Honest about what is not done:
   without network access, at the cost of a much larger tree.
 - **Signed releases**, once there are releases.
 - **A published, reproducible installer image.** Today the image is built locally by
-  whoever wants one, which sidesteps the question of trusting a published artefact by
+  whoever wants one, which sidesteps the question of trusting a published artifact by
   not publishing any. That is a reasonable position for an unfinished project and a
   poor one for a finished tool.
-- **Catalogue signing.** `Catalogue::signature` is declared and nothing verifies it.
+- **Catalog signing.** `Catalog::signature` is declared and nothing verifies it.
   Per-entry digests stop a tampered image; only a signature stops a tampered
-  catalogue pointing at an attacker's image whose hash matches what it claims. This is
+  catalog pointing at an attacker's image whose hash matches what it claims. This is
   the largest open gap in the project.
 
 ## Policy
 
-1. No binary artefacts in the repository. Enforced in CI. Test fixtures are generated.
-2. Permissive licences only. Enforced by `cargo-deny`.
+1. No binary artifacts in the repository. Enforced in CI. Test fixtures are generated.
+2. Permissive licenses only. Enforced by `cargo-deny`.
 3. crates.io only, no git dependencies. Enforced by `cargo-deny`.
 4. All cryptographic primitives from established, permissively-licensed libraries.
 5. Every new dependency justified in the commit that adds it.
-6. Copyleft projects are behavioural references, never code sources, and are cited where
+6. Copyleft projects are behavioral references, never code sources, and are cited where
    they informed a design.
 7. Where something cannot be verified, it is written down rather than assumed.
 8. The installer image's only non-free content is device firmware, it is named in

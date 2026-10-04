@@ -2,7 +2,7 @@
 #
 # docs/OPENNESS.md explains the reasoning. The controls that carry the most weight are
 # here: a small dependency count, a locked Cargo.lock, no prebuilt binaries in the
-# tree, and permissive licences only.
+# tree, and permissive licenses only.
 
 [graph]
 all-features = true
@@ -28,7 +28,7 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.93
-# Keep licences in the allow-list that nothing currently uses: they are the ones we
+# Keep licenses in the allow-list that nothing currently uses: they are the ones we
 # would accept, and a future dependency should not have to amend policy to be added.
 unused-allowed-license = "allow"
 

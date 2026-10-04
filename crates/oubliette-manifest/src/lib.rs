@@ -1,0 +1,879 @@
+//! The stick, as code — in two documents, deliberately.
+//!
+//! # Why this is split
+//!
+//! A single manifest describing the whole stick, written to the stick, would quietly
+//! undo [`oubliette_vault`]'s entire purpose. The vault goes to considerable trouble to make
+//! the number of real containers unobservable: slots are uniform random, headers are
+//! encrypted, roles are sealed. A file on the plaintext payload partition saying
+//!
+//! ```toml
+//! [[container]]
+//! name = "real"
+//! slot = 5
+//! role = "duress"
+//! ```
+//!
+//! hands an adversary a labeled map of exactly what the vault was hiding, and does it
+//! in a file anyone can read without a passphrase. It would be a worse leak than the
+//! plaintext LUKS2 token we rejected storing policy in, because it names the slots.
+//!
+//! So there are two documents with different homes and different contents:
+//!
+//! - [`Recipe`] — the **private** build recipe. Container names, sizes, slot
+//!   assignments and roles. The user keeps this; it is what makes a stick
+//!   reproducible. It must never be written to the stick, and [`Recipe`] has no
+//!   method that writes it there.
+//! - [`PublicManifest`] — what *is* written to the stick. The vault salt, slot count
+//!   and KDF parameters, because probing cannot happen without them; the layout
+//!   geometry, because it is already visible in the partition table; and the ISO
+//!   catalog, because the ISO files are sitting there in plain sight anyway.
+//!   Nothing about containers, roles or slots.
+//!
+//! [`PublicManifest`] is derived from a [`Recipe`] by [`Recipe::public_manifest`],
+//! which is the only path between them, so the separation cannot be lost by someone
+//! adding a field in the wrong struct. `public_manifest_leaks_nothing_private` asserts
+//! it against the serialized bytes.
+//!
+//! # What the public manifest still reveals
+//!
+//! It is honest about its own limits. Publishing `vault_slots = 8` says the vault has
+//! capacity for eight containers — which is already evident from a 16 MiB region of
+//! random bytes — and says nothing about how many are real. That is exactly the claim
+//! the vault makes, no more.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use oubliette_layout::{ContainerRequest, LayoutRequest};
+use oubliette_vault::{KdfParams, Role, VAULT_SALT_LEN};
+use serde::{Deserialize, Serialize};
+
+/// Current manifest format version.
+pub const FORMAT_VERSION: u32 = 1;
+
+/// Filename of the public manifest on the payload partition.
+pub const PUBLIC_MANIFEST_NAME: &str = "oubliette.toml";
+
+/// How a role is spelled in TOML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoleSpec {
+    /// The real volume, read-write.
+    Normal,
+    /// A decoy volume holding plausible but unimportant content.
+    Decoy,
+    /// A duress passphrase: opens the decoy and runs the duress action.
+    Duress,
+    /// A read-only unlock of the real volume.
+    ReadOnly,
+}
+
+impl From<RoleSpec> for Role {
+    fn from(r: RoleSpec) -> Self {
+        match r {
+            RoleSpec::Normal => Role::Normal,
+            RoleSpec::Decoy => Role::Decoy,
+            RoleSpec::Duress => Role::Duress,
+            RoleSpec::ReadOnly => Role::ReadOnly,
+        }
+    }
+}
+
+/// Serializable Argon2id parameters for the vault's wrapping layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KdfSpec {
+    /// Memory cost in KiB.
+    pub m_cost_kib: u32,
+    /// Iteration cost.
+    pub t_cost: u32,
+    /// Lanes.
+    pub p_cost: u32,
+}
+
+impl Default for KdfSpec {
+    fn default() -> Self {
+        KdfParams::default().into()
+    }
+}
+
+impl From<KdfParams> for KdfSpec {
+    fn from(p: KdfParams) -> Self {
+        Self {
+            m_cost_kib: p.m_cost_kib,
+            t_cost: p.t_cost,
+            p_cost: p.p_cost,
+        }
+    }
+}
+
+impl From<KdfSpec> for KdfParams {
+    fn from(s: KdfSpec) -> Self {
+        KdfParams {
+            m_cost_kib: s.m_cost_kib,
+            t_cost: s.t_cost,
+            p_cost: s.p_cost,
+        }
+    }
+}
+
+/// One container, in the private recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerSpec {
+    /// Short name, used in plan output and to refer to it on the command line.
+    pub name: String,
+    /// Size in bytes, before alignment.
+    pub bytes: u64,
+    /// Which vault slot holds this container's header.
+    pub slot: usize,
+    /// What the passphrase for this container is for.
+    pub role: RoleSpec,
+}
+
+/// How a given ISO should be booted.
+///
+/// Named for the initramfs family rather than the distribution, because the
+/// distribution is not what determines the boot recipe — the initramfs generator is.
+/// Which recipes are needed, and whether any require injection at all, is settled in
+/// `docs/BOOT-CHAIN.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootRecipe {
+    /// dracut's dmsquash-live module: Fedora, RHEL, openSUSE and relatives.
+    Dracut,
+    /// casper: Ubuntu and derivatives.
+    Casper,
+    /// Debian live-boot.
+    LiveBoot,
+    /// archiso.
+    Archiso,
+    /// Chainload an EFI binary from inside the ISO, with no kernel-level help.
+    EfiChainload,
+    /// Recipe not yet determined; the CLI refuses to boot these rather than guessing.
+    Unknown,
+}
+
+/// An ISO in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsoEntry {
+    /// Path relative to the payload partition root.
+    pub path: String,
+    /// Size in bytes, as recorded when cataloged.
+    pub bytes: u64,
+    /// Lowercase hex SHA-256 of the file.
+    ///
+    /// Recorded so boot can verify the image has not changed. An ISO silently
+    /// corrupted by a failing stick is a genuinely confusing failure to debug from the
+    /// symptoms alone.
+    pub sha256: String,
+    /// How to boot it.
+    pub recipe: BootRecipe,
+    /// Volume identifier from the image's Primary Volume Descriptor.
+    ///
+    /// dracut's `root=live:CDLABEL=` needs this exact string, so it is recorded at
+    /// catalog time rather than guessed at boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    /// Whether the image ships its own `/boot/grub/loopback.cfg`.
+    ///
+    /// When true the menu hands control to it instead of constructing a command line.
+    #[serde(default)]
+    pub has_loopback_cfg: bool,
+    /// Optional human label for the boot menu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Layout geometry, serializable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSpec {
+    /// Total device size in bytes.
+    pub device_bytes: u64,
+    /// ESP size in bytes.
+    pub esp_bytes: u64,
+    /// Whether a BIOS boot partition is present.
+    pub legacy_bios: bool,
+    /// Boundary alignment in bytes.
+    pub alignment: u64,
+}
+
+impl LayoutSpec {
+    /// Defaults for a device of a given size.
+    pub fn for_device(device_bytes: u64) -> Self {
+        Self {
+            device_bytes,
+            esp_bytes: oubliette_layout::DEFAULT_ESP_BYTES,
+            legacy_bios: false,
+            alignment: oubliette_layout::DEFAULT_ALIGNMENT,
+        }
+    }
+}
+
+/// The private build recipe. Never written to the stick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipe {
+    /// Format version, so a future change can be detected rather than misread.
+    pub format_version: u32,
+    /// A name for this stick, for the operator's benefit.
+    pub name: String,
+    /// Layout geometry.
+    pub layout: LayoutSpec,
+    /// Number of vault slots.
+    pub vault_slots: usize,
+    /// Vault wrapping KDF parameters.
+    #[serde(default)]
+    pub kdf: KdfSpec,
+    /// Public vault salt, lowercase hex. Generated at provision time if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_salt: Option<String>,
+    /// Containers to create.
+    #[serde(default, rename = "container")]
+    pub containers: Vec<ContainerSpec>,
+    /// ISO catalog.
+    #[serde(default, rename = "iso")]
+    pub isos: Vec<IsoEntry>,
+}
+
+/// What gets written to the stick.
+///
+/// Field for field, everything here is already observable without it: the salt and KDF
+/// parameters are needed to probe at all, the geometry is in the partition table, and
+/// the ISOs are files on a readable filesystem. Nothing about containers appears.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicManifest {
+    /// Format version.
+    pub format_version: u32,
+    /// Stick name.
+    pub name: String,
+    /// Layout geometry.
+    pub layout: LayoutSpec,
+    /// Vault slot count. Capacity, not occupancy.
+    pub vault_slots: usize,
+    /// Vault wrapping KDF parameters.
+    pub kdf: KdfSpec,
+    /// Public vault salt, lowercase hex.
+    pub vault_salt: String,
+    /// ISO catalog.
+    #[serde(default, rename = "iso")]
+    pub isos: Vec<IsoEntry>,
+}
+
+/// Why a recipe or manifest was rejected.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ManifestError {
+    /// TOML could not be parsed.
+    #[error("could not parse TOML: {0}")]
+    Toml(String),
+    /// TOML could not be produced.
+    #[error("could not serialize TOML: {0}")]
+    Serialize(String),
+    /// Unsupported format version.
+    #[error("manifest format version {found} is not supported (this build understands {FORMAT_VERSION})")]
+    UnsupportedVersion {
+        /// Version found in the document.
+        found: u32,
+    },
+    /// The vault salt was absent where one was required.
+    #[error("no vault salt: provision the stick first, or supply one in the recipe")]
+    MissingVaultSalt,
+    /// The vault salt was not valid hex of the right length.
+    #[error("vault salt must be {VAULT_SALT_LEN} bytes of lowercase hex ({expected} characters), got {got}")]
+    BadVaultSalt {
+        /// Expected character count.
+        expected: usize,
+        /// What was supplied.
+        got: usize,
+    },
+    /// The vault salt contained non-hex characters.
+    #[error("vault salt is not valid hex: {0}")]
+    VaultSaltNotHex(String),
+    /// Two containers claim the same slot.
+    #[error("containers '{a}' and '{b}' both claim vault slot {slot}")]
+    DuplicateSlot {
+        /// First container.
+        a: String,
+        /// Second container.
+        b: String,
+        /// The contested slot.
+        slot: usize,
+    },
+    /// A container names a slot the vault does not have.
+    #[error("container '{name}' claims slot {slot} but the vault has {slots} slots (0..{max})")]
+    SlotOutOfRange {
+        /// Container name.
+        name: String,
+        /// Claimed slot.
+        slot: usize,
+        /// Slot count.
+        slots: usize,
+        /// Highest valid index.
+        max: usize,
+    },
+    /// Two containers share a name.
+    #[error("duplicate container name '{0}'")]
+    DuplicateContainerName(String),
+    /// More than one container claims to be the real volume.
+    #[error("{0} containers are marked 'normal'; exactly one volume is the real one")]
+    MultipleNormalContainers(usize),
+    /// A duress role was declared with no decoy for it to open.
+    #[error("a duress passphrase needs a decoy container to open, but none is declared")]
+    DuressWithoutDecoy,
+    /// An ISO's SHA-256 was malformed.
+    #[error(
+        "ISO '{path}' has a malformed sha256: expected 64 lowercase hex characters, got {got}"
+    )]
+    BadIsoDigest {
+        /// Which ISO.
+        path: String,
+        /// What was supplied.
+        got: usize,
+    },
+    /// Two ISO entries share a path.
+    #[error("duplicate ISO path '{0}'")]
+    DuplicateIsoPath(String),
+}
+
+/// Decode and validate a hex vault salt.
+pub fn parse_vault_salt(s: &str) -> Result<[u8; VAULT_SALT_LEN], ManifestError> {
+    if s.len() != VAULT_SALT_LEN * 2 {
+        return Err(ManifestError::BadVaultSalt {
+            expected: VAULT_SALT_LEN * 2,
+            got: s.len(),
+        });
+    }
+    let bytes = hex::decode(s).map_err(|e| ManifestError::VaultSaltNotHex(e.to_string()))?;
+    let mut out = [0u8; VAULT_SALT_LEN];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn validate_isos(isos: &[IsoEntry]) -> Result<(), ManifestError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for iso in isos {
+        if iso.sha256.len() != 64 || !iso.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ManifestError::BadIsoDigest {
+                path: iso.path.clone(),
+                got: iso.sha256.len(),
+            });
+        }
+        if !seen.insert(iso.path.as_str()) {
+            return Err(ManifestError::DuplicateIsoPath(iso.path.clone()));
+        }
+    }
+    Ok(())
+}
+
+impl Recipe {
+    /// A recipe with conventional defaults.
+    pub fn new(name: impl Into<String>, device_bytes: u64) -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            name: name.into(),
+            layout: LayoutSpec::for_device(device_bytes),
+            vault_slots: oubliette_layout::DEFAULT_VAULT_SLOTS,
+            kdf: KdfSpec::default(),
+            vault_salt: None,
+            containers: Vec::new(),
+            isos: Vec::new(),
+        }
+    }
+
+    /// Parse a recipe from TOML, validating it.
+    pub fn from_toml(s: &str) -> Result<Self, ManifestError> {
+        let recipe: Recipe = toml::from_str(s).map_err(|e| ManifestError::Toml(e.to_string()))?;
+        recipe.validate()?;
+        Ok(recipe)
+    }
+
+    /// Render to TOML.
+    pub fn to_toml(&self) -> Result<String, ManifestError> {
+        toml::to_string_pretty(self).map_err(|e| ManifestError::Serialize(e.to_string()))
+    }
+
+    /// Check every rule the rest of the code then gets to assume.
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.format_version != FORMAT_VERSION {
+            return Err(ManifestError::UnsupportedVersion {
+                found: self.format_version,
+            });
+        }
+        if let Some(salt) = &self.vault_salt {
+            parse_vault_salt(salt)?;
+        }
+
+        let mut by_slot: std::collections::BTreeMap<usize, &str> = Default::default();
+        let mut names = std::collections::BTreeSet::new();
+        let mut normal = 0usize;
+        let mut has_decoy = false;
+        let mut has_duress = false;
+
+        for c in &self.containers {
+            if !names.insert(c.name.as_str()) {
+                return Err(ManifestError::DuplicateContainerName(c.name.clone()));
+            }
+            if c.slot >= self.vault_slots {
+                return Err(ManifestError::SlotOutOfRange {
+                    name: c.name.clone(),
+                    slot: c.slot,
+                    slots: self.vault_slots,
+                    max: self.vault_slots.saturating_sub(1),
+                });
+            }
+            if let Some(prev) = by_slot.insert(c.slot, c.name.as_str()) {
+                return Err(ManifestError::DuplicateSlot {
+                    a: prev.to_string(),
+                    b: c.name.clone(),
+                    slot: c.slot,
+                });
+            }
+            match c.role {
+                RoleSpec::Normal => normal += 1,
+                RoleSpec::Decoy => has_decoy = true,
+                RoleSpec::Duress => has_duress = true,
+                RoleSpec::ReadOnly => {}
+            }
+        }
+
+        if normal > 1 {
+            return Err(ManifestError::MultipleNormalContainers(normal));
+        }
+        // A duress passphrase that opens nothing is a passphrase that visibly fails
+        // under coercion, which is worse than having no duress passphrase at all.
+        if has_duress && !has_decoy {
+            return Err(ManifestError::DuressWithoutDecoy);
+        }
+
+        validate_isos(&self.isos)?;
+        Ok(())
+    }
+
+    /// The corresponding layout request.
+    pub fn layout_request(&self) -> LayoutRequest {
+        LayoutRequest {
+            device_bytes: self.layout.device_bytes,
+            esp_bytes: self.layout.esp_bytes,
+            legacy_bios: self.layout.legacy_bios,
+            vault_slots: self.vault_slots,
+            containers: self
+                .containers
+                .iter()
+                .map(|c| ContainerRequest::new(c.name.clone(), c.bytes))
+                .collect(),
+            alignment: self.layout.alignment,
+        }
+    }
+
+    /// Derive the public manifest.
+    ///
+    /// The only path from private to public. Every field is copied explicitly rather
+    /// than by a derive or a spread, so adding a private field cannot leak it by
+    /// default — the compiler says nothing, but there is nowhere for it to go.
+    pub fn public_manifest(&self) -> Result<PublicManifest, ManifestError> {
+        let salt = self
+            .vault_salt
+            .as_deref()
+            .ok_or(ManifestError::MissingVaultSalt)?;
+        parse_vault_salt(salt)?;
+        Ok(PublicManifest {
+            format_version: self.format_version,
+            name: self.name.clone(),
+            layout: self.layout,
+            vault_slots: self.vault_slots,
+            kdf: self.kdf,
+            vault_salt: salt.to_string(),
+            isos: self.isos.clone(),
+        })
+    }
+}
+
+impl PublicManifest {
+    /// Parse from TOML, validating.
+    pub fn from_toml(s: &str) -> Result<Self, ManifestError> {
+        let m: PublicManifest =
+            toml::from_str(s).map_err(|e| ManifestError::Toml(e.to_string()))?;
+        if m.format_version != FORMAT_VERSION {
+            return Err(ManifestError::UnsupportedVersion {
+                found: m.format_version,
+            });
+        }
+        parse_vault_salt(&m.vault_salt)?;
+        validate_isos(&m.isos)?;
+        Ok(m)
+    }
+
+    /// Render to TOML, with a header explaining to a reader what this file is.
+    pub fn to_toml(&self) -> Result<String, ManifestError> {
+        let body =
+            toml::to_string_pretty(self).map_err(|e| ManifestError::Serialize(e.to_string()))?;
+        Ok(format!(
+            "# oubliette public manifest.\n\
+             #\n\
+             # Everything in this file is public by necessity: the vault salt and KDF\n\
+             # parameters are required to attempt an unlock at all, the geometry is\n\
+             # already in the partition table, and the ISO files are sitting next to it.\n\
+             #\n\
+             # vault_slots is the vault's capacity, not how much of it is used. Nothing\n\
+             # here records how many containers exist, what they are for, or which slots\n\
+             # hold them. That is the point; do not add it.\n\
+             #\n\
+             # Generated by oubliette. Edit the private recipe instead.\n\
+             \n{body}"
+        ))
+    }
+
+    /// The vault salt as bytes.
+    pub fn salt_bytes(&self) -> Result<[u8; VAULT_SALT_LEN], ManifestError> {
+        parse_vault_salt(&self.vault_salt)
+    }
+
+    /// The vault KDF parameters.
+    pub fn kdf_params(&self) -> KdfParams {
+        self.kdf.into()
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "assertions are the point in tests"
+)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const SALT: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn three_role_recipe() -> Recipe {
+        let mut r = Recipe::new("fieldkit", 256 * GIB);
+        r.vault_salt = Some(SALT.to_string());
+        r.containers = vec![
+            ContainerSpec {
+                name: "real".into(),
+                bytes: 64 * GIB,
+                slot: 5,
+                role: RoleSpec::Normal,
+            },
+            ContainerSpec {
+                name: "decoy".into(),
+                bytes: 16 * GIB,
+                slot: 1,
+                role: RoleSpec::Decoy,
+            },
+            ContainerSpec {
+                name: "duress".into(),
+                bytes: 16 * GIB,
+                slot: 6,
+                role: RoleSpec::Duress,
+            },
+        ];
+        r.isos = vec![IsoEntry {
+            path: "fedora-42-workstation.iso".into(),
+            bytes: 2 * GIB,
+            sha256: "a".repeat(64),
+            recipe: BootRecipe::Dracut,
+            volume_id: Some("Fedora-WS-Live-42".into()),
+            has_loopback_cfg: false,
+            label: Some("Fedora 42 Workstation".into()),
+        }];
+        r
+    }
+
+    /// The load-bearing privacy property of this crate.
+    #[test]
+    fn public_manifest_leaks_nothing_private() {
+        let recipe = three_role_recipe();
+        recipe.validate().expect("recipe should be valid");
+        let public = recipe.public_manifest().expect("should derive");
+
+        // Check the serialized data, not the explanatory comment header, which
+        // legitimately talks about slots in order to tell a reader not to add any.
+        let data = toml::to_string_pretty(&public).expect("serialize");
+
+        // No container name, and no role spelling.
+        for needle in ["real", "decoy", "duress", "normal", "read-only"] {
+            assert!(
+                !data.contains(needle),
+                "public manifest leaked {needle:?}:\n{data}"
+            );
+        }
+        // No per-container slot assignment. `vault_slots` is a legitimate public
+        // field, so match the assignment key precisely rather than the bare word.
+        assert!(
+            !data.contains("slot ="),
+            "public manifest leaked a slot assignment:\n{data}"
+        );
+        assert!(
+            !data.contains("[[container]]"),
+            "public manifest leaked a container table"
+        );
+        // No container sizes, which would reveal how persistence is divided up.
+        for c in &recipe.containers {
+            assert!(
+                !data.contains(&c.bytes.to_string()),
+                "public manifest leaked the size of {}:\n{data}",
+                c.name
+            );
+        }
+
+        // And what it SHOULD contain is there.
+        assert!(data.contains(SALT), "salt is required to probe");
+        assert!(
+            data.contains("vault_slots = 8"),
+            "slot count is capacity, and is public"
+        );
+        assert!(data.contains("fedora-42-workstation.iso"));
+
+        // The header is present and says why.
+        let full = public.to_toml().expect("serialize");
+        assert!(full.starts_with("# oubliette public manifest."));
+        assert!(full.contains("capacity, not how much of it is used"));
+    }
+
+    #[test]
+    fn public_manifest_round_trips() {
+        let public = three_role_recipe().public_manifest().expect("derive");
+        let toml = public.to_toml().expect("serialize");
+        let back = PublicManifest::from_toml(&toml).expect("parse");
+        assert_eq!(public, back);
+        assert_eq!(
+            back.salt_bytes().expect("salt"),
+            parse_vault_salt(SALT).expect("salt")
+        );
+        assert_eq!(back.kdf_params(), KdfParams::default());
+    }
+
+    #[test]
+    fn recipe_round_trips() {
+        let recipe = three_role_recipe();
+        let toml = recipe.to_toml().expect("serialize");
+        let back = Recipe::from_toml(&toml).expect("parse");
+        assert_eq!(recipe, back);
+    }
+
+    #[test]
+    fn a_recipe_feeds_the_layout_planner() {
+        let recipe = three_role_recipe();
+        let layout = oubliette_layout::plan(&recipe.layout_request()).expect("should plan");
+        assert_eq!(layout.containers.len(), 3);
+        assert_eq!(
+            layout.container("real").expect("real").extent.length,
+            64 * GIB
+        );
+        assert!(layout.vault_slots >= recipe.containers.len());
+    }
+
+    #[test]
+    fn rejects_two_containers_in_one_slot() {
+        let mut r = three_role_recipe();
+        r.containers[1].slot = 5;
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::DuplicateSlot {
+                a: "real".into(),
+                b: "decoy".into(),
+                slot: 5
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_a_slot_the_vault_does_not_have() {
+        let mut r = three_role_recipe();
+        r.containers[0].slot = 8;
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::SlotOutOfRange {
+                name: "real".into(),
+                slot: 8,
+                slots: 8,
+                max: 7
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_more_than_one_real_volume() {
+        let mut r = three_role_recipe();
+        r.containers[1].role = RoleSpec::Normal;
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::MultipleNormalContainers(2)
+        );
+    }
+
+    #[test]
+    fn rejects_duress_with_nothing_to_open() {
+        // A duress passphrase that visibly fails is worse than none: it tells the
+        // person applying the coercion that they have found something.
+        let mut r = Recipe::new("x", 64 * GIB);
+        r.vault_salt = Some(SALT.to_string());
+        r.containers = vec![
+            ContainerSpec {
+                name: "real".into(),
+                bytes: 8 * GIB,
+                slot: 0,
+                role: RoleSpec::Normal,
+            },
+            ContainerSpec {
+                name: "duress".into(),
+                bytes: 8 * GIB,
+                slot: 1,
+                role: RoleSpec::Duress,
+            },
+        ];
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::DuressWithoutDecoy
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_container_names() {
+        let mut r = three_role_recipe();
+        r.containers[1].name = "real".into();
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::DuplicateContainerName("real".into())
+        );
+    }
+
+    #[test]
+    fn rejects_a_bad_salt() {
+        let mut r = three_role_recipe();
+        r.vault_salt = Some("abcd".into());
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::BadVaultSalt {
+                expected: 64,
+                got: 4
+            }
+        );
+
+        r.vault_salt = Some("z".repeat(64));
+        assert!(matches!(
+            r.validate().expect_err("should fail"),
+            ManifestError::VaultSaltNotHex(_)
+        ));
+    }
+
+    #[test]
+    fn public_manifest_needs_a_salt() {
+        let mut r = three_role_recipe();
+        r.vault_salt = None;
+        assert_eq!(
+            r.public_manifest().expect_err("should fail"),
+            ManifestError::MissingVaultSalt
+        );
+        // The recipe itself is still valid without one: provisioning generates it.
+        r.validate().expect("a recipe with no salt yet is valid");
+    }
+
+    #[test]
+    fn rejects_a_malformed_iso_digest() {
+        let mut r = three_role_recipe();
+        r.isos[0].sha256 = "short".into();
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::BadIsoDigest {
+                path: "fedora-42-workstation.iso".into(),
+                got: 5
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_iso_paths() {
+        let mut r = three_role_recipe();
+        let dup = r.isos[0].clone();
+        r.isos.push(dup);
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::DuplicateIsoPath("fedora-42-workstation.iso".into())
+        );
+    }
+
+    #[test]
+    fn rejects_an_unknown_format_version() {
+        let mut r = three_role_recipe();
+        r.format_version = 99;
+        assert_eq!(
+            r.validate().expect_err("should fail"),
+            ManifestError::UnsupportedVersion { found: 99 }
+        );
+    }
+
+    #[test]
+    fn roles_map_to_the_vault_enum() {
+        assert_eq!(Role::from(RoleSpec::Normal), Role::Normal);
+        assert_eq!(Role::from(RoleSpec::Decoy), Role::Decoy);
+        assert_eq!(Role::from(RoleSpec::Duress), Role::Duress);
+        assert_eq!(Role::from(RoleSpec::ReadOnly), Role::ReadOnly);
+    }
+
+    #[test]
+    fn kdf_spec_round_trips_through_vault_params() {
+        let p = KdfParams {
+            m_cost_kib: 123456,
+            t_cost: 7,
+            p_cost: 2,
+        };
+        assert_eq!(KdfParams::from(KdfSpec::from(p)), p);
+        assert_eq!(KdfSpec::default(), KdfSpec::from(KdfParams::default()));
+    }
+
+    #[test]
+    fn a_hand_written_recipe_parses() {
+        // What a user actually types. Keep this readable; it is the documentation.
+        let src = r#"
+format_version = 1
+name = "fieldkit"
+vault_slots = 8
+vault_salt = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+[layout]
+device_bytes = 274877906944
+esp_bytes = 536870912
+legacy_bios = false
+alignment = 4194304
+
+[kdf]
+m_cost_kib = 65536
+t_cost = 4
+p_cost = 1
+
+[[container]]
+name = "work"
+bytes = 68719476736
+slot = 3
+role = "normal"
+
+[[container]]
+name = "cover"
+bytes = 17179869184
+slot = 0
+role = "decoy"
+
+[[container]]
+name = "panic"
+bytes = 17179869184
+slot = 7
+role = "duress"
+
+[[iso]]
+path = "fedora-42.iso"
+bytes = 2147483648
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+recipe = "dracut"
+label = "Fedora 42"
+"#;
+        let r = Recipe::from_toml(src).expect("should parse");
+        assert_eq!(r.name, "fieldkit");
+        assert_eq!(r.containers.len(), 3);
+        assert_eq!(r.containers[0].role, RoleSpec::Normal);
+        assert_eq!(r.isos[0].recipe, BootRecipe::Dracut);
+        assert_eq!(r.kdf.m_cost_kib, 65536);
+        // And it plans.
+        oubliette_layout::plan(&r.layout_request()).expect("should plan");
+    }
+}

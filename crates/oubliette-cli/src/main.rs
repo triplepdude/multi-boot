@@ -1,0 +1,1006 @@
+//! `oubliette` — provision and unlock a multi-boot encrypted USB stick.
+//!
+//! See `docs/ARCHITECTURE.md` for the design and `docs/THREAT-MODEL.md` for what the
+//! encryption and the duress passphrase do and do not protect against. Read the latter
+//! before relying on either.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use oubliette_cli::{boot, catalog, device, passphrase, provision, scratch, unlock};
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use oubliette_manifest::{PublicManifest, Recipe};
+use oubliette_sys::{DryRun, Live, Sys};
+use zeroize::Zeroizing;
+
+/// Provision and unlock a multi-boot encrypted USB stick.
+#[derive(Parser)]
+#[command(name = "oubliette", version, about, long_about = None)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Show the layout a recipe produces, without touching anything.
+    Plan {
+        /// Path to the private recipe.
+        #[arg(long, short)]
+        recipe: PathBuf,
+        /// Override the device size the recipe assumes, in bytes.
+        #[arg(long)]
+        device_bytes: Option<u64>,
+    },
+    /// Write a stick from a recipe. Destroys everything on the target device.
+    Provision {
+        /// Path to the private recipe.
+        #[arg(long, short)]
+        recipe: PathBuf,
+        /// Whole-device path, e.g. /dev/sdb. Not a partition.
+        #[arg(long, short)]
+        device: PathBuf,
+        /// Print what would happen and exit.
+        #[arg(long)]
+        dry_run: bool,
+        /// Required to actually write. Without it, provisioning refuses.
+        #[arg(long)]
+        yes: bool,
+        /// Read passphrases from this file, one per container in recipe order.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Skip the random fill of the persistence partition.
+        ///
+        /// Makes provisioning fast and the vault's count-deniability false. The tool
+        /// says so, loudly, every time.
+        #[arg(long)]
+        no_random_fill: bool,
+    },
+    /// Unlock a container. The role sealed with the passphrase decides what happens.
+    Unlock {
+        /// Whole-device path, e.g. /dev/sdb.
+        #[arg(long, short)]
+        device: PathBuf,
+        /// Name for the device-mapper node.
+        #[arg(long, default_value = "oubliette")]
+        mapper_name: String,
+        /// Map read-only whatever the role says.
+        #[arg(long)]
+        read_only: bool,
+        /// Read the passphrase from this file instead of prompting.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Read the passphrase from stdin instead of prompting.
+        #[arg(long)]
+        passphrase_stdin: bool,
+    },
+    /// Show the public manifest and partition table of a provisioned stick.
+    Status {
+        /// Whole-device path, e.g. /dev/sdb.
+        #[arg(long, short)]
+        device: PathBuf,
+        /// Read the manifest from this path instead of the stick.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Add an ISO to the catalog, probing it to work out how it boots.
+    CatalogAdd {
+        /// Path to the private recipe, updated in place.
+        #[arg(long, short)]
+        recipe: PathBuf,
+        /// The ISO file to probe.
+        #[arg(long)]
+        iso: PathBuf,
+        /// Name it will have on the payload partition. Defaults to the file's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Add it even if no boot recipe was recognized.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Re-hash the cataloged images and report any that have changed.
+    CatalogVerify {
+        /// Path to the private recipe.
+        #[arg(long, short)]
+        recipe: PathBuf,
+        /// Directory holding the images, e.g. a mounted payload partition's /isos.
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Print the boot menu a recipe would produce, without writing anything.
+    BootMenu {
+        /// Path to the private recipe.
+        #[arg(long, short)]
+        recipe: PathBuf,
+        /// Payload filesystem UUID the menu should search for.
+        #[arg(long)]
+        payload_uuid: String,
+        /// Directory holding the images on the payload partition.
+        #[arg(long, default_value = provision::DEFAULT_ISO_DIR)]
+        iso_dir: String,
+        /// Emit a persistence variant for each image that supports one.
+        #[arg(long)]
+        persistence: bool,
+    },
+    /// Rebuild and reinstall the boot chain on an already-provisioned stick.
+    BootInstall {
+        /// Path to the private recipe.
+        #[arg(long, short)]
+        recipe: PathBuf,
+        /// Whole-device path, e.g. /dev/sdb.
+        #[arg(long, short)]
+        device: PathBuf,
+        /// Print what would happen and exit.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Write a starter recipe to stdout.
+    Init {
+        /// Device size in bytes the recipe should assume.
+        #[arg(long)]
+        device_bytes: u64,
+        /// Name for the stick.
+        #[arg(long, default_value = "my-stick")]
+        name: String,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("oubliette: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Anything that stops a command.
+#[derive(Debug, thiserror::Error)]
+enum CliError {
+    #[error("could not read {path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("recipe: {0}")]
+    Manifest(#[from] oubliette_manifest::ManifestError),
+    #[error("layout: {0}")]
+    Layout(#[from] oubliette_layout::LayoutError),
+    #[error(transparent)]
+    Provision(#[from] provision::ProvisionError),
+    #[error(transparent)]
+    Unlock(#[from] unlock::UnlockError),
+    #[error(transparent)]
+    Device(#[from] device::DeviceError),
+    #[error(transparent)]
+    Passphrase(#[from] passphrase::PassphraseError),
+    #[error("could not prepare scratch space: {0}")]
+    Scratch(std::io::Error),
+    #[error(
+        "refusing to write to {device} without --yes.\n  \
+         This erases everything on the device. Re-run with --dry-run to see the plan first."
+    )]
+    NeedsConfirmation { device: String },
+    #[error("vault: {0}")]
+    Vault(#[from] oubliette_vault::VaultError),
+    #[error("catalog: {0}")]
+    Catalog(#[from] catalog::CatalogError),
+    #[error("boot menu: {0}")]
+    BootMenu(#[from] oubliette_boot::BootError),
+    #[error("boot chain: {0}")]
+    BootInstall(#[from] boot::BootInstallError),
+    #[error(transparent)]
+    Sys(#[from] oubliette_sys::SysError),
+    #[error("{0} cataloged image(s) did not verify")]
+    CatalogMismatch(usize),
+    #[error(
+        "{path} has {found} passphrase(s) but the recipe declares {needed} container(s).\n  \
+         The file needs one passphrase per container, one per line, in recipe order."
+    )]
+    PassphraseCount {
+        path: String,
+        found: usize,
+        needed: usize,
+    },
+    #[error(
+        "containers {first:?} and {second:?} were given the same passphrase.\n  \
+         Each needs its own: sharing one means a duress passphrase would open the real \
+         volume, or the reverse, and probing returns the lowest matching slot so the \
+         mistake would not be visible."
+    )]
+    DuplicatePassphrase { first: String, second: String },
+}
+
+fn read_to_string(path: &PathBuf) -> Result<String, CliError> {
+    std::fs::read_to_string(path).map_err(|source| CliError::Read {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+fn dispatch(cli: Cli) -> Result<(), CliError> {
+    match cli.command {
+        Command::Init { device_bytes, name } => cmd_init(device_bytes, &name),
+        Command::Plan {
+            recipe,
+            device_bytes,
+        } => cmd_plan(&recipe, device_bytes),
+        Command::Provision {
+            recipe,
+            device,
+            dry_run,
+            yes,
+            passphrase_file,
+            no_random_fill,
+        } => cmd_provision(
+            &recipe,
+            device,
+            dry_run,
+            yes,
+            passphrase_file,
+            !no_random_fill,
+        ),
+        Command::Unlock {
+            device,
+            mapper_name,
+            read_only,
+            passphrase_file,
+            passphrase_stdin,
+        } => cmd_unlock(
+            device,
+            mapper_name,
+            read_only,
+            passphrase_file,
+            passphrase_stdin,
+        ),
+        Command::Status { device, manifest } => cmd_status(device, manifest),
+        Command::CatalogAdd {
+            recipe,
+            iso,
+            name,
+            force,
+        } => cmd_catalog_add(&recipe, &iso, name, force),
+        Command::CatalogVerify { recipe, dir } => cmd_catalog_verify(&recipe, &dir),
+        Command::BootMenu {
+            recipe,
+            payload_uuid,
+            iso_dir,
+            persistence,
+        } => cmd_boot_menu(&recipe, &payload_uuid, &iso_dir, persistence),
+        Command::BootInstall {
+            recipe,
+            device,
+            dry_run,
+        } => cmd_boot_install(&recipe, device, dry_run),
+    }
+}
+
+fn cmd_catalog_add(
+    recipe_path: &PathBuf,
+    iso: &Path,
+    name: Option<String>,
+    force: bool,
+) -> Result<(), CliError> {
+    let mut recipe = load_recipe(recipe_path, None)?;
+    let name = name.unwrap_or_else(|| {
+        iso.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image.iso".into())
+    });
+
+    let found = catalog::describe(iso, &name)?;
+    println!("{}", iso.display());
+    println!("  name on stick:  {}", found.entry.path);
+    println!("  size:           {}", human(found.entry.bytes));
+    println!(
+        "  volume id:      {}",
+        found.entry.volume_id.as_deref().unwrap_or("(none)")
+    );
+    println!("  boot recipe:    {:?}", found.entry.recipe);
+    println!("  own loopback:   {}", found.entry.has_loopback_cfg);
+    println!("  EFI bootable:   {}", found.efi_bootable);
+    println!(
+        "  markers:        {}",
+        if found.markers.is_empty() {
+            "(none)".to_string()
+        } else {
+            found.markers.join(", ")
+        }
+    );
+    println!("  sha256:         {}", found.entry.sha256);
+
+    catalog::add(&mut recipe, found, force)?;
+    let toml = recipe.to_toml()?;
+    std::fs::write(recipe_path, &toml).map_err(|source| CliError::Read {
+        path: recipe_path.display().to_string(),
+        source,
+    })?;
+    println!();
+    println!("added to {}", recipe_path.display());
+    println!(
+        "Copy the image to {}/ on the payload partition, then run `oubliette boot-install`.",
+        provision::DEFAULT_ISO_DIR
+    );
+    Ok(())
+}
+
+fn cmd_catalog_verify(recipe_path: &PathBuf, dir: &Path) -> Result<(), CliError> {
+    let recipe = load_recipe(recipe_path, None)?;
+    let results = catalog::verify(&recipe, dir);
+    if results.is_empty() {
+        println!("no images cataloged");
+        return Ok(());
+    }
+    let mut problems = 0;
+    for r in &results {
+        match &r.state {
+            catalog::VerifyState::Ok => println!("ok       {}", r.path),
+            catalog::VerifyState::Missing => {
+                problems += 1;
+                println!("MISSING  {}", r.path);
+            }
+            catalog::VerifyState::Unreadable(e) => {
+                problems += 1;
+                println!("ERROR    {}  ({e})", r.path);
+            }
+            catalog::VerifyState::Changed { expected, actual } => {
+                problems += 1;
+                println!("CHANGED  {}", r.path);
+                println!("           expected {expected}");
+                println!("           actual   {actual}");
+            }
+        }
+    }
+    println!();
+    if problems == 0 {
+        println!("{} image(s) verified", results.len());
+        Ok(())
+    } else {
+        Err(CliError::CatalogMismatch(problems))
+    }
+}
+
+fn menu_options(
+    payload_uuid: &str,
+    iso_dir: &str,
+    persistence: bool,
+) -> oubliette_boot::MenuOptions {
+    oubliette_boot::MenuOptions {
+        payload: oubliette_boot::PayloadLocation::new(payload_uuid, iso_dir),
+        offer_persistence: persistence,
+        ..Default::default()
+    }
+}
+
+fn cmd_boot_menu(
+    recipe_path: &PathBuf,
+    payload_uuid: &str,
+    iso_dir: &str,
+    persistence: bool,
+) -> Result<(), CliError> {
+    let mut recipe = load_recipe(recipe_path, None)?;
+    // A menu can be rendered before the stick is provisioned, when no salt exists yet;
+    // the salt is irrelevant to the menu, so supply a placeholder rather than refuse.
+    if recipe.vault_salt.is_none() {
+        recipe.vault_salt = Some("0".repeat(64));
+    }
+    let manifest = recipe.public_manifest()?;
+    print!(
+        "{}",
+        oubliette_boot::generate(&manifest, &menu_options(payload_uuid, iso_dir, persistence))?
+    );
+    Ok(())
+}
+
+fn cmd_boot_install(recipe_path: &PathBuf, device: PathBuf, dry_run: bool) -> Result<(), CliError> {
+    let mut recipe = load_recipe(recipe_path, None)?;
+    if recipe.vault_salt.is_none() {
+        recipe.vault_salt = Some("0".repeat(64));
+    }
+    let layout = oubliette_layout::plan(&recipe.layout_request())?;
+    let manifest = recipe.public_manifest()?;
+
+    let esp = provision::partition_path(&device, layout.esp().number);
+    let payload = provision::partition_path(&device, layout.payload().number);
+    let scratch = scratch::Scratch::namespaced(&recipe.name).map_err(CliError::Scratch)?;
+    let mut say = |s: &str| println!("{s}");
+
+    if dry_run {
+        let mut sys = Sys::new(DryRun::default());
+        let uuid = sys.fs_uuid(&payload)?;
+        boot::install(
+            &mut sys,
+            &esp,
+            &manifest,
+            &uuid,
+            provision::DEFAULT_ISO_DIR,
+            layout.persistence().number,
+            &scratch,
+            &mut say,
+        )?;
+        println!();
+        println!("commands that would run:");
+        for line in sys.into_runner().lines() {
+            println!("  {line}");
+        }
+    } else {
+        let mut sys = Sys::new(Live);
+        let uuid = sys.fs_uuid(&payload)?;
+        println!("payload filesystem UUID is {uuid}");
+        boot::install(
+            &mut sys,
+            &esp,
+            &manifest,
+            &uuid,
+            provision::DEFAULT_ISO_DIR,
+            layout.persistence().number,
+            &scratch,
+            &mut say,
+        )?;
+        sys.sync()?;
+        println!("boot chain installed");
+    }
+    Ok(())
+}
+
+fn cmd_init(device_bytes: u64, name: &str) -> Result<(), CliError> {
+    let gib = device_bytes / (1024 * 1024 * 1024);
+    // Sized as fractions of the device so the starter recipe plans on first try.
+    let real = (device_bytes / 4).max(oubliette_layout::MIN_CONTAINER_BYTES);
+    let decoy = (device_bytes / 16).max(oubliette_layout::MIN_CONTAINER_BYTES);
+    println!(
+        r#"# oubliette recipe -- PRIVATE. Keep this off the stick.
+#
+# This file records which vault slots hold which containers and what each
+# passphrase is for. That is exactly what the vault exists to hide, so writing it
+# to the stick would undo the design. `oubliette provision` derives a reduced
+# public manifest for the stick itself.
+#
+# Device: {gib} GiB
+
+format_version = 1
+name = "{name}"
+vault_slots = 8
+
+[layout]
+device_bytes = {device_bytes}
+esp_bytes = {esp}
+legacy_bios = false
+alignment = {align}
+
+# Argon2id cost for the vault's header-wrapping layer. Every unlock attempt pays
+# this once per slot, so it is a cost ceiling as much as a security parameter.
+# It governs how expensive it is to work out WHICH slots are real; the volume
+# key itself is protected by the LUKS2 keyslot KDF, which is separate.
+[kdf]
+m_cost_kib = 65536
+t_cost = 4
+p_cost = 1
+
+# The real volume.
+[[container]]
+name = "work"
+bytes = {real}
+slot = 3
+role = "normal"
+
+# A decoy. Put plausible, unimportant content here. Hand over this passphrase
+# if you want to comply without destroying anything.
+[[container]]
+name = "cover"
+bytes = {decoy}
+slot = 0
+role = "decoy"
+
+# A duress passphrase. Opens the decoy AND scrubs every other vault slot, which
+# revokes the real volume's passphrase. Read docs/DURESS.md before relying on
+# this: it does not erase ciphertext, it is useless against an adversary who
+# imaged the stick first, and on flash media the overwrite may not destroy the
+# old blocks at all.
+[[container]]
+name = "panic"
+bytes = {decoy}
+slot = 7
+role = "duress"
+"#,
+        gib = gib,
+        name = name,
+        device_bytes = device_bytes,
+        esp = oubliette_layout::DEFAULT_ESP_BYTES,
+        align = oubliette_layout::DEFAULT_ALIGNMENT,
+        real = real,
+        decoy = decoy,
+    );
+    Ok(())
+}
+
+fn load_recipe(path: &PathBuf, device_bytes: Option<u64>) -> Result<Recipe, CliError> {
+    let mut recipe = Recipe::from_toml(&read_to_string(path)?)?;
+    if let Some(b) = device_bytes {
+        recipe.layout.device_bytes = b;
+    }
+    Ok(recipe)
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+fn cmd_plan(recipe_path: &PathBuf, device_bytes: Option<u64>) -> Result<(), CliError> {
+    let recipe = load_recipe(recipe_path, device_bytes)?;
+    let layout = oubliette_layout::plan(&recipe.layout_request())?;
+
+    println!("stick: {}", recipe.name);
+    println!("device: {}", human(recipe.layout.device_bytes));
+    println!();
+    println!("partitions");
+    println!(
+        "  {:<4} {:<13} {:<12} {:<12} filesystem",
+        "#", "name", "start", "size"
+    );
+    for p in &layout.partitions {
+        println!(
+            "  {:<4} {:<13} {:<12} {:<12} {:?}",
+            p.number,
+            p.name,
+            human(p.start),
+            human(p.bytes),
+            p.filesystem
+        );
+    }
+
+    println!();
+    println!(
+        "vault: {} slots, {} at the front of the persistence partition",
+        layout.vault_slots,
+        human(layout.vault_bytes)
+    );
+    if layout.containers.is_empty() {
+        println!("  (no containers declared)");
+    } else {
+        println!(
+            "  {:<13} {:<12} {:<12} {:<12} role",
+            "container", "slot", "offset", "size"
+        );
+        for c in &layout.containers {
+            let spec = recipe
+                .containers
+                .iter()
+                .find(|s| s.name == c.name)
+                .ok_or(oubliette_layout::LayoutError::EmptyContainerName)?;
+            println!(
+                "  {:<13} {:<12} {:<12} {:<12} {:?}",
+                c.name,
+                spec.slot,
+                human(c.extent.offset),
+                human(c.extent.length),
+                spec.role
+            );
+        }
+    }
+    println!(
+        "  slack: {} (filled with random bytes, not usable space)",
+        human(layout.persistence_slack)
+    );
+
+    println!();
+    println!(
+        "provisioning will overwrite {} with random bytes.",
+        human(layout.random_fill_bytes())
+    );
+    for (label, rate) in [
+        ("USB 2 (~30 MB/s)", 30_000_000u64),
+        ("USB 3 (~300 MB/s)", 300_000_000),
+    ] {
+        if let Some(secs) = layout.fill_estimate(rate) {
+            println!("  {label}: about {} min", secs.div_ceil(60));
+        }
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a CLI command takes what the flags give it"
+)]
+fn cmd_provision(
+    recipe_path: &PathBuf,
+    device: PathBuf,
+    dry_run: bool,
+    yes: bool,
+    passphrase_file: Option<PathBuf>,
+    fill: bool,
+) -> Result<(), CliError> {
+    let mut recipe = load_recipe(recipe_path, None)?;
+    if !dry_run && !yes {
+        return Err(CliError::NeedsConfirmation {
+            device: device.display().to_string(),
+        });
+    }
+
+    // Mint a salt if the recipe has none, and tell the user to save it: without the
+    // salt the vault cannot be probed, so losing it loses the stick.
+    let minted = if recipe.vault_salt.is_none() {
+        let salt = oubliette_vault::generate_vault_salt();
+        let hex = hex::encode(salt);
+        recipe.vault_salt = Some(hex.clone());
+        Some(hex)
+    } else {
+        None
+    };
+
+    // One passphrase per container, in recipe order.
+    let mut secrets = Vec::new();
+    if let Some(file) = passphrase_file.as_deref() {
+        // Read every line up front. Calling the single-passphrase reader once per
+        // container hands each of them the FIRST line, which silently gives every
+        // container the same passphrase -- and so makes the duress passphrase
+        // identical to the real one.
+        let all = passphrase::read_all(file)?;
+        if all.len() != recipe.containers.len() {
+            return Err(CliError::PassphraseCount {
+                path: file.display().to_string(),
+                found: all.len(),
+                needed: recipe.containers.len(),
+            });
+        }
+        for (c, p) in recipe.containers.iter().zip(all) {
+            secrets.push(provision::ContainerSecret {
+                name: c.name.clone(),
+                passphrase: p,
+            });
+        }
+    } else {
+        let source = passphrase::Source::Prompt;
+        for c in &recipe.containers {
+            let p: Zeroizing<Vec<u8>> = passphrase::read_confirmed(
+                &source,
+                &format!("Passphrase for container '{}' ({:?}): ", c.name, c.role),
+            )?;
+            secrets.push(provision::ContainerSecret {
+                name: c.name.clone(),
+                passphrase: p,
+            });
+        }
+    }
+
+    // Two containers sharing a passphrase is never intended and is dangerous: the
+    // duress passphrase would open the real volume, or the reverse. Probing returns
+    // the lowest matching slot, so the mistake is silent.
+    for (i, a) in secrets.iter().enumerate() {
+        for b in secrets.iter().skip(i + 1) {
+            if a.passphrase.as_slice() == b.passphrase.as_slice() {
+                return Err(CliError::DuplicatePassphrase {
+                    first: a.name.clone(),
+                    second: b.name.clone(),
+                });
+            }
+        }
+    }
+
+    let scratch = scratch::Scratch::namespaced(&recipe.name).map_err(CliError::Scratch)?;
+    if !scratch.ram_backed() {
+        eprintln!(
+            "warning: no RAM-backed filesystem available; transient LUKS2 headers will \
+             be written to {} and only best-effort scrubbed.",
+            scratch.dir().display()
+        );
+    }
+
+    let cost = provision::KeyslotCost::default();
+    // Argon2's memory cost is required at unlock, not merely preferred: a machine that
+    // cannot allocate it refuses to open the container rather than taking longer.
+    if !cost.plausible_on(1024 * 1024 * 1024) {
+        eprintln!(
+            "warning: the LUKS2 keyslot KDF needs {} MiB at every unlock. A machine that \
+             cannot allocate it will refuse to open this container, not merely be slower.",
+            cost.unlock_memory_bytes() / (1024 * 1024)
+        );
+    }
+
+    // The machine-readable progress lines are for a graphical caller; on a console
+    // they would print a control character and a byte count, so they are dropped and
+    // the human lines beside them are what gets shown.
+    let mut say = |s: &str| {
+        if provision::parse_progress(s).is_none() {
+            println!("{s}");
+        }
+    };
+    let mut opts = provision::Options {
+        device: device.clone(),
+        secrets,
+        keyslot_cost: cost,
+        scratch: &scratch,
+        progress: &mut say,
+        fill_persistence: fill,
+    };
+
+    let result = if dry_run {
+        let mut sys = Sys::new(DryRun::default());
+        let out = provision::run(&mut sys, &recipe, &mut opts)?;
+        println!();
+        println!("commands that would run:");
+        for line in sys.into_runner().lines() {
+            println!("  {line}");
+        }
+        out
+    } else {
+        let mut sys = Sys::new(Live);
+        provision::run(&mut sys, &recipe, &mut opts)?
+    };
+
+    println!();
+    println!(
+        "wrote {} partitions; vault is {} across {} slots",
+        result.layout.partitions.len(),
+        human(result.vault.len() as u64),
+        result.layout.vault_slots
+    );
+    println!();
+    if let Some(hex) = minted {
+        println!("A vault salt was generated for this stick:");
+        println!("  {hex}");
+        println!("It is public, but it is also required to unlock. Save it in your recipe.");
+        println!();
+    }
+    println!(
+        "Write this to {} on the payload partition:",
+        oubliette_manifest::PUBLIC_MANIFEST_NAME
+    );
+    println!();
+    print!("{}", result.public_manifest);
+    Ok(())
+}
+
+fn cmd_unlock(
+    device: PathBuf,
+    mapper_name: String,
+    read_only: bool,
+    passphrase_file: Option<PathBuf>,
+    passphrase_stdin: bool,
+) -> Result<(), CliError> {
+    let manifest = load_stick_manifest(&device, None)?;
+    let layout = oubliette_layout::plan(&manifest_layout_request(&manifest))?;
+    let persistence = provision::partition_path(&device, layout.persistence().number);
+
+    let source = passphrase::source_from_args(passphrase_file.as_deref(), passphrase_stdin);
+    let pass = passphrase::read(&source, "Passphrase: ")?;
+
+    let scratch = scratch::Scratch::namespaced(&mapper_name).map_err(CliError::Scratch)?;
+    let mut say = |s: &str| eprintln!("{s}");
+    let mut opts = unlock::Options {
+        mapper_name,
+        force_read_only: read_only,
+        scratch: &scratch,
+        progress: &mut say,
+    };
+
+    let mut sys = Sys::new(Live);
+    let outcome = unlock::unlock(&mut sys, &manifest, &pass, &persistence, &mut opts)?;
+
+    // Deliberately uniform output. A duress unlock prints exactly what a normal one
+    // prints, because anything else would announce itself to whoever is watching.
+    if let Some(m) = &outcome.mapper {
+        println!("{}", m.display());
+    }
+    Ok(())
+}
+
+fn manifest_layout_request(m: &PublicManifest) -> oubliette_layout::LayoutRequest {
+    oubliette_layout::LayoutRequest {
+        device_bytes: m.layout.device_bytes,
+        esp_bytes: m.layout.esp_bytes,
+        legacy_bios: m.layout.legacy_bios,
+        vault_slots: m.vault_slots,
+        // Container sizes are not in the public manifest by design. The persistence
+        // partition's position depends only on its total size, which is determined by
+        // the vault and the containers... so an empty list would misplace it.
+        //
+        // Rather than guess, the persistence partition is located from the partition
+        // table on the device, not from a replanned layout. See load_stick_manifest.
+        containers: Vec::new(),
+        alignment: m.layout.alignment,
+    }
+}
+
+fn load_stick_manifest(
+    device: &Path,
+    override_path: Option<PathBuf>,
+) -> Result<PublicManifest, CliError> {
+    if let Some(p) = override_path {
+        return Ok(PublicManifest::from_toml(&read_to_string(&p)?)?);
+    }
+    // The payload partition holds the manifest, but mounting exFAT needs a driver and
+    // root. Until the mount path is implemented, require --manifest and say so clearly
+    // rather than failing with something cryptic.
+    Err(CliError::Read {
+        path: format!(
+            "{} on the payload partition of {}",
+            oubliette_manifest::PUBLIC_MANIFEST_NAME,
+            device.display()
+        ),
+        source: std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "reading the manifest off the stick is not implemented yet; pass --manifest <path>",
+        ),
+    })
+}
+
+fn cmd_status(device: PathBuf, manifest: Option<PathBuf>) -> Result<(), CliError> {
+    let m = load_stick_manifest(&device, manifest)?;
+    println!("stick:       {}", m.name);
+    println!("format:      {}", m.format_version);
+    println!("device:      {}", human(m.layout.device_bytes));
+    println!("vault slots: {} (capacity, not occupancy)", m.vault_slots);
+    println!(
+        "vault kdf:   argon2id m={} KiB t={} p={}",
+        m.kdf.m_cost_kib, m.kdf.t_cost, m.kdf.p_cost
+    );
+    println!("vault salt:  {}", m.vault_salt);
+    println!();
+    if m.isos.is_empty() {
+        println!("no ISOs cataloged");
+    } else {
+        println!("ISOs");
+        for iso in &m.isos {
+            println!(
+                "  {:<40} {:>10}  {:?}  {}",
+                iso.path,
+                human(iso.bytes),
+                iso.recipe,
+                &iso.sha256[..16]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_sizes_read_sensibly() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(512), "512 B");
+        assert_eq!(human(1024), "1.0 KiB");
+        assert_eq!(human(1536), "1.5 KiB");
+        assert_eq!(human(64 * 1024 * 1024 * 1024), "64.0 GiB");
+    }
+
+    #[test]
+    fn the_starter_recipe_parses_and_plans() {
+        // `oubliette init` output must be immediately usable, or the first thing a new
+        // user does is debug our template.
+        for gib in [8u64, 32, 256, 2048] {
+            let bytes = gib * 1024 * 1024 * 1024;
+            // Reproduce what cmd_init prints by capturing it through the same code path.
+            let real = (bytes / 4).max(oubliette_layout::MIN_CONTAINER_BYTES);
+            let decoy = (bytes / 16).max(oubliette_layout::MIN_CONTAINER_BYTES);
+            let toml = format!(
+                r#"
+format_version = 1
+name = "t"
+vault_slots = 8
+[layout]
+device_bytes = {bytes}
+esp_bytes = {esp}
+legacy_bios = false
+alignment = {align}
+[kdf]
+m_cost_kib = 65536
+t_cost = 4
+p_cost = 1
+[[container]]
+name = "work"
+bytes = {real}
+slot = 3
+role = "normal"
+[[container]]
+name = "cover"
+bytes = {decoy}
+slot = 0
+role = "decoy"
+[[container]]
+name = "panic"
+bytes = {decoy}
+slot = 7
+role = "duress"
+"#,
+                esp = oubliette_layout::DEFAULT_ESP_BYTES,
+                align = oubliette_layout::DEFAULT_ALIGNMENT,
+            );
+            let r = Recipe::from_toml(&toml)
+                .unwrap_or_else(|e| panic!("starter recipe for {gib} GiB did not parse: {e}"));
+            oubliette_layout::plan(&r.layout_request())
+                .unwrap_or_else(|e| panic!("starter recipe for {gib} GiB did not plan: {e}"));
+        }
+    }
+
+    #[test]
+    fn provisioning_refuses_without_an_explicit_yes() {
+        // Uses a VALID recipe on purpose. An unreadable one would fail first, and
+        // then this would be testing file IO rather than the guard. Recipe errors are
+        // reported before the guard deliberately: "your recipe is broken" is more
+        // useful than "add --yes" when both are true.
+        let dir = std::env::temp_dir().join("oubliette-cli-confirm");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let recipe_path = dir.join("recipe.toml");
+        std::fs::write(
+            &recipe_path,
+            format!(
+                r#"
+format_version = 1
+name = "guard-test"
+vault_slots = 8
+[layout]
+device_bytes = {bytes}
+esp_bytes = {esp}
+legacy_bios = false
+alignment = {align}
+"#,
+                bytes = 64u64 * 1024 * 1024 * 1024,
+                esp = oubliette_layout::DEFAULT_ESP_BYTES,
+                align = oubliette_layout::DEFAULT_ALIGNMENT,
+            ),
+        )
+        .expect("write recipe");
+
+        let err = cmd_provision(
+            &recipe_path,
+            PathBuf::from("/dev/sdx"),
+            false,
+            false,
+            None,
+            true,
+        )
+        .expect_err("should refuse without --yes");
+        assert!(
+            matches!(err, CliError::NeedsConfirmation { .. }),
+            "expected a confirmation refusal, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--dry-run"),
+            "the refusal should suggest a dry run: {msg}"
+        );
+        assert!(
+            msg.contains("/dev/sdx"),
+            "the refusal should name the device: {msg}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn status_without_a_manifest_explains_what_to_pass() {
+        let err = cmd_status(PathBuf::from("/dev/sdx"), None).expect_err("not implemented yet");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--manifest"),
+            "the error must say what to do instead: {msg}"
+        );
+    }
+}

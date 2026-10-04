@@ -1,0 +1,746 @@
+//! Generating the GRUB menu that boots unmodified ISO images.
+//!
+//! This is the part that makes the stick multi-boot, and the notable thing about it is
+//! how little it does. The same result can be had by patching GRUB, by publishing a
+//! virtual CD-ROM from a UEFI application over the image's extent map, or by injecting
+//! an initramfs that rewrites the ISO9660 directory record of the distribution's own
+//! initrd. None of that is necessary for modern Linux images, because the
+//! distributions already support booting from an ISO file on a partition and say so in
+//! their own documentation.
+//!
+//! So what this emits is plain GRUB script for an **unpatched upstream GRUB**:
+//! `loopback` the image, then either hand control to the image's own
+//! `/boot/grub/loopback.cfg` or set the command line that family documents.
+//! `docs/BOOT-CHAIN.md` has the evidence for each recipe.
+//!
+//! # Two things that keep this honest
+//!
+//! **Kernel paths are probed by GRUB, not guessed here.** Fedora moved its kernel from
+//! `/isolinux/vmlinuz0` to `/boot/x86_64/loader/linux`; Ubuntu has used
+//! `/casper/vmlinuz` and `/casper/vmlinuz.efi`. Rather than record a path that will
+//! rot, each entry emits an `if [ -f ... ]` chain over the known candidates for its
+//! family and reports plainly when none matches. GRUB can test for a file, so the
+//! decision belongs at boot time where the image is actually open.
+//!
+//! **Every generated config is syntax-checked.** `grub-script-check` parses GRUB
+//! script, and the integration tests run it over the output for every recipe and over
+//! a menu built from a catalog of all of them. A config that does not parse is a
+//! stick that drops to a rescue prompt, which is a miserable way to find a typo.
+//!
+//! # What is not here
+//!
+//! Persistence entries are generated, but unlocking a container from the vault inside
+//! a distro's initramfs is unsolved. The entries emitted for
+//! an unencrypted overlay are usable today; the encrypted ones are marked and
+//! documented rather than silently broken.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use oubliette_manifest::{BootRecipe, IsoEntry, PublicManifest};
+
+/// Candidate kernel and initrd paths for a family, tried in order at boot.
+struct KernelCandidates {
+    /// `(kernel, initrd)` pairs, most current first.
+    pairs: &'static [(&'static str, &'static str)],
+}
+
+/// Ubuntu and derivatives.
+const CASPER: KernelCandidates = KernelCandidates {
+    pairs: &[
+        ("/casper/vmlinuz", "/casper/initrd"),
+        ("/casper/vmlinuz.efi", "/casper/initrd.lz"),
+        ("/casper/vmlinuz", "/casper/initrd.lz"),
+        ("/casper/vmlinuz", "/casper/initrd.gz"),
+    ],
+};
+
+/// dracut's dmsquash-live: Fedora, RHEL, openSUSE.
+///
+/// The first pair is the current osbuild-era layout; the second is the older
+/// `isolinux` one, still shipped by RHEL derivatives.
+const DRACUT: KernelCandidates = KernelCandidates {
+    pairs: &[
+        ("/boot/x86_64/loader/linux", "/boot/x86_64/loader/initrd"),
+        ("/isolinux/vmlinuz0", "/isolinux/initrd0.img"),
+        ("/images/pxeboot/vmlinuz", "/images/pxeboot/initrd.img"),
+        ("/boot/vmlinuz", "/boot/initrd"),
+    ],
+};
+
+/// Debian live-boot.
+const LIVE_BOOT: KernelCandidates = KernelCandidates {
+    pairs: &[
+        ("/live/vmlinuz", "/live/initrd.img"),
+        ("/live/vmlinuz-amd64", "/live/initrd.img-amd64"),
+        ("/live/vmlinuz1", "/live/initrd1.img"),
+    ],
+};
+
+/// archiso.
+const ARCHISO: KernelCandidates = KernelCandidates {
+    pairs: &[
+        (
+            "/arch/boot/x86_64/vmlinuz-linux",
+            "/arch/boot/x86_64/initramfs-linux.img",
+        ),
+        ("/arch/boot/x86_64/vmlinuz", "/arch/boot/x86_64/archiso.img"),
+    ],
+};
+
+/// Where the payload partition is, as GRUB and the kernel each need to name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadLocation {
+    /// Filesystem UUID of the payload partition.
+    ///
+    /// Required, not optional. dracut's `iso-scan` iterates `/dev/disk/by-uuid/*` and
+    /// nothing else, so a payload filesystem with no UUID is invisible to it; and
+    /// archiso's `img_dev=` wants a device path, for which by-uuid is the only stable
+    /// one across machines.
+    pub fs_uuid: String,
+    /// Directory holding the images, relative to the payload root, with a leading
+    /// slash and no trailing one.
+    pub iso_dir: String,
+}
+
+impl PayloadLocation {
+    /// Build a location, normalizing the directory.
+    pub fn new(fs_uuid: impl Into<String>, iso_dir: impl Into<String>) -> Self {
+        let mut dir = iso_dir.into();
+        if !dir.starts_with('/') {
+            dir.insert(0, '/');
+        }
+        while dir.len() > 1 && dir.ends_with('/') {
+            dir.pop();
+        }
+        Self {
+            fs_uuid: fs_uuid.into(),
+            iso_dir: dir,
+        }
+    }
+
+    /// Path of an image within the payload filesystem, as the kernel will see it.
+    pub fn iso_path(&self, entry_path: &str) -> String {
+        let trimmed = entry_path.trim_start_matches('/');
+        if self.iso_dir == "/" {
+            format!("/{trimmed}")
+        } else {
+            format!("{}/{}", self.iso_dir, trimmed)
+        }
+    }
+}
+
+/// How to render the menu.
+#[derive(Debug, Clone)]
+pub struct MenuOptions {
+    /// Where the images live.
+    pub payload: PayloadLocation,
+    /// Seconds before the default entry boots. Zero disables the countdown.
+    pub timeout: u32,
+    /// Emit a second entry per image with persistence parameters.
+    pub offer_persistence: bool,
+    /// Mapper name a persistence entry expects the container to be opened as.
+    pub mapper_name: String,
+    /// Path of the overlay file within the unlocked container.
+    pub overlay_path: String,
+}
+
+impl Default for MenuOptions {
+    fn default() -> Self {
+        Self {
+            payload: PayloadLocation::new(String::new(), "/isos"),
+            timeout: 10,
+            offer_persistence: false,
+            mapper_name: "oubliette".into(),
+            overlay_path: "/overlay.img".into(),
+        }
+    }
+}
+
+/// Why a menu could not be generated.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum BootError {
+    /// The payload filesystem UUID was empty.
+    #[error(
+        "the payload filesystem UUID is required: dracut's iso-scan searches \
+         /dev/disk/by-uuid/* and nothing else, so an image on a filesystem without a \
+         UUID cannot be found"
+    )]
+    MissingPayloadUuid,
+    /// An image's path contained something that cannot be quoted safely.
+    #[error("image path {0:?} contains a single quote, which cannot be quoted for GRUB")]
+    UnquotablePath(String),
+    /// A dracut image had no volume identifier recorded.
+    #[error(
+        "image {0:?} needs a volume identifier for root=live:CDLABEL=, but none was \
+         recorded; re-catalog it so the ISO is probed"
+    )]
+    MissingVolumeId(String),
+}
+
+/// Escape a string for a GRUB single-quoted literal.
+///
+/// GRUB's single-quoted strings have no escape mechanism at all, so a single quote
+/// cannot be represented. Rather than emit something that silently reparses, this is
+/// an error — see [`BootError::UnquotablePath`].
+fn grub_single_quote(s: &str) -> Result<String, BootError> {
+    if s.contains('\'') {
+        return Err(BootError::UnquotablePath(s.to_string()));
+    }
+    Ok(format!("'{s}'"))
+}
+
+/// A menu entry title, with characters GRUB would mis-parse replaced.
+fn menu_title(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\'' | '"' | '{' | '}' | '$' | '\\' => '-',
+            '\n' | '\r' | '\t' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Human label for an entry.
+fn entry_label(iso: &IsoEntry) -> String {
+    iso.label
+        .clone()
+        .or_else(|| iso.volume_id.clone())
+        .unwrap_or_else(|| iso.path.clone())
+}
+
+/// Candidates for a recipe, if it boots a kernel directly.
+fn candidates_for(recipe: BootRecipe) -> Option<&'static KernelCandidates> {
+    match recipe {
+        BootRecipe::Casper => Some(&CASPER),
+        BootRecipe::Dracut => Some(&DRACUT),
+        BootRecipe::LiveBoot => Some(&LIVE_BOOT),
+        BootRecipe::Archiso => Some(&ARCHISO),
+        BootRecipe::EfiChainload | BootRecipe::Unknown => None,
+    }
+}
+
+/// Build the family's kernel command line, excluding the kernel path itself.
+fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String, BootError> {
+    let iso_path = opts.payload.iso_path(&iso.path);
+    let mut args: Vec<String> = Vec::new();
+
+    match iso.recipe {
+        BootRecipe::Casper => {
+            // casper parses iso-scan/filename itself in
+            // scripts/casper-premount/20iso_scan.
+            args.push(format!("iso-scan/filename={iso_path}"));
+            if persistent {
+                // casper has exactly three persistence parameters: persistent,
+                // nopersistent and persistent-path. The volume is found by LABEL.
+                args.push("persistent".into());
+            }
+            args.push("--".into());
+            args.push("quiet".into());
+            args.push("splash".into());
+        }
+        BootRecipe::Dracut => {
+            let label = iso
+                .volume_id
+                .as_deref()
+                .ok_or_else(|| BootError::MissingVolumeId(iso.path.clone()))?;
+            args.push(format!("iso-scan/filename={iso_path}"));
+            args.push(format!("root=live:CDLABEL={label}"));
+            args.push("rd.live.image".into());
+            if persistent {
+                // Deliberately the OLD parameter names. dracut-ng 110 renamed
+                // rd.live.overlay to rd.overlay, but the new names do not work on
+                // dracut-ng <110 -- and Fedora 43 ships 107, RHEL 9 ships 057. (Classic
+                // dracut stopped at 059/060 and never reached 110; Fedora's `dracut`
+                // package is dracut-ng.) The old
+                // names still work on >=110 as deprecated fallbacks, so the old
+                // spelling is the one that works everywhere.
+                args.push(format!(
+                    "rd.live.overlay=/dev/mapper/{}:{}",
+                    opts.mapper_name, opts.overlay_path
+                ));
+                // Without this dracut prompts before falling back to a RAM overlay,
+                // and a silent fallback is worse than a visible failure.
+                args.push("rd.live.overlay.nouserconfirmprompt=1".into());
+            }
+            args.push("quiet".into());
+        }
+        BootRecipe::LiveBoot => {
+            // live-boot's own parameter for an ISO file on a partition.
+            args.push("boot=live".into());
+            args.push("components".into());
+            args.push(format!("findiso={iso_path}"));
+            if persistent {
+                args.push("persistence".into());
+            }
+            args.push("quiet".into());
+        }
+        BootRecipe::Archiso => {
+            args.push(format!(
+                "img_dev=/dev/disk/by-uuid/{}",
+                opts.payload.fs_uuid
+            ));
+            args.push(format!("img_loop={iso_path}"));
+            // archiso needs the loop driver available before it looks for the image.
+            args.push("earlymodules=loop".into());
+        }
+        BootRecipe::EfiChainload | BootRecipe::Unknown => {}
+    }
+    Ok(args.join(" "))
+}
+
+/// Emit one menu entry.
+fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String, BootError> {
+    let iso_path = opts.payload.iso_path(&iso.path);
+    let quoted = grub_single_quote(&iso_path)?;
+    let label = entry_label(iso);
+    let suffix = if persistent { " (persistent)" } else { "" };
+    let mut out = String::new();
+
+    // Unknown images are listed but refuse to boot, rather than guessing a command
+    // line that will fail confusingly.
+    if iso.recipe == BootRecipe::Unknown {
+        out.push_str(&format!(
+            "menuentry '{}{}  [unrecognized]' {{\n",
+            menu_title(&label),
+            suffix
+        ));
+        out.push_str("    echo 'This image was not recognized, so no boot recipe is known.'\n");
+        out.push_str("    echo 'Run: oubliette catalog add --iso <path>  to probe it again.'\n");
+        out.push_str("    echo ''\n    echo 'Press a key to return to the menu.'\n");
+        out.push_str("    read\n}\n");
+        return Ok(out);
+    }
+
+    out.push_str(&format!(
+        "menuentry '{}{}' {{\n",
+        menu_title(&label),
+        suffix
+    ));
+    out.push_str(&format!("    set iso_path={quoted}\n"));
+    // Exported because an image's own loopback.cfg reads $iso_path from the
+    // environment; this is the interface Ubuntu's file expects.
+    out.push_str("    export iso_path\n");
+    out.push_str("    loopback loop $iso_path\n");
+
+    if iso.has_loopback_cfg {
+        // The image's authors already know the right command line. Use theirs.
+        out.push_str("    set root=(loop)\n");
+        out.push_str("    export root\n");
+        out.push_str("    configfile /boot/grub/loopback.cfg\n");
+        out.push_str("}\n");
+        return Ok(out);
+    }
+
+    if iso.recipe == BootRecipe::EfiChainload {
+        out.push_str("    if [ -f (loop)/efi/boot/bootx64.efi ]; then\n");
+        out.push_str("        chainloader (loop)/efi/boot/bootx64.efi\n");
+        out.push_str("    elif [ -f (loop)/EFI/BOOT/BOOTX64.EFI ]; then\n");
+        out.push_str("        chainloader (loop)/EFI/BOOT/BOOTX64.EFI\n");
+        out.push_str("    else\n");
+        out.push_str("        echo 'No EFI loader found in this image.'\n");
+        out.push_str("        read\n");
+        out.push_str("    fi\n}\n");
+        return Ok(out);
+    }
+
+    let cands = candidates_for(iso.recipe).unwrap_or(&CASPER);
+    let args = cmdline(iso, opts, persistent)?;
+
+    // Probe for the kernel at boot rather than recording a path that will rot.
+    for (i, (kernel, initrd)) in cands.pairs.iter().enumerate() {
+        let keyword = if i == 0 { "if" } else { "elif" };
+        out.push_str(&format!("    {keyword} [ -f (loop){kernel} ]; then\n"));
+        out.push_str(&format!("        linux (loop){kernel} {args}\n"));
+        out.push_str(&format!("        initrd (loop){initrd}\n"));
+    }
+    out.push_str("    else\n");
+    out.push_str("        echo 'No kernel found at any known path for this family.'\n");
+    out.push_str("        echo 'Tried:'\n");
+    for (kernel, _) in cands.pairs {
+        out.push_str(&format!("        echo '  (loop){kernel}'\n"));
+    }
+    out.push_str("        read\n");
+    out.push_str("    fi\n}\n");
+    Ok(out)
+}
+
+/// Generate the whole `grub.cfg`.
+pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String, BootError> {
+    if opts.payload.fs_uuid.trim().is_empty() {
+        return Err(BootError::MissingPayloadUuid);
+    }
+
+    let mut out = String::new();
+    out.push_str("# Generated by oubliette. Edits will be overwritten.\n");
+    out.push_str("#\n");
+    out.push_str("# This is plain GRUB script for an unpatched upstream GRUB. Each entry\n");
+    out.push_str("# loopback-mounts an unmodified ISO and then either hands control to the\n");
+    out.push_str("# image's own /boot/grub/loopback.cfg or sets the command line that family\n");
+    out.push_str("# documents for booting from an ISO file on a partition. Kernel paths are\n");
+    out.push_str("# probed here rather than recorded, because they move between releases.\n");
+    out.push_str("#\n");
+    out.push_str("# See docs/BOOT-CHAIN.md for the evidence behind each recipe.\n\n");
+
+    out.push_str("insmod part_gpt\ninsmod fat\ninsmod exfat\ninsmod iso9660\n");
+    out.push_str("insmod loopback\ninsmod linux\ninsmod chain\ninsmod search_fs_uuid\n");
+    out.push_str("insmod all_video\ninsmod gfxterm\n\n");
+
+    out.push_str(&format!("set timeout={}\n", opts.timeout));
+    out.push_str("set default=0\n");
+    out.push_str("set pager=1\n\n");
+
+    // Find the payload partition by UUID and work from there, so the menu does not
+    // depend on which device the firmware happened to enumerate the stick as.
+    out.push_str("# Locate the payload partition by filesystem UUID: the stick may be any\n");
+    out.push_str("# device number on any machine, so a hard-coded (hd0,gpt3) would not port.\n");
+    out.push_str(&format!(
+        "search --no-floppy --fs-uuid --set=payload {}\n",
+        opts.payload.fs_uuid
+    ));
+    out.push_str("if [ -z \"$payload\" ]; then\n");
+    out.push_str("    echo 'Could not find the oubliette payload partition by UUID.'\n");
+    out.push_str(&format!(
+        "    echo 'Looked for: {}'\n",
+        opts.payload.fs_uuid
+    ));
+    out.push_str("    echo 'The stick may be damaged, or this is the wrong grub.cfg.'\n");
+    out.push_str("    sleep 10\n");
+    out.push_str("fi\n");
+    out.push_str("set root=$payload\n\n");
+
+    if manifest.isos.is_empty() {
+        out.push_str("menuentry 'No images cataloged' {\n");
+        out.push_str("    echo 'This stick has no ISO images yet.'\n");
+        out.push_str(
+            "    echo 'Add one with: oubliette catalog add --device <dev> --iso <file>'\n",
+        );
+        out.push_str("    read\n}\n\n");
+    }
+
+    for iso in &manifest.isos {
+        out.push_str(&entry(iso, opts, false)?);
+        out.push('\n');
+        // A persistence entry only makes sense for families that take one.
+        if opts.offer_persistence
+            && matches!(
+                iso.recipe,
+                BootRecipe::Casper | BootRecipe::Dracut | BootRecipe::LiveBoot
+            )
+            && !iso.has_loopback_cfg
+        {
+            out.push_str(&entry(iso, opts, true)?);
+            out.push('\n');
+        }
+    }
+
+    out.push_str("menuentry 'Reboot' {\n    reboot\n}\n\n");
+    out.push_str("menuentry 'Shut down' {\n    halt\n}\n\n");
+    out.push_str("menuentry 'UEFI firmware settings' {\n    fwsetup\n}\n");
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod tests {
+    use super::*;
+    use oubliette_manifest::{KdfSpec, LayoutSpec};
+
+    const SALT: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const UUID: &str = "1234-ABCD";
+
+    fn iso(path: &str, recipe: BootRecipe) -> IsoEntry {
+        IsoEntry {
+            path: path.into(),
+            bytes: 2 * 1024 * 1024 * 1024,
+            sha256: "a".repeat(64),
+            recipe,
+            volume_id: Some("TEST_LABEL".into()),
+            has_loopback_cfg: false,
+            label: None,
+        }
+    }
+
+    fn manifest(isos: Vec<IsoEntry>) -> PublicManifest {
+        PublicManifest {
+            format_version: 1,
+            name: "test".into(),
+            layout: LayoutSpec::for_device(64 * 1024 * 1024 * 1024),
+            vault_slots: 8,
+            kdf: KdfSpec::default(),
+            vault_salt: SALT.into(),
+            isos,
+        }
+    }
+
+    fn opts() -> MenuOptions {
+        MenuOptions {
+            payload: PayloadLocation::new(UUID, "/isos"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn locates_the_payload_by_uuid_not_by_device_number() {
+        // A hard-coded (hd0,gpt3) would break the moment the stick is plugged into a
+        // machine that enumerates devices differently, which is the whole use case.
+        let cfg =
+            generate(&manifest(vec![iso("a.iso", BootRecipe::Casper)]), &opts()).expect("generate");
+        assert!(cfg.contains(&format!(
+            "search --no-floppy --fs-uuid --set=payload {UUID}"
+        )));
+        // Check executable lines only: the generated comments mention (hd0,gptN) in
+        // order to explain why it is not used.
+        let code: Vec<&str> = cfg
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect();
+        assert!(
+            !code.iter().any(|l| l.contains("(hd0,")),
+            "hard-coded device number in an executable line"
+        );
+        assert!(cfg.contains("set root=$payload"));
+    }
+
+    #[test]
+    fn a_missing_payload_uuid_is_refused_with_the_reason() {
+        let mut o = opts();
+        o.payload.fs_uuid = String::new();
+        let err = generate(&manifest(vec![]), &o).expect_err("should refuse");
+        assert_eq!(err, BootError::MissingPayloadUuid);
+        assert!(
+            err.to_string().contains("iso-scan"),
+            "the error should say why"
+        );
+    }
+
+    #[test]
+    fn casper_gets_iso_scan_and_the_triple_dash() {
+        let cfg = generate(
+            &manifest(vec![iso("ubuntu.iso", BootRecipe::Casper)]),
+            &opts(),
+        )
+        .expect("generate");
+        assert!(cfg.contains("iso-scan/filename=/isos/ubuntu.iso"), "{cfg}");
+        // casper requires the --- separator before the kernel's own arguments.
+        assert!(cfg.contains(" -- quiet splash"), "{cfg}");
+        assert!(cfg.contains("linux (loop)/casper/vmlinuz"), "{cfg}");
+        assert!(cfg.contains("initrd (loop)/casper/initrd"), "{cfg}");
+    }
+
+    #[test]
+    fn dracut_gets_cdlabel_from_the_recorded_volume_id() {
+        let cfg = generate(
+            &manifest(vec![iso("fedora.iso", BootRecipe::Dracut)]),
+            &opts(),
+        )
+        .expect("generate");
+        assert!(cfg.contains("root=live:CDLABEL=TEST_LABEL"), "{cfg}");
+        assert!(cfg.contains("rd.live.image"), "{cfg}");
+        assert!(cfg.contains("iso-scan/filename=/isos/fedora.iso"), "{cfg}");
+    }
+
+    #[test]
+    fn a_dracut_image_without_a_volume_id_is_refused() {
+        // Guessing the label would produce an image that boots to a dracut shell.
+        let mut e = iso("fedora.iso", BootRecipe::Dracut);
+        e.volume_id = None;
+        let err = generate(&manifest(vec![e]), &opts()).expect_err("should refuse");
+        assert_eq!(err, BootError::MissingVolumeId("fedora.iso".into()));
+    }
+
+    #[test]
+    fn dracut_persistence_uses_the_old_parameter_names() {
+        // dracut-ng 110 renamed rd.live.overlay to rd.overlay, but the NEW names do
+        // not work on <110, and Fedora 43 ships 107 while RHEL 9 ships 057. The old
+        // names still work on >=110 as deprecated fallbacks, so they are the portable
+        // choice. Getting this backwards boots to a RAM overlay that looks fine until
+        // reboot.
+        let mut o = opts();
+        o.offer_persistence = true;
+        let cfg =
+            generate(&manifest(vec![iso("fedora.iso", BootRecipe::Dracut)]), &o).expect("generate");
+        assert!(
+            cfg.contains("rd.live.overlay=/dev/mapper/oubliette:/overlay.img"),
+            "{cfg}"
+        );
+        assert!(
+            !cfg.contains("rd.overlay="),
+            "emitted the dracut-ng-110-only spelling: {cfg}"
+        );
+        // And the silent-RAM-fallback prompt is suppressed.
+        assert!(
+            cfg.contains("rd.live.overlay.nouserconfirmprompt=1"),
+            "{cfg}"
+        );
+    }
+
+    #[test]
+    fn live_boot_gets_findiso_and_archiso_gets_img_dev() {
+        let cfg = generate(
+            &manifest(vec![
+                iso("debian.iso", BootRecipe::LiveBoot),
+                iso("arch.iso", BootRecipe::Archiso),
+            ]),
+            &opts(),
+        )
+        .expect("generate");
+        assert!(cfg.contains("findiso=/isos/debian.iso"), "{cfg}");
+        assert!(cfg.contains("boot=live components"), "{cfg}");
+        assert!(
+            cfg.contains(&format!("img_dev=/dev/disk/by-uuid/{UUID}")),
+            "{cfg}"
+        );
+        assert!(cfg.contains("img_loop=/isos/arch.iso"), "{cfg}");
+        assert!(cfg.contains("earlymodules=loop"), "{cfg}");
+    }
+
+    #[test]
+    fn an_image_with_its_own_loopback_cfg_is_handed_control() {
+        // Ubuntu ships one doing exactly iso-scan/filename=${iso_path}. Using theirs
+        // means we guess nothing, so prefer it over our own command line.
+        let mut e = iso("ubuntu.iso", BootRecipe::Casper);
+        e.has_loopback_cfg = true;
+        let cfg = generate(&manifest(vec![e]), &opts()).expect("generate");
+        assert!(cfg.contains("configfile /boot/grub/loopback.cfg"), "{cfg}");
+        // $iso_path must be exported, because that is the interface their file reads.
+        assert!(cfg.contains("export iso_path"), "{cfg}");
+        // And we must not also emit our own kernel line for it.
+        assert!(!cfg.contains("linux (loop)/casper/vmlinuz"), "{cfg}");
+    }
+
+    #[test]
+    fn kernel_paths_are_probed_not_assumed() {
+        // Fedora moved its kernel between releases; a recorded path would rot.
+        let cfg = generate(
+            &manifest(vec![iso("fedora.iso", BootRecipe::Dracut)]),
+            &opts(),
+        )
+        .expect("generate");
+        assert!(
+            cfg.contains("if [ -f (loop)/boot/x86_64/loader/linux ]"),
+            "{cfg}"
+        );
+        assert!(
+            cfg.contains("elif [ -f (loop)/isolinux/vmlinuz0 ]"),
+            "{cfg}"
+        );
+        // And a failure says what it tried, instead of dropping to a bare prompt.
+        assert!(cfg.contains("No kernel found at any known path"), "{cfg}");
+        assert!(cfg.contains("echo '  (loop)/isolinux/vmlinuz0'"), "{cfg}");
+    }
+
+    #[test]
+    fn an_unrecognized_image_is_listed_but_refuses_to_boot() {
+        // Better than guessing a recipe and failing confusingly at the kernel.
+        let cfg = generate(
+            &manifest(vec![iso("mystery.iso", BootRecipe::Unknown)]),
+            &opts(),
+        )
+        .expect("generate");
+        assert!(cfg.contains("[unrecognized]"), "{cfg}");
+        assert!(cfg.contains("no boot recipe is known"), "{cfg}");
+        assert!(
+            !cfg.contains("linux (loop)"),
+            "it should not try to boot: {cfg}"
+        );
+    }
+
+    #[test]
+    fn persistence_entries_appear_only_where_the_family_takes_one() {
+        let mut o = opts();
+        o.offer_persistence = true;
+        let cfg = generate(
+            &manifest(vec![
+                iso("ubuntu.iso", BootRecipe::Casper),
+                iso("win.iso", BootRecipe::EfiChainload),
+                iso("arch.iso", BootRecipe::Archiso),
+            ]),
+            &o,
+        )
+        .expect("generate");
+        assert_eq!(cfg.matches("(persistent)").count(), 1, "{cfg}");
+        assert!(cfg.contains("persistent"), "{cfg}");
+    }
+
+    #[test]
+    fn no_persistence_entries_when_not_asked_for() {
+        let cfg = generate(
+            &manifest(vec![iso("ubuntu.iso", BootRecipe::Casper)]),
+            &opts(),
+        )
+        .expect("generate");
+        assert!(!cfg.contains("(persistent)"), "{cfg}");
+    }
+
+    #[test]
+    fn a_quote_in_a_path_is_refused_rather_than_mis_emitted() {
+        // GRUB single-quoted strings have no escape mechanism, so a quote cannot be
+        // represented. Emitting it anyway would silently reparse the rest of the line.
+        let e = iso("it's.iso", BootRecipe::Casper);
+        let err = generate(&manifest(vec![e]), &opts()).expect_err("should refuse");
+        assert!(matches!(err, BootError::UnquotablePath(_)), "{err:?}");
+    }
+
+    #[test]
+    fn menu_titles_cannot_break_out_of_the_entry() {
+        let mut e = iso("x.iso", BootRecipe::Casper);
+        e.label = Some("evil' }\nmenuentry 'pwned".into());
+        let cfg = generate(&manifest(vec![e]), &opts()).expect("generate");
+        // The property is that no new entry can be *started*, so count lines that
+        // begin one. The word may appear inside a quoted title harmlessly, and
+        // asserting on raw occurrences would be testing the wrong thing.
+        let starts = cfg.lines().filter(|l| l.starts_with("menuentry ")).count();
+        assert_eq!(
+            starts, 4,
+            "expected 1 image entry + 3 trailing entries:\n{cfg}"
+        );
+        // The quote and brace that would have closed the block are neutralized.
+        assert!(!cfg.contains("evil'"), "{cfg}");
+        assert!(!cfg.contains("' }"), "{cfg}");
+        // And the injected text survives only as inert title characters on one line.
+        let title_line = cfg
+            .lines()
+            .find(|l| l.contains("evil"))
+            .expect("the title line");
+        assert!(title_line.starts_with("menuentry '"), "{title_line}");
+        assert_eq!(
+            title_line.matches('\'').count(),
+            2,
+            "unbalanced quotes: {title_line}"
+        );
+    }
+
+    #[test]
+    fn an_empty_catalog_still_produces_a_usable_menu() {
+        let cfg = generate(&manifest(vec![]), &opts()).expect("generate");
+        assert!(cfg.contains("No images cataloged"), "{cfg}");
+        assert!(cfg.contains("menuentry 'Reboot'"));
+        assert!(cfg.contains("menuentry 'Shut down'"));
+    }
+
+    #[test]
+    fn iso_paths_are_joined_without_doubling_slashes() {
+        let p = PayloadLocation::new(UUID, "/isos/");
+        assert_eq!(p.iso_dir, "/isos");
+        assert_eq!(p.iso_path("fedora.iso"), "/isos/fedora.iso");
+        assert_eq!(p.iso_path("/fedora.iso"), "/isos/fedora.iso");
+        let root = PayloadLocation::new(UUID, "/");
+        assert_eq!(root.iso_path("x.iso"), "/x.iso");
+        let bare = PayloadLocation::new(UUID, "images");
+        assert_eq!(bare.iso_dir, "/images");
+    }
+
+    #[test]
+    fn the_timeout_is_emitted() {
+        let mut o = opts();
+        o.timeout = 0;
+        let cfg = generate(&manifest(vec![]), &o).expect("generate");
+        assert!(cfg.contains("set timeout=0"), "{cfg}");
+    }
+}

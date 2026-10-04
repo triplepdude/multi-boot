@@ -1,0 +1,37 @@
+[package]
+name = "oubliette-installer"
+description = "The graphical installer: a local web UI over the oubliette planner and provisioner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "oubliette-installer"
+path = "src/main.rs"
+
+[dependencies]
+oubliette-catalog = { path = "../oubliette-catalog", version = "0.1.0" }
+oubliette-layout = { path = "../oubliette-layout", version = "0.1.0" }
+oubliette-vault = { path = "../oubliette-vault", version = "0.1.0" }
+oubliette-cli = { path = "../oubliette-cli", version = "0.1.0" }
+oubliette-manifest = { path = "../oubliette-manifest", version = "0.1.0" }
+oubliette-sys = { path = "../oubliette-sys", version = "0.1.0" }
+oubliette-iso = { path = "../oubliette-iso", version = "0.1.0" }
+serde = { workspace = true }
+subtle = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+rand_core = { workspace = true }
+
+[lints]
+workspace = true
+
+[lib]
+name = "oubliette_installer"
+path = "src/lib.rs"

@@ -1,0 +1,279 @@
+//! Installing the boot chain onto a provisioned stick.
+//!
+//! Three steps, in order:
+//!
+//! 1. Build `BOOTX64.EFI` from the host's GRUB modules with `grub-mkimage`. Nothing
+//!    prebuilt ships in this repository, so the bootloader is produced from source on
+//!    the machine doing the provisioning.
+//! 2. Generate `grub.cfg` from the catalog with [`oubliette_boot`].
+//! 3. Write both onto the ESP with mtools, which needs no mount and therefore no vfat
+//!    driver or privileged mount on the host.
+//!
+//! The EFI binary goes to `/EFI/BOOT/BOOTX64.EFI`, the removable-media fallback path
+//! every UEFI implementation is required to try, and `grub.cfg` to `/EFI/oubliette/`,
+//! matching the prefix compiled into the image.
+//!
+//! Unpatched upstream GRUB throughout. See `docs/BOOT-CHAIN.md` for why no patched
+//! bootloader, no virtual CD-ROM driver and no initramfs rewriting is needed for the
+//! Linux families this supports.
+
+use std::path::Path;
+
+use oubliette_boot::{MenuOptions, PayloadLocation};
+use oubliette_manifest::PublicManifest;
+use oubliette_sys::{Runner, Sys};
+
+/// Where the EFI binary is placed on the ESP.
+pub const EFI_FALLBACK_PATH: &str = "/EFI/BOOT/BOOTX64.EFI";
+
+/// GRUB's prefix: the directory it looks in for `grub.cfg`.
+pub const GRUB_PREFIX: &str = "/EFI/oubliette";
+
+/// Directories created on the ESP.
+const ESP_DIRS: &[&str] = &["/EFI", "/EFI/BOOT", "/EFI/oubliette"];
+
+/// Where `boot.conf` is written on the ESP.
+///
+/// On the ESP rather than the payload partition because the initramfs hooks that read
+/// it have a FAT driver available (the firmware needed one) but may not have exFAT.
+pub const BOOT_CONF_PATH: &str = "/EFI/oubliette/boot.conf";
+
+/// Why installing the boot chain stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum BootInstallError {
+    /// A command failed.
+    #[error(transparent)]
+    Sys(#[from] oubliette_sys::SysError),
+    /// The menu could not be generated.
+    #[error("boot menu: {0}")]
+    Menu(#[from] oubliette_boot::BootError),
+    /// The boot configuration could not be built.
+    #[error("boot configuration: {0}")]
+    Config(String),
+    /// Writing a temporary file failed.
+    #[error("preparing {what}: {source}")]
+    Io {
+        /// What we were writing.
+        what: String,
+        /// Underlying error.
+        source: std::io::Error,
+    },
+}
+
+/// Install the boot chain onto `esp_device`.
+///
+/// `payload_fs_uuid` is the filesystem UUID of the payload partition. It is required:
+/// GRUB locates the payload by UUID so the menu does not depend on which device number
+/// the firmware gave the stick, and dracut's `iso-scan` searches `/dev/disk/by-uuid/*`
+/// and nothing else.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "installing a boot chain needs the device, the catalog and where things go"
+)]
+pub fn install<R: Runner>(
+    sys: &mut Sys<R>,
+    esp_device: &Path,
+    manifest: &PublicManifest,
+    payload_fs_uuid: &str,
+    iso_dir: &str,
+    persistence_partition: u32,
+    scratch: &crate::scratch::Scratch,
+    progress: &mut dyn FnMut(&str),
+) -> Result<String, BootInstallError> {
+    let opts = MenuOptions {
+        payload: PayloadLocation::new(payload_fs_uuid, iso_dir),
+        offer_persistence: true,
+        ..Default::default()
+    };
+    let cfg = oubliette_boot::generate(manifest, &opts)?;
+
+    progress("building the GRUB EFI binary from source modules");
+    let efi = scratch.reserve("bootx64.efi", 0);
+    sys.grub_mkimage(efi.path(), GRUB_PREFIX, Sys::<R>::grub_modules())?;
+
+    progress("creating directories on the ESP");
+    sys.fat_mkdir(esp_device, ESP_DIRS)?;
+
+    progress(&format!("installing {EFI_FALLBACK_PATH}"));
+    sys.fat_copy(esp_device, efi.path(), EFI_FALLBACK_PATH)?;
+
+    progress(&format!("installing {GRUB_PREFIX}/grub.cfg"));
+    let cfg_file =
+        scratch
+            .put("grub.cfg", cfg.as_bytes())
+            .map_err(|source| BootInstallError::Io {
+                what: "grub.cfg".into(),
+                source,
+            })?;
+    sys.fat_copy(
+        esp_device,
+        cfg_file.path(),
+        &format!("{GRUB_PREFIX}/grub.cfg"),
+    )?;
+
+    // boot.conf, for the initramfs hooks. The format has one definition, in
+    // oubliette_unlock::config, because the helper parses it and the shell hooks source it.
+    progress(&format!("installing {BOOT_CONF_PATH}"));
+    let boot_conf = oubliette_unlock::config::Config {
+        payload_uuid: payload_fs_uuid.to_string(),
+        persistence_partition,
+        vault_slots: manifest.vault_slots,
+        vault_salt: manifest
+            .salt_bytes()
+            .map_err(|e| BootInstallError::Config(e.to_string()))?,
+        kdf: manifest.kdf_params(),
+        mapper: "oubliette".to_string(),
+    }
+    .render();
+    let conf_file = scratch
+        .put("boot.conf", boot_conf.as_bytes())
+        .map_err(|source| BootInstallError::Io {
+            what: "boot.conf".into(),
+            source,
+        })?;
+    sys.fat_copy(esp_device, conf_file.path(), BOOT_CONF_PATH)?;
+
+    Ok(cfg)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod tests {
+    use super::*;
+    use oubliette_manifest::{BootRecipe, IsoEntry, KdfSpec, LayoutSpec};
+    use oubliette_sys::DryRun;
+
+    const SALT: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn manifest() -> PublicManifest {
+        PublicManifest {
+            format_version: 1,
+            name: "t".into(),
+            layout: LayoutSpec::for_device(64 * 1024 * 1024 * 1024),
+            vault_slots: 8,
+            kdf: KdfSpec::default(),
+            vault_salt: SALT.into(),
+            isos: vec![IsoEntry {
+                path: "fedora.iso".into(),
+                bytes: 1024,
+                sha256: "c".repeat(64),
+                recipe: BootRecipe::Dracut,
+                volume_id: Some("FEDORA".into()),
+                has_loopback_cfg: false,
+                label: None,
+            }],
+        }
+    }
+
+    fn run_dry() -> (Vec<String>, String) {
+        let dir = std::env::temp_dir().join("oubliette-boot-install-test");
+        let scratch = crate::scratch::Scratch::at(dir, false).expect("scratch");
+        let mut log = Vec::new();
+        let cfg = {
+            let mut say = |s: &str| log.push(s.to_string());
+            let mut sys = Sys::new(DryRun::default());
+            let cfg = install(
+                &mut sys,
+                Path::new("/dev/sdx1"),
+                &manifest(),
+                "1A2B-3C4D",
+                "/isos",
+                3,
+                &scratch,
+                &mut say,
+            )
+            .expect("dry run");
+            (sys.into_runner().lines(), cfg)
+        };
+        cfg
+    }
+
+    #[test]
+    fn the_efi_binary_lands_on_the_removable_fallback_path() {
+        // Firmware is only required to look for /EFI/BOOT/BOOTX64.EFI on removable
+        // media; anything else needs an NVRAM boot entry, which a portable stick
+        // cannot rely on.
+        let (lines, _) = run_dry();
+        let copy = lines
+            .iter()
+            .find(|l| l.starts_with("mcopy") && l.contains("BOOTX64.EFI"))
+            .expect("the EFI copy");
+        assert!(copy.contains("::/EFI/BOOT/BOOTX64.EFI"), "{copy}");
+    }
+
+    #[test]
+    fn the_grub_prefix_matches_where_the_config_is_written() {
+        // If these disagree, GRUB loads and then cannot find its config, which drops
+        // the user to a rescue prompt with no explanation.
+        let (lines, _) = run_dry();
+        let mkimage = lines
+            .iter()
+            .find(|l| l.starts_with("grub-mkimage"))
+            .expect("the mkimage call");
+        assert!(mkimage.contains(&format!("-p {GRUB_PREFIX}")), "{mkimage}");
+        let cfg_copy = lines
+            .iter()
+            .find(|l| l.starts_with("mcopy") && l.contains("grub.cfg"))
+            .expect("the config copy");
+        assert!(
+            cfg_copy.contains(&format!("::{GRUB_PREFIX}/grub.cfg")),
+            "{cfg_copy}"
+        );
+    }
+
+    #[test]
+    fn directories_are_created_before_files_are_copied() {
+        let (lines, _) = run_dry();
+        let last_mmd = lines
+            .iter()
+            .rposition(|l| l.starts_with("mmd"))
+            .expect("an mmd");
+        let first_copy = lines
+            .iter()
+            .position(|l| l.starts_with("mcopy"))
+            .expect("an mcopy");
+        assert!(
+            last_mmd < first_copy,
+            "copied into a directory before creating it: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_mounts_anything() {
+        // The point of using mtools: no vfat driver and no privileged mount needed.
+        let (lines, _) = run_dry();
+        for l in &lines {
+            assert!(!l.starts_with("mount"), "a mount crept in: {l}");
+            assert!(!l.starts_with("umount"), "a umount crept in: {l}");
+        }
+    }
+
+    #[test]
+    fn boot_conf_is_installed_for_the_initramfs_hooks() {
+        // The hooks source this file; without it the duress check never runs.
+        let (lines, _) = run_dry();
+        let copy = lines
+            .iter()
+            .find(|l| l.starts_with("mcopy") && l.contains("boot.conf"))
+            .expect("the boot.conf copy");
+        assert!(copy.contains(&format!("::{BOOT_CONF_PATH}")), "{copy}");
+        // It goes on the ESP, which the firmware already needed a FAT driver for, not
+        // on the exFAT payload that an initramfs may not be able to read.
+        assert!(copy.contains("/EFI/"), "{copy}");
+    }
+
+    #[test]
+    fn the_generated_config_is_returned_so_it_can_be_shown_or_checked() {
+        let (_, cfg) = run_dry();
+        assert!(
+            cfg.contains("search --no-floppy --fs-uuid --set=payload 1A2B-3C4D"),
+            "{cfg}"
+        );
+        assert!(cfg.contains("root=live:CDLABEL=FEDORA"), "{cfg}");
+    }
+}

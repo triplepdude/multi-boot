@@ -1,7 +1,7 @@
 # Installing
 
 Two ways to make a stick: the graphical installer, which is a small bootable image you
-run on any machine, or the `lodestone` command-line tool on a Linux system you already
+run on any machine, or the `oubliette` command-line tool on a Linux system you already
 have.
 
 Both do the same thing and share the same code. The installer exists because the
@@ -14,7 +14,7 @@ image is a guaranteed place where they all are.
 what it does not, and several of the limits come from how USB flash storage works
 rather than from any choice made here. If you intend to rely on the duress passphrase,
 [DURESS.md](DURESS.md) is not optional reading either: in some jurisdictions triggering
-it is itself an offence.
+it is itself an offense.
 
 **You need two sticks.** One to run the installer from, one to install onto. The
 installer refuses to target the disk it booted from, so trying to use a single stick
@@ -35,7 +35,7 @@ cd multi-boot
 sudo ./image/build.sh
 ```
 
-That produces `out/lodestone-installer.iso`, around a gigabyte, alongside a
+That produces `out/oubliette-installer.iso`, around a gigabyte, alongside a
 `.packages` file listing every package in it and a `.sha256`. The build prints the
 non-free firmware it included — see [the image's own README](../image/README.md) for
 why there is any, and how to leave it out.
@@ -43,7 +43,7 @@ why there is any, and how to leave it out.
 ### 2. Write it to a stick
 
 ```sh
-sudo dd if=out/lodestone-installer.iso of=/dev/sdX bs=4M status=progress conv=fsync
+sudo dd if=out/oubliette-installer.iso of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
 Or open the `.iso` with [balenaEtcher](https://etcher.balena.io/), which is friendlier
@@ -65,7 +65,7 @@ The menu offers four entries:
 
 | entry | when to use it |
 |---|---|
-| **Install with lodestone** | normally |
+| **Install with oubliette** | normally |
 | **copy to RAM first** | to free the USB port; needs as much RAM as the image is large |
 | **no graphics** | the screen stayed black, or the machine's GPU has no driver |
 | **Boot from the first hard disk** | you got here by accident |
@@ -80,14 +80,14 @@ device path into the confirmation box on the review step.
 and you need one, press Alt+F2 for a root shell and use `nmtui` to join a WiFi
 network, then switch back with Alt+F1. A missing network is not a dead end: the
 "use an image you already have" box takes a path to an ISO on any disk the machine can
-read, which is also how you install something not in the catalogue.
+read, which is also how you install something not in the catalog.
 
-**On the catalogue.** The images on offer are pinned to exact versions, each with the
+**On the catalog.** The images on offer are pinned to exact versions, each with the
 SHA-256 its publisher recorded. That means the list goes stale: when a distribution
 makes a point release, the URL starts returning a different file and the download is
-rejected. That is the intended behaviour, not a bug — the digest is the only thing
+rejected. That is the intended behavior, not a bug — the digest is the only thing
 standing between a hostile mirror and a booted image. Use your own ISO, or pass a
-newer catalogue with `lode-installer --catalogue mine.toml`.
+newer catalog with `oubliette-installer --catalog mine.toml`.
 
 **On passphrases.** One per container, and they must all differ. Unlocking tries every
 vault slot and takes the first that opens, so two containers sharing a passphrase
@@ -106,17 +106,17 @@ leaves the installer running and reachable over an SSH port-forward, or provisio
 the command line as below.
 
 To get the facts that decide it without needing a working browser, add
-`lode.selftest=1` to the kernel command line — press `e` on the menu entry in GRUB,
+`oubliette.selftest=1` to the kernel command line — press `e` on the menu entry in GRUB,
 append it to the `linux` line, then F10. The image prints a short report to the
 screen:
 
 ```
-lode-selftest server: 200
-lode-selftest firmware: 142
-lode-selftest network-manager: active
-lode-selftest interfaces: enp0s3 wlp2s0
-lode-selftest drm: card0 renderD128
-lode-selftest kiosk: failed
+oubliette-selftest server: 200
+oubliette-selftest firmware: 142
+oubliette-selftest network-manager: active
+oubliette-selftest interfaces: enp0s3 wlp2s0
+oubliette-selftest drm: card0 renderD128
+oubliette-selftest kiosk: failed
 ```
 
 That is usually enough to tell which of the four things went wrong: the server did not
@@ -131,7 +131,7 @@ For a Linux machine that already has the tooling. Nothing here needs a USB stick
 
 ```sh
 cargo build --release
-L=./target/release/lodestone
+L=./target/release/oubliette
 ```
 
 You need, on `PATH`: `cryptsetup`, `sgdisk`, `losetup`, `mkfs.vfat`, `mkfs.exfat`,
@@ -207,7 +207,7 @@ short, four initramfs families work without any modification to the image:
 | archiso | Arch |
 
 An image from outside those is still copied onto the stick and still listed, but
-labelled as unrecognised rather than guessed at.
+labeled as unrecognized rather than guessed at.
 
 ## Checking what you have
 

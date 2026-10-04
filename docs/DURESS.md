@@ -36,7 +36,7 @@ require having already opened it.
 
 LUKS2 tokens are the natural-looking place and they are unusable:
 `cryptsetup token export --header H` returns the token JSON **with no passphrase**. A
-policy stored there is a labelled map of which passphrase is the duress one, readable by
+policy stored there is a labeled map of which passphrase is the duress one, readable by
 anyone holding the stick. Confirmed by experiment, not assumed.
 
 So the role is one byte in the sealed slot preamble, inside the encrypted vault slot. An
@@ -95,9 +95,9 @@ of thing a user should be told. But a duress unlock that prints something a norm
 does not announces the feature to whoever is standing there — and a user under coercion
 cannot act on the information anyway. So the caller gets it programmatically and the CLI
 stays silent. A failed write is recorded, not propagated as an error, for the same
-reason: aborting would change the observable behaviour.
+reason: aborting would change the observable behavior.
 
-And note what a successful acknowledgement does **not** mean. It means the kernel
+And note what a successful acknowledgment does **not** mean. It means the kernel
 accepted the writes. On USB flash it does not mean the previous bytes are gone — the
 flash translation layer writes out of place and may retain them, which is the limitation
 no host-side code can fix.
@@ -125,7 +125,7 @@ The detail is in [THREAT-MODEL.md](THREAT-MODEL.md). The four that matter most:
 3. **It is useless against an adversary who imaged the stick first.** They hold the
    original vault and the real passphrase still opens their copy. A header backup
    defeats it just as completely.
-4. **It may be a criminal offence.** Both refusing disclosure (UK RIPA §53) and
+4. **It may be a criminal offense.** Both refusing disclosure (UK RIPA §53) and
    destroying evidence to prevent seizure (18 U.S.C. §2232, charged in 2025 over exactly
    this feature on a phone) are live risks.
 
@@ -147,7 +147,7 @@ volume asks for a passphrase somehow, so wrapping the prompt works without patch
 cryptsetup and without a custom initramfs. It also solves a problem that had no other
 clean answer here: Fedora's live initrd ships no `cryptsetup` binary at all, only
 `libcryptsetup.so.12` and `systemd-cryptsetup`, so a hook that tried to call
-`cryptsetup luksOpen` would have nothing to call. `boot/initramfs/lode-askpass` is that
+`cryptsetup luksOpen` would have nothing to call. `boot/initramfs/oubliette-askpass` is that
 diversion, and `tests/askpass_hook.sh` drives it against a stubbed helper.
 
 **Four places the Kali design leaks, and what is done differently here.** These are not

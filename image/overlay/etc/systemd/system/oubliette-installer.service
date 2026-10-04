@@ -1,0 +1,34 @@
+# The installer's web server.
+#
+# It needs root: provisioning calls cryptsetup, sgdisk and losetup. It does not need
+# the network, and is confined to loopback by the binary itself rather than by this
+# unit, so that running it by hand is no less safe.
+[Unit]
+Description=oubliette installer
+Documentation=https://github.com/triplepdude/multi-boot
+After=local-fs.target
+Before=oubliette-kiosk.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/oubliette-installer --port 7865 --scratch /var/tmp/oubliette
+Restart=on-failure
+RestartSec=2
+
+# The downloads go here, and a 6 GB image will not fit in a tmpfs on a machine with
+# 4 GB of RAM. /var/tmp on a live system is already a tmpfs, so build.sh mounts a
+# larger one over it; this is the directory both agree on.
+StateDirectory=oubliette
+
+# Hardening that does not get in the way of its actual job. It must keep CAP_SYS_ADMIN
+# to mount, and raw block device access, so most of the usual confinement is moot —
+# but there is no reason for it to see other users' home directories or to be able to
+# reach the network.
+ProtectHome=yes
+PrivateNetwork=no
+NoNewPrivileges=no
+ProtectKernelLogs=no
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
