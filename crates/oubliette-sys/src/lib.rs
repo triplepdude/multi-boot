@@ -684,6 +684,11 @@ impl<R: Runner> Sys<R> {
             "exfat",
             "iso9660",
             "loopback",
+            // For the verification entry's `hashsum --check`. Compiled in rather
+            // than loaded: grub-mkimage produces a monolithic image, so a module
+            // the config insmods has to already be inside it.
+            "hashsum",
+            "crypto",
             "linux",
             "chain",
             "search",

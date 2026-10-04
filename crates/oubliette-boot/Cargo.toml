@@ -9,6 +9,8 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+# For the test that every module the generated config insmods is one we compile in.
+oubliette-sys = { path = "../oubliette-sys", version = "0.1.0" }
 oubliette-manifest = { path = "../oubliette-manifest", version = "0.1.0" }
 thiserror = { workspace = true }
 

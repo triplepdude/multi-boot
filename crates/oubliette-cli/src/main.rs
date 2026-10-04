@@ -1144,6 +1144,18 @@ fn cmd_copy_images(
         })?;
         println!("  wrote    {}", oubliette_manifest::PUBLIC_MANIFEST_NAME);
 
+        // The checksum list the boot menu's verification entry reads. Plain
+        // sha256sum format, so the same stick can be checked with coreutils on any
+        // other machine rather than only by GRUB and only by this tool.
+        let sums_path = dir.join(oubliette_boot::SHA256SUMS_NAME);
+        std::fs::write(&sums_path, oubliette_boot::sha256sums(&public)).map_err(|source| {
+            CliError::Write {
+                path: sums_path.display().to_string(),
+                source,
+            }
+        })?;
+        println!("  wrote    {}", oubliette_boot::SHA256SUMS_NAME);
+
         let mut bad = 0usize;
         for iso in &recipe.isos {
             let on_stick = dir.join(&iso.path);

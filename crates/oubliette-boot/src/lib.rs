@@ -143,6 +143,13 @@ pub struct MenuOptions {
     pub mapper_name: String,
     /// Path of the overlay file within the unlocked container.
     pub overlay_path: String,
+    /// Emit an entry that checks every image's recorded SHA-256 before booting.
+    ///
+    /// Not the default, and not per-image, because hashing a 6 GB image takes minutes
+    /// on USB and nobody wants that on every boot. It is offered as its own entry so
+    /// that someone who suspects a failing stick, or who has just carried one across
+    /// a border, can check it without a second machine.
+    pub offer_verification: bool,
 }
 
 impl Default for MenuOptions {
@@ -153,6 +160,7 @@ impl Default for MenuOptions {
             offer_persistence: false,
             mapper_name: "oubliette".into(),
             overlay_path: "/overlay.img".into(),
+            offer_verification: false,
         }
     }
 }
@@ -366,6 +374,65 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
 }
 
 /// Generate the whole `grub.cfg`.
+/// Name of the checksum list written beside the images.
+///
+/// Plain `sha256sum` format, because that is what GRUB's `hashsum --check` reads and
+/// what any other tool on any other machine can check the same stick with. A format
+/// of our own would have been one more thing only this project can read.
+pub const SHA256SUMS_NAME: &str = "sha256sums";
+
+/// Render the checksum list for a manifest's images.
+///
+/// `sha256sum` format is two spaces between the digest and the name. GRUB's parser
+/// and coreutils both accept it; getting the separator wrong produces a file that
+/// looks right and checks nothing.
+pub fn sha256sums(manifest: &PublicManifest) -> String {
+    let mut out = String::new();
+    for iso in &manifest.isos {
+        out.push_str(&format!("{}  {}\n", iso.sha256, iso.path));
+    }
+    out
+}
+
+/// A menu entry that checks every image against its recorded digest.
+///
+/// Uses GRUB's own `hashsum`, so the check happens before any of the image is handed
+/// to a kernel, and needs nothing on the stick but the checksum list. It is slow --
+/// every byte of every image is read -- which is exactly why this is a separate entry
+/// rather than part of booting.
+fn verification_entry(manifest: &PublicManifest, opts: &MenuOptions) -> String {
+    let dir = opts.payload.iso_dir.trim_end_matches('/');
+    let mut out = String::new();
+    out.push_str("# Checks every image against the SHA-256 recorded when it was added.\n");
+    out.push_str("# Separate from booting because it reads every byte of every image,\n");
+    out.push_str("# which takes minutes on USB. Useful on a stick you suspect, or one\n");
+    out.push_str("# that has been out of your hands.\n");
+    out.push_str(&format!(
+        "menuentry 'Check the {} image(s) on this stick' {{\n",
+        manifest.isos.len()
+    ));
+    out.push_str("    insmod hashsum\n");
+    out.push_str("    echo 'Reading every image. This takes a while.'\n");
+    out.push_str("    echo ''\n");
+    out.push_str(&format!(
+        "    if hashsum --hash sha256 --prefix ($payload){dir} \\\n         \x20           --check ($payload){dir}/{SHA256SUMS_NAME} ; then\n"
+    ));
+    out.push_str("        echo ''\n");
+    out.push_str("        echo 'All images match what was recorded.'\n");
+    out.push_str("    else\n");
+    out.push_str("        echo ''\n");
+    out.push_str("        echo 'AT LEAST ONE IMAGE DOES NOT MATCH.'\n");
+    out.push_str("        echo 'Either the stick is failing, or an image was replaced.'\n");
+    out.push_str("        echo 'Do not boot it. Re-copy the images and check again.'\n");
+    out.push_str("    fi\n");
+    out.push_str("    echo ''\n");
+    out.push_str("    echo 'Press enter to return to the menu.'\n");
+    out.push_str("    read\n");
+    out.push_str("}\n");
+    out
+}
+
+/// Generate the whole `grub.cfg` for a stick.
 pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String, BootError> {
     if opts.payload.fs_uuid.trim().is_empty() {
         return Err(BootError::MissingPayloadUuid);
@@ -432,6 +499,11 @@ pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String,
             out.push_str(&entry(iso, opts, true)?);
             out.push('\n');
         }
+    }
+
+    if opts.offer_verification && !manifest.isos.is_empty() {
+        out.push_str(&verification_entry(manifest, opts));
+        out.push('\n');
     }
 
     out.push_str("menuentry 'Reboot' {\n    reboot\n}\n\n");
@@ -742,5 +814,138 @@ mod tests {
         o.timeout = 0;
         let cfg = generate(&manifest(vec![]), &o).expect("generate");
         assert!(cfg.contains("set timeout=0"), "{cfg}");
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod verification_tests {
+    use super::*;
+    use oubliette_manifest::{KdfSpec, LayoutSpec};
+
+    fn manifest(n: usize) -> PublicManifest {
+        PublicManifest {
+            format_version: 1,
+            name: "t".into(),
+            layout: LayoutSpec::for_device(64 * 1024 * 1024 * 1024),
+            vault_slots: 8,
+            kdf: KdfSpec::default(),
+            vault_salt: "00".repeat(32),
+            isos: (0..n)
+                .map(|i| oubliette_manifest::IsoEntry {
+                    path: format!("image{i}.iso"),
+                    bytes: 1024,
+                    sha256: format!("{i}").repeat(64)[..64].to_string(),
+                    recipe: BootRecipe::Dracut,
+                    volume_id: Some("X".into()),
+                    has_loopback_cfg: false,
+                    label: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn opts(verify: bool) -> MenuOptions {
+        MenuOptions {
+            payload: PayloadLocation::new("1A2B-3C4D", "/isos"),
+            offer_verification: verify,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_checksum_list_is_plain_sha256sum_format() {
+        // Two spaces between digest and name. GRUB's hashsum and coreutils both
+        // accept that; a single space produces a file that looks right and checks
+        // nothing, which is the worst of the available outcomes.
+        let text = sha256sums(&manifest(2));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            let (digest, name) = line.split_once("  ").expect("two spaces");
+            assert_eq!(digest.len(), 64, "{line}");
+            assert!(digest.chars().all(|c| c.is_ascii_hexdigit()), "{line}");
+            assert!(name.ends_with(".iso"), "{line}");
+            assert!(!name.starts_with(' '), "three spaces, not two: {line}");
+        }
+    }
+
+    #[test]
+    fn verification_is_off_unless_asked_for() {
+        // It reads every byte of every image. Nobody wants that by default.
+        let cfg = generate(&manifest(1), &opts(false)).unwrap();
+        assert!(!cfg.contains("hashsum"), "{cfg}");
+    }
+
+    #[test]
+    fn the_entry_checks_against_the_list_next_to_the_images() {
+        let cfg = generate(&manifest(3), &opts(true)).unwrap();
+        assert!(cfg.contains("Check the 3 image(s) on this stick"), "{cfg}");
+        assert!(cfg.contains("insmod hashsum"), "{cfg}");
+        assert!(cfg.contains("--hash sha256"), "{cfg}");
+        assert!(
+            cfg.contains(&format!("($payload)/isos/{SHA256SUMS_NAME}")),
+            "{cfg}"
+        );
+        assert!(cfg.contains("--prefix ($payload)/isos"), "{cfg}");
+    }
+
+    /// The verification entry's body, so assertions about it cannot accidentally
+    /// match the kernel-probe chains in the boot entries, which also use `else`.
+    fn verification_block(cfg: &str) -> String {
+        let start = cfg
+            .find("menuentry 'Check the")
+            .expect("a verification entry");
+        let rest = &cfg[start..];
+        let end = rest.find("\n}\n").map(|i| i + 3).unwrap_or(rest.len());
+        rest[..end].to_string()
+    }
+
+    #[test]
+    fn a_failed_check_says_not_to_boot_it() {
+        // The whole value of the entry is in what it tells someone on a mismatch.
+        let cfg = generate(&manifest(1), &opts(true)).unwrap();
+        let block = verification_block(&cfg);
+        let failure = block
+            .split("else")
+            .nth(1)
+            .expect("an else branch in the verification entry")
+            .to_lowercase();
+        assert!(failure.contains("does not match"), "{failure}");
+        assert!(failure.contains("do not boot"), "{failure}");
+        // And the success branch must not say anything so reassuring that a reader
+        // mistakes a missing checksum list for a pass.
+        let success = block.split("else").next().unwrap().to_lowercase();
+        assert!(success.contains("match what was recorded"), "{success}");
+    }
+
+    #[test]
+    fn no_verification_entry_when_there_is_nothing_to_verify() {
+        let cfg = generate(&manifest(0), &opts(true)).unwrap();
+        assert!(!cfg.contains("hashsum"), "{cfg}");
+    }
+
+    #[test]
+    fn the_module_it_insmods_is_one_we_compile_in() {
+        // grub-mkimage builds a monolithic image, so `insmod hashsum` looks for
+        // hashsum.mod under $prefix on the ESP unless the module is already inside
+        // the binary. It is not on the ESP, so without this the entry fails on its
+        // first line. This test is the link between the two files.
+        let cfg = generate(&manifest(1), &opts(true)).unwrap();
+        for line in cfg.lines() {
+            let line = line.trim();
+            if let Some(module) = line.strip_prefix("insmod ") {
+                assert!(
+                    oubliette_sys::Sys::<oubliette_sys::DryRun>::grub_modules().contains(&module),
+                    "grub.cfg does `insmod {module}` but Sys::grub_modules() does not \
+                     compile it in, so it will not be found at boot"
+                );
+            }
+        }
     }
 }

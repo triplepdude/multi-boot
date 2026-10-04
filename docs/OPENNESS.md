@@ -152,9 +152,19 @@ And the part that is not:
 
 Honest about what is not done:
 
-- **Reproducible builds.** A release whose bytes anyone can independently reproduce is
-  worth more than any amount of dependency policy, and it is the real answer to the
-  criticism above. Not yet attempted.
+- **Reproducible builds, fully.** Half of this is now measured rather than claimed.
+  `scripts/check-reproducible.sh` builds the installer image twice from one
+  bootstrapped root filesystem and compares the digests, which is the part
+  `image/build.sh` is answerable for: `mksquashfs`, `grub-mkimage`, `mkfs.vfat` and
+  `xorriso` all have to emit the same bytes twice, with no embedded timestamp, no
+  per-run UUID and no dependence on directory order.
+
+  The other half is the root filesystem itself, and that needs Debian's archive to
+  serve the same package versions — which it does not promise, by design. Pinning it
+  means pointing `OUBLIETTE_MIRROR` at a snapshot.debian.org timestamp, which the
+  build supports but does not default to. The script deliberately does not conflate
+  the two: a failure in the part we control must not be able to hide behind a change
+  in the part we do not.
 - **`cargo-vet` review records.** `cargo-deny` checks licenses, sources and advisories;
   it does not establish that a human has *read* anything. `cargo-vet` tracks exactly
   that, and importing the Mozilla and Google audit sets would cover much of this graph.
@@ -166,10 +176,11 @@ Honest about what is not done:
   whoever wants one, which sidesteps the question of trusting a published artifact by
   not publishing any. That is a reasonable position for an unfinished project and a
   poor one for a finished tool.
-- **Catalog signing.** `Catalog::signature` is declared and nothing verifies it.
-  Per-entry digests stop a tampered image; only a signature stops a tampered
-  catalog pointing at an attacker's image whose hash matches what it claims. This is
-  the largest open gap in the project.
+- **A published catalog signing key.** The signing mechanism is built and tested:
+  detached Ed25519 signatures, verified before the catalog is parsed, with an empty
+  trust list failing closed rather than open. What is missing is a key, which is a
+  release step: generate one with `oubliette catalog-keygen`, keep the secret
+  offline, and add the public half to `TRUSTED_CATALOG_KEYS`.
 
 ## Policy
 

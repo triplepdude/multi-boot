@@ -413,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn rubbish_is_not_mistaken_for_a_signature() {
+    fn garbage_is_not_mistaken_for_a_signature() {
         for text in [
             "",
             "hello",

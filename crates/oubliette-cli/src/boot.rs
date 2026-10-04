@@ -83,6 +83,10 @@ pub fn install<R: Runner>(
     let opts = MenuOptions {
         payload: PayloadLocation::new(payload_fs_uuid, iso_dir),
         offer_persistence: true,
+        // Costs one menu entry and nothing at boot unless chosen. The checksum list
+        // it reads is written by `copy-images`; a missing list reads as a failed
+        // check, which is the right answer, because unverifiable is not verified.
+        offer_verification: true,
         ..Default::default()
     };
     let cfg = oubliette_boot::generate(manifest, &opts)?;

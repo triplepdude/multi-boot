@@ -290,6 +290,28 @@ short, four initramfs families work without any modification to the image:
 An image from outside those is still copied onto the stick and still listed, but
 labeled as unrecognized rather than guessed at.
 
+### Checking the images on a finished stick
+
+The menu carries an entry called **Check the N image(s) on this stick**. It reads
+every image and compares it against the SHA-256 recorded when the image was added,
+using GRUB's own `hashsum` — so the check happens before any of the image is handed
+to a kernel.
+
+It is a separate entry rather than part of booting because it reads every byte of
+every image, which takes minutes over USB. Worth doing on a stick you suspect of
+failing, or one that has been out of your hands.
+
+The list it reads is `/isos/sha256sums` in plain `sha256sum` format, written by
+`copy-images`. That means the same stick can be checked from any other machine
+without this tool:
+
+```sh
+cd /path/to/mounted/payload/isos && sha256sum -c sha256sums
+```
+
+If the list is missing, the entry reports a failed check. Unverifiable is not
+verified.
+
 ## Checking what you have
 
 ```sh

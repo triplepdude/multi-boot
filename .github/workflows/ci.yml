@@ -114,6 +114,10 @@ jobs:
         # build host's glibc being older than the image's.
         run: rustup target add x86_64-unknown-linux-musl
       - name: build the image
+        # OUBLIETTE_KEEP_WORK so the reproducibility check below can build a second
+        # image from the same bootstrapped root rather than bootstrapping again.
+        env:
+          OUBLIETTE_KEEP_WORK: "1"
         run: sudo -E env "PATH=$PATH" ./image/build.sh
       - name: what went into it
         # Printed so a failure in the boot test can be read against the package set,
@@ -125,6 +129,14 @@ jobs:
           ls -l out/
       - name: boot it under UEFI firmware
         run: sudo -E env "PATH=$PATH" ./tests/image_boot.sh
+      - name: the image is reproducible from the same root filesystem
+        # Builds it a second time and compares digests. Reuses the root filesystem
+        # the step above already made, which is the honest split: this checks the
+        # part image/build.sh is answerable for, and says so. Pinning the package
+        # versions as well needs a snapshot.debian.org mirror.
+        env:
+          OUBLIETTE_REQUIRE_REPRODUCIBLE: "1"
+        run: sudo -E env "PATH=$PATH" ./scripts/check-reproducible.sh
       - name: keep the image and its manifest
         if: always()
         uses: actions/upload-artifact@v4

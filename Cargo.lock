@@ -382,6 +382,7 @@ name = "oubliette-boot"
 version = "0.1.0"
 dependencies = [
  "oubliette-manifest",
+ "oubliette-sys",
  "thiserror",
 ]
 

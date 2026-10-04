@@ -102,7 +102,7 @@ grub-common
 # the whole graphical stack is this browser and Mesa. It also ships a `headless`
 # platform, which is how the UI gets exercised in a test with no display at all.
 cog
-# Mesa's drivers, including the software rasteriser, so the UI still renders on a
+# Mesa's drivers, including the software rasterizer, so the UI still renders on a
 # machine whose GPU has no accelerated driver.
 libgl1-mesa-dri
 libegl-mesa0
