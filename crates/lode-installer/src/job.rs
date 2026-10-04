@@ -1,0 +1,546 @@
+//! Running an install: downloads, provisioning, then copying the images on.
+//!
+//! One install per run of the installer, in a thread of its own, reporting through
+//! [`crate::progress`]. There is no cancel. That is deliberate rather than lazy:
+//! between writing the GPT and finishing the vault there is no state a user could be
+//! returned to, so a "cancel" button would offer a safety it cannot deliver. The point
+//! of no return is the confirmation, and it is the confirmation that is made explicit.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use lode_sys::{Live, Sys};
+use zeroize::Zeroizing;
+
+use crate::api::App;
+use crate::progress::Progress;
+
+/// What the UI posts to start an install.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRequest {
+    /// The plan to carry out.
+    #[serde(flatten)]
+    pub plan: crate::api::PlanRequest,
+    /// One passphrase per container, keyed by container name.
+    pub passphrases: std::collections::HashMap<String, String>,
+    /// Must repeat `plan.device` exactly.
+    ///
+    /// A second, redundant statement of which disk to destroy. The UI fills it from
+    /// what the user typed into the confirmation box, so a request that reaches this
+    /// endpoint without a human having read the device path cannot succeed.
+    pub confirm_device: String,
+}
+
+/// Where an install has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Phase {
+    /// Nothing started.
+    Idle,
+    /// Fetching and verifying images.
+    Downloading,
+    /// Partitioning, encrypting and installing the boot chain.
+    Provisioning,
+    /// Copying images onto the payload partition.
+    Copying,
+    /// Finished successfully.
+    Done,
+    /// Stopped with an error.
+    Failed,
+}
+
+/// The install, and where it has got to.
+pub struct Job {
+    /// Events for the UI to follow.
+    pub progress: Arc<Progress>,
+    phase: Mutex<Phase>,
+    /// What went wrong, when `phase` is `Failed`.
+    error: Mutex<Option<String>>,
+    started: AtomicBool,
+}
+
+/// A snapshot of the job, for `/api/state`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobState {
+    /// Where it has got to.
+    pub phase: Phase,
+    /// The failure message, if it failed.
+    pub error: Option<String>,
+    /// Every event so far, so a reloaded page can redraw the log.
+    pub events: Vec<serde_json::Value>,
+}
+
+impl Job {
+    /// A job that has not started.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            progress: Progress::new(),
+            phase: Mutex::new(Phase::Idle),
+            error: Mutex::new(None),
+            started: AtomicBool::new(false),
+        })
+    }
+
+    /// Current state.
+    pub fn state(&self) -> JobState {
+        JobState {
+            phase: self.phase.lock().map(|p| *p).unwrap_or(Phase::Failed),
+            error: self.error.lock().ok().and_then(|e| e.clone()),
+            events: self
+                .progress
+                .snapshot()
+                .iter()
+                .filter_map(|e| serde_json::from_str(e).ok())
+                .collect(),
+        }
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        if let Ok(mut p) = self.phase.lock() {
+            *p = phase;
+        }
+        self.emit(serde_json::json!({ "t": "phase", "phase": phase }));
+    }
+
+    /// Report one line from the provisioner.
+    ///
+    /// Machine-readable lines become progress events rather than log lines. The
+    /// random fill takes most of an hour on a large stick, and a log that scrolls
+    /// percentages is not the same as something that looks like it is working.
+    fn say(&self, text: impl Into<String>) {
+        let text = text.into();
+        match lode_cli::provision::parse_progress(&text) {
+            Some((what, done, total)) => self.emit(serde_json::json!({
+                "t": "progress",
+                "what": what,
+                "done": done,
+                "total": total,
+            })),
+            None => self.emit(serde_json::json!({ "t": "log", "text": text })),
+        }
+    }
+
+    fn fail(&self, why: String) {
+        if let Ok(mut p) = self.phase.lock() {
+            *p = Phase::Failed;
+        }
+        if let Ok(mut e) = self.error.lock() {
+            *e = Some(why.clone());
+        }
+        self.emit(serde_json::json!({ "t": "error", "text": why }));
+        self.progress.finish();
+    }
+
+    fn emit(&self, value: serde_json::Value) {
+        // An event that cannot be serialised would be a bug in this file rather than
+        // anything the user did, and losing the whole log to it would be worse than
+        // losing the one line.
+        if let Ok(text) = serde_json::to_string(&value) {
+            self.progress.push(text);
+        }
+    }
+}
+
+/// Start an install, if one is not already running.
+pub fn start(app: &Arc<App>, req: JobRequest) -> Result<(), String> {
+    if req.confirm_device != req.plan.device || req.plan.device.is_empty() {
+        return Err("the confirmation did not match the disk to be erased".to_string());
+    }
+
+    // The disk must still be present, and must still be one we are willing to write.
+    // Re-checked here rather than trusted from the earlier /api/disks call, because
+    // minutes of choosing passphrases may have passed and the user may have unplugged
+    // something.
+    let disks = crate::disks::current();
+    let target = disks
+        .iter()
+        .find(|d| d.path == req.plan.device)
+        .ok_or_else(|| format!("{} is not attached any more", req.plan.device))?;
+    if let Some(why) = &target.blocked {
+        return Err(format!("{} cannot be used: {why}", target.path));
+    }
+
+    // Plan again, for the same reason, and because the containers it produces are what
+    // the passphrases must cover.
+    let summary = app.plan(&req.plan)?;
+
+    let mut secrets = Vec::new();
+    for container in &summary.containers {
+        let p = req.passphrases.get(&container.name).ok_or_else(|| {
+            format!(
+                "no passphrase was given for the {} container",
+                container.name
+            )
+        })?;
+        if p.is_empty() {
+            return Err(format!(
+                "the passphrase for the {} container is empty",
+                container.name
+            ));
+        }
+        secrets.push(lode_cli::provision::ContainerSecret {
+            name: container.name.clone(),
+            passphrase: Zeroizing::new(p.as_bytes().to_vec()),
+        });
+    }
+
+    // Two containers sharing a passphrase is never intended and is dangerous: probing
+    // returns the lowest matching slot, so a duress passphrase equal to the real one
+    // would silently open the real volume instead. The command-line tool refuses this
+    // too; the check is repeated rather than shared because getting it wrong here
+    // defeats the entire duress feature.
+    for (i, a) in secrets.iter().enumerate() {
+        for b in secrets.iter().skip(i + 1) {
+            if a.passphrase.as_slice() == b.passphrase.as_slice() {
+                return Err(format!(
+                    "the {} and {} containers were given the same passphrase. They must \
+                     differ, or one will silently open the other's volume.",
+                    a.name, b.name
+                ));
+            }
+        }
+    }
+
+    if app
+        .job
+        .started
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("an install is already running".to_string());
+    }
+
+    let app = Arc::clone(app);
+    let job = Arc::clone(&app.job);
+    std::thread::Builder::new()
+        .name("lode-install".into())
+        .spawn(move || match run(&app, &req, secrets) {
+            Ok(()) => {
+                job.set_phase(Phase::Done);
+                job.progress.finish();
+            }
+            Err(why) => job.fail(why),
+        })
+        .map_err(|e| format!("could not start the install: {e}"))?;
+    Ok(())
+}
+
+/// Carry out an install. Runs on its own thread; every error becomes a message.
+fn run(
+    app: &Arc<App>,
+    req: &JobRequest,
+    secrets: Vec<lode_cli::provision::ContainerSecret>,
+) -> Result<(), String> {
+    let job = &app.job;
+    let device = PathBuf::from(&req.plan.device);
+    let summary = app.plan(&req.plan)?;
+
+    // --- images -----------------------------------------------------------------
+    job.set_phase(Phase::Downloading);
+    std::fs::create_dir_all(&app.scratch)
+        .map_err(|e| format!("could not use {}: {e}", app.scratch.display()))?;
+
+    let mut sys = Sys::new(Live);
+
+    // Where each selection's image ended up, in selection order.
+    let mut staged: Vec<PathBuf> = Vec::new();
+    let mut downloads = summary.downloads.iter();
+
+    for selection in &req.plan.selections {
+        match &selection.source {
+            crate::api::SourceRef::Local(path) => staged.push(PathBuf::from(path)),
+            crate::api::SourceRef::Catalogue(_) => {
+                let d = downloads
+                    .next()
+                    .ok_or("the plan and the selection list disagree about downloads")?;
+                let dest = app.scratch.join(&d.name);
+                job.say(format!("downloading {} ({})", d.name, human(d.bytes)));
+                sys.fetch(&d.url, &dest)
+                    .map_err(|e| format!("could not download {}: {e}", d.name))?;
+
+                job.say(format!("verifying {}", d.name));
+                let digest = lode_iso::sha256_file(&dest)
+                    .map_err(|e| format!("could not hash {}: {e}", d.name))?;
+                if digest != d.sha256 {
+                    // Deleted rather than left on disk: a half-trusted image with a
+                    // correct name is exactly the thing that gets used later by
+                    // mistake.
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(format!(
+                        "{} does not match its recorded SHA-256. Expected {}, got \
+                         {digest}. The download was discarded.",
+                        d.name, d.sha256
+                    ));
+                }
+                staged.push(dest);
+            }
+        }
+    }
+
+    // --- what the images actually are --------------------------------------------
+    //
+    // Every image is now a file on disk, so the boot-relevant metadata is read from
+    // the file rather than taken from the catalogue: the ISO9660 volume identifier,
+    // which `root=live:CDLABEL=` must match exactly, and whether the image ships its
+    // own `loopback.cfg`. Both change between point releases, and a catalogue that
+    // recorded them would be one more thing to get stale -- with the symptom being a
+    // stick that provisions perfectly and then fails to boot.
+    job.say("examining the images");
+    let mut local_selections = req.plan.clone();
+    for (selection, path) in local_selections.selections.iter_mut().zip(&staged) {
+        let probed = app.probe(path)?;
+        job.say(format!(
+            "{}: {:?} family, volume id {}, {} its own loopback.cfg",
+            probed.name,
+            probed.recipe,
+            probed.volume_id.as_deref().unwrap_or("none"),
+            if probed.has_loopback_cfg {
+                "ships"
+            } else {
+                "does not ship"
+            },
+        ));
+        selection.source = crate::api::SourceRef::Local(probed.path);
+    }
+
+    // --- the stick --------------------------------------------------------------
+    job.set_phase(Phase::Provisioning);
+    let mut recipe = app.recipe_for(&local_selections)?;
+
+    // The passphrases were matched against the containers of the earlier plan.
+    // Re-planning from probed images must not have changed them; if it somehow did,
+    // stop now, while the disk is still untouched, rather than provision containers
+    // whose passphrases belong to different roles.
+    let planned: Vec<&str> = recipe.containers.iter().map(|c| c.name.as_str()).collect();
+    let expected: Vec<&str> = summary.containers.iter().map(|c| c.name.as_str()).collect();
+    if planned != expected {
+        return Err(format!(
+            "the plan changed after examining the images ({expected:?} became \
+             {planned:?}), so the passphrases can no longer be matched to the right \
+             containers. Nothing was written. Start again."
+        ));
+    }
+
+    if recipe.vault_salt.is_none() {
+        // Minted here rather than left to provisioning so it is recorded in the log
+        // before anything destructive happens. It is public, but it is also required
+        // to unlock: without it the vault cannot be probed at all.
+        let salt = hex::encode(lode_vault::generate_vault_salt());
+        job.say(format!("vault salt for this stick: {salt}"));
+        recipe.vault_salt = Some(salt);
+    }
+
+    let scratch = lode_cli::scratch::Scratch::namespaced(&recipe.name)
+        .map_err(|e| format!("could not make a scratch directory: {e}"))?;
+    if !scratch.ram_backed() {
+        job.say(format!(
+            "note: no RAM-backed filesystem available, so transient LUKS2 headers are \
+             written to {} and only best-effort scrubbed",
+            scratch.dir().display()
+        ));
+    }
+
+    let provisioned = {
+        let job = Arc::clone(job);
+        let mut say = move |s: &str| job.say(s);
+        let mut opts = lode_cli::provision::Options {
+            device: device.clone(),
+            secrets,
+            keyslot_cost: lode_cli::provision::KeyslotCost::default(),
+            scratch: &scratch,
+            progress: &mut say,
+            fill_persistence: true,
+        };
+        lode_cli::provision::run(&mut sys, &recipe, &mut opts)
+            .map_err(|e| format!("provisioning failed: {e}"))?
+    };
+
+    let images: Vec<(PathBuf, String)> = staged
+        .iter()
+        .map(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image.iso".to_string());
+            (p.clone(), name)
+        })
+        .collect();
+
+    // --- the images onto the payload --------------------------------------------
+    job.set_phase(Phase::Copying);
+    let payload = lode_cli::provision::partition_path(&device, payload_partition(&recipe));
+    let mount = app.scratch.join("payload");
+    std::fs::create_dir_all(&mount)
+        .map_err(|e| format!("could not make {}: {e}", mount.display()))?;
+    sys.mount(&payload, &mount, "exfat")
+        .map_err(|e| format!("could not mount the payload partition: {e}"))?;
+
+    let outcome = copy_images(job, &mount, &images, &provisioned.public_manifest);
+
+    // Unmount whatever happened above, so a failed copy still leaves a flushed,
+    // consistent filesystem rather than a half-written one held open.
+    if let Err(e) = sys.unmount(&mount) {
+        job.say(format!("warning: could not unmount the payload: {e}"));
+    }
+    outcome?;
+
+    job.say("done. Remove the stick and boot a machine from it.");
+    Ok(())
+}
+
+/// Copy the images and the public manifest onto the mounted payload filesystem.
+fn copy_images(
+    job: &Arc<Job>,
+    mount: &Path,
+    images: &[(PathBuf, String)],
+    public_manifest: &str,
+) -> Result<(), String> {
+    let iso_dir = mount.join("isos");
+    std::fs::create_dir_all(&iso_dir)
+        .map_err(|e| format!("could not make {}: {e}", iso_dir.display()))?;
+
+    for (source, name) in images {
+        job.say(format!("copying {name} onto the stick"));
+        std::fs::copy(source, iso_dir.join(name))
+            .map_err(|e| format!("could not copy {name}: {e}"))?;
+    }
+
+    std::fs::write(
+        mount.join(lode_manifest::PUBLIC_MANIFEST_NAME),
+        public_manifest,
+    )
+    .map_err(|e| {
+        format!(
+            "could not write {}: {e}",
+            lode_manifest::PUBLIC_MANIFEST_NAME
+        )
+    })?;
+    Ok(())
+}
+
+/// Which partition number holds the payload.
+fn payload_partition(recipe: &lode_manifest::Recipe) -> u32 {
+    lode_layout::plan(&recipe.layout_request())
+        .ok()
+        .and_then(|l| {
+            l.partitions
+                .iter()
+                .find(|p| p.name.to_lowercase().contains("payload"))
+                .map(|p| p.number)
+        })
+        .unwrap_or(2)
+}
+
+/// Bytes as something a person reads.
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < UNITS.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_sizes_read_the_way_a_person_expects() {
+        assert_eq!(human(512), "512 B");
+        assert_eq!(human(1024), "1.0 KiB");
+        assert_eq!(human(8 * 1024 * 1024 * 1024), "8.0 GiB");
+    }
+
+    #[test]
+    fn a_fresh_job_is_idle_with_no_error() {
+        let job = Job::new();
+        let state = job.state();
+        assert_eq!(state.phase, Phase::Idle);
+        assert!(state.error.is_none());
+        assert!(state.events.is_empty());
+    }
+
+    #[test]
+    fn a_failure_is_recorded_as_the_phase_the_message_and_an_event() {
+        let job = Job::new();
+        job.fail("the disk went away".into());
+        let state = job.state();
+        assert_eq!(state.phase, Phase::Failed);
+        assert_eq!(state.error.as_deref(), Some("the disk went away"));
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events[0]["t"], "error");
+    }
+
+    #[test]
+    fn provisioner_progress_lines_become_progress_events() {
+        let job = Job::new();
+        job.say(format!(
+            "{}random-fill 512 2048",
+            lode_cli::provision::PROGRESS_PREFIX
+        ));
+        let state = job.state();
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events[0]["t"], "progress");
+        assert_eq!(state.events[0]["what"], "random-fill");
+        assert_eq!(state.events[0]["done"], 512);
+        assert_eq!(state.events[0]["total"], 2048);
+    }
+
+    #[test]
+    fn an_ordinary_provisioner_line_stays_a_log_line() {
+        let job = Job::new();
+        job.say("writing a fresh GPT");
+        let state = job.state();
+        assert_eq!(state.events[0]["t"], "log");
+        assert_eq!(state.events[0]["text"], "writing a fresh GPT");
+    }
+
+    #[test]
+    fn events_survive_for_a_page_that_reloads_mid_install() {
+        let job = Job::new();
+        job.set_phase(Phase::Downloading);
+        job.say("downloading fedora.iso");
+        let state = job.state();
+        assert_eq!(state.phase, Phase::Downloading);
+        assert_eq!(state.events.len(), 2);
+        assert_eq!(state.events[1]["text"], "downloading fedora.iso");
+    }
+
+    #[test]
+    fn the_install_request_shape_deserialises_from_what_the_page_sends() {
+        let body = br#"{
+            "device": "/dev/sdb",
+            "name": "s",
+            "selections": [{"source": {"catalogue": "fedora"}, "encryption": "shared"}],
+            "sharedPersistenceBytes": 1073741824,
+            "includeDuress": false,
+            "vaultSlots": 8,
+            "deviceBytes": 68719476736,
+            "passphrases": {"shared": "hunter2"},
+            "confirmDevice": "/dev/sdb"
+        }"#;
+        let req: JobRequest = serde_json::from_slice(body).unwrap();
+        assert_eq!(req.plan.device, "/dev/sdb");
+        assert_eq!(req.confirm_device, "/dev/sdb");
+        assert_eq!(
+            req.passphrases.get("shared").map(String::as_str),
+            Some("hunter2")
+        );
+    }
+}

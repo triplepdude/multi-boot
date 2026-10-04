@@ -1,0 +1,130 @@
+# The installer image
+
+A bootable Debian live image carrying the graphical installer. Build it with
+`sudo ./build.sh`; see [docs/INSTALLING.md](../docs/INSTALLING.md) for how to use the
+result.
+
+## Why the installer is an image rather than an application
+
+Every privileged operation provisioning needs is a call to a Linux-only tool:
+`cryptsetup`, `losetup`, `sgdisk`, `mkfs.exfat`, `blkid`, `partprobe`, `udevadm`. A
+native installer for Windows or macOS is therefore not a port — it is a
+reimplementation of GPT writing, FAT32 and exFAT formatting, and LUKS2 container
+creation, in portable Rust, including the anti-forensic keyslot splitter. That is
+comparable in size to everything else in this repository put together, in the one
+place where a bug destroys someone's data silently.
+
+Shipping a small Linux image that already has every tool gets the user the same
+result, and keeps the code that must not corrupt data as a single implementation with
+a single test suite. The cost is honest and worth stating: it is one extra step for a
+first-time user, and it means writing a stick to prepare a stick.
+
+## What is in it, and why
+
+[`packages.list`](packages.list) is the list, grouped, with the reason for each group
+written next to it. The three things the image has to do:
+
+**Find drivers for whatever hardware it is plugged into.** A kernel contains drivers;
+what it does not contain is the firmware those drivers push onto the device when they
+bind. Without it the driver attaches and then fails — no WiFi, no display on most
+recent GPUs. There is no way to fetch it later on a machine whose network card is the
+thing that needs it, so it ships: `firmware-linux` plus the four WiFi vendor packages
+and `wireless-regdb`.
+
+**Get on the internet.** NetworkManager with `wpasupplicant`, which does DHCP, WPA2
+and WPA3 and falls back from ethernet to WiFi without configuration. Plus `rfkill` and
+`iw`, because a radio switched off in firmware is a common and confusing cause of
+"there is no WiFi here", and `ca-certificates`, without which every HTTPS download
+fails with a certificate error rather than anything that points at the cause.
+
+**Look like finished software.** The graphical stack is one kiosk browser and Mesa:
+`cog`, built on WPE WebKit — the embedded build rather than the desktop one — using
+its `drm` platform module to draw directly onto a KMS device. No X server, no Wayland
+compositor, no desktop environment, no login manager. Plymouth covers the twenty
+seconds before it appears.
+
+That last choice is also what keeps the installer's own dependency graph small: the
+interface is HTML and CSS rendered by the image's browser, so the rendering engine is
+a package rather than three hundred crates in `Cargo.lock`.
+
+## Size
+
+Around a gigabyte, and most of it is firmware. Two ways to make it smaller:
+
+```sh
+# No non-free firmware. Expect no WiFi and no display on most GPUs made after
+# about 2015 -- which is to say, expect it not to work on a laptop.
+sudo LODE_FREE_FIRMWARE_ONLY=1 ./build.sh
+
+# No graphical stack. The server still runs; reach it over an SSH port-forward,
+# or use the command-line tool. About 400 MB smaller.
+sudo LODE_SKIP_GROUPS=ui ./build.sh
+```
+
+## The one place this is not free software
+
+Device firmware. `build.sh` enables Debian's `non-free-firmware` component, and that
+is the only non-free thing in the image.
+
+It is deliberate and it is bounded. The blobs are data loaded onto a peripheral, not
+code in the host's trust path, and the alternative is an installer that does not work
+on laptops. Three things keep it from being quiet about it:
+
+- Every build prints the non-free packages it included, with versions, at the end.
+- The full package list is written next to the image as `*.packages`, so an image can
+  be audited without unpacking it.
+- `LODE_FREE_FIRMWARE_ONLY=1` omits the lot, and warns about what will stop working.
+
+## Build options
+
+| variable | default | what it does |
+|---|---|---|
+| `LODE_SUITE` | `trixie` | Debian suite |
+| `LODE_MIRROR` | `deb.debian.org` | archive to build from; point at snapshot.debian.org to pin versions |
+| `LODE_KEYRING` | *(auto)* | archive keyring; see below |
+| `LODE_FREE_FIRMWARE_ONLY` | `0` | omit non-free firmware |
+| `LODE_SKIP_GROUPS` | *(none)* | comma-separated groups from `packages.list` to leave out |
+| `LODE_COMPRESSION` | `zstd` | squashfs compressor |
+| `LODE_KEEP_WORK` | `0` | keep the chroot and staging tree for inspection |
+| `SOURCE_DATE_EPOCH` | last commit | timestamp baked into the squashfs and ISO |
+
+### Archive keys
+
+apt will not install from an archive it cannot verify, and a build host's keyring may
+not cover the suite being built — an Ubuntu host ships Debian keys several releases
+old, so a trixie build fails with `NO_PUBKEY` and nothing saying what to do.
+
+When that happens the script fetches Debian's archive keys from
+`ftp-master.debian.org` over HTTPS and checks them against fingerprints pinned in
+`build.sh`. The pinning is the part that matters: TLS alone would mean trusting
+whatever that host served, whereas the fingerprints are in the repository where a
+change to them is a reviewable diff. A key that is not on the list is fatal, not a
+warning. Pass `LODE_KEYRING=/path/to/keyring.gpg` to supply your own instead.
+
+## Reproducibility
+
+`SOURCE_DATE_EPOCH` is honoured by `mksquashfs` and `xorriso`, and defaults to the
+last commit's timestamp, so two builds from the same commit with the same package
+versions produce the same image. Pinning the package versions themselves needs
+`LODE_MIRROR` pointed at a snapshot.debian.org timestamp.
+
+Byte-for-byte reproducibility is **not** claimed yet;
+[docs/OPENNESS.md](../docs/OPENNESS.md) records what is and is not true today.
+
+## Nothing prebuilt
+
+`BOOTX64.EFI` is compiled during the build from the modules in `grub-efi-amd64-bin`.
+The `lodestone`, `lode-installer` and `lode-unlock` binaries are compiled from this
+repository, statically against musl so they do not depend on the build host's glibc
+being older than the image's. Nothing in `image/` is a committed binary, and CI fails
+the build if one appears.
+
+## Testing it
+
+```sh
+sudo ../tests/image_boot.sh
+```
+
+Boots the image under OVMF and checks that it reaches the installer. `cog` also ships
+a `headless` platform module, which is how the interface is exercised where there is
+no display at all.

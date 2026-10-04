@@ -1,0 +1,28 @@
+[package]
+name = "lode-unlock"
+description = "Minimal static helper that runs inside a distro's initramfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+name = "lode_unlock"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lode-unlock"
+path = "src/main.rs"
+
+# Deliberately minimal. This binary is copied into someone else's initramfs, so every
+# dependency is weight in a place where weight is noticed, and every dependency is code
+# running before the operating system does. No clap: the argument surface is six flags
+# and hand-parsing them costs less than the crate.
+[dependencies]
+lode-vault = { path = "../lode-vault", version = "0.1.0" }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

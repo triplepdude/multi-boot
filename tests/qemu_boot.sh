@@ -1,0 +1,193 @@
+#!/bin/sh
+# Boot a provisioned stick under real UEFI firmware and check the chain works.
+#
+# This closes what was the project's biggest untested claim. Everything else is checked
+# by unit tests, GRUB's own config parser and loop-device integration tests, none of
+# which answer the only question that matters: does a machine boot it.
+#
+# What the chain has to do, and what this asserts at each step:
+#   1. firmware finds /EFI/BOOT/BOOTX64.EFI            -> "GNU GRUB" appears
+#   2. GRUB finds and loads its own grub.cfg           -> our menu entry appears
+#   3. GRUB locates the payload partition by UUID      -> no "not found" for the image
+#   4. GRUB loopback-mounts the unmodified ISO         -> ...
+#   5. GRUB sources the image's own loopback.cfg       -> the ISO's OWN entry appears
+#
+# Step 5 is the one worth having. The entry title comes from inside the ISO, so seeing
+# it proves the loopback hand-off worked -- and that hand-off is the whole mechanism
+# this design rests on, in place of any image patching or initramfs injection.
+#
+# The test ISO carries a stub kernel, so booting past step 5 is not expected; the chain
+# up to and including sourcing the distro's own config is what is being verified.
+#
+# Needs root, qemu-system-x86_64 and OVMF. Skips otherwise unless LODE_REQUIRE_QEMU=1.
+
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+LODESTONE="${LODESTONE:-$ROOT/target/debug/lodestone}"
+OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
+OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
+
+require() {
+    if [ "${LODE_REQUIRE_QEMU:-}" = "1" ]; then
+        echo "FAIL: LODE_REQUIRE_QEMU=1 but $1" >&2
+        exit 1
+    fi
+    echo "skipping: $1" >&2
+    exit 0
+}
+
+[ "$(id -u)" = "0" ] || require "not root"
+for t in qemu-system-x86_64 losetup sgdisk mkfs.vfat mkfs.exfat cryptsetup blkid \
+    grub-mkimage mcopy mmd xorriso partprobe; do
+    command -v "$t" >/dev/null 2>&1 || require "$t is not installed"
+done
+[ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
+[ -r "$OVMF_VARS" ] || require "$OVMF_VARS is not readable (install ovmf)"
+[ -x "$LODESTONE" ] || require "$LODESTONE is not built (cargo build -p lode-cli)"
+
+WORK=$(mktemp -d)
+LOOP=""
+cleanup() {
+    if [ -n "$LOOP" ]; then
+        losetup -d "$LOOP" 2>/dev/null || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+checks=0
+ok() {
+    checks=$((checks + 1))
+    echo "ok - $1"
+}
+fail() {
+    echo "FAIL: $1" >&2
+    [ -f "$WORK/qemu.log" ] && {
+        echo "--- serial console ---" >&2
+        sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' "$WORK/qemu.log" | tr -s ' ' >&2
+    }
+    exit 1
+}
+
+MIB=$((1024 * 1024))
+
+# A casper-shaped ISO that ships its own loopback.cfg, like Ubuntu's does.
+mkdir -p "$WORK/tree/casper" "$WORK/tree/boot/grub" "$WORK/tree/EFI/BOOT"
+echo stub > "$WORK/tree/casper/vmlinuz"
+echo stub > "$WORK/tree/casper/initrd"
+echo stub > "$WORK/tree/casper/filesystem.squashfs"
+cat > "$WORK/tree/boot/grub/loopback.cfg" <<'CFG'
+menuentry "LODESTONE-LOOPBACK-REACHED" {
+    linux /casper/vmlinuz iso-scan/filename=${iso_path} --- quiet
+    initrd /casper/initrd
+}
+CFG
+dd if=/dev/zero of="$WORK/tree/EFI/BOOT/BOOTX64.EFI" bs=1k count=32 status=none
+xorriso -as mkisofs -quiet -V "Lodestone Test Image" -o "$WORK/test.iso" "$WORK/tree" 2>/dev/null ||
+    fail "could not build the test ISO"
+ok "built a casper-shaped test ISO carrying its own loopback.cfg"
+
+cat > "$WORK/recipe.toml" <<EOF
+format_version = 1
+name = "qemu-boot"
+vault_slots = 8
+
+[layout]
+device_bytes = $((1024 * MIB))
+esp_bytes = $((64 * MIB))
+legacy_bios = false
+alignment = $((4 * MIB))
+
+[kdf]
+m_cost_kib = 16384
+t_cost = 2
+p_cost = 1
+
+[[container]]
+name = "work"
+bytes = $((64 * MIB))
+slot = 0
+role = "normal"
+EOF
+printf 'work-passphrase\n' > "$WORK/pw.txt"
+
+"$LODESTONE" catalog-add --recipe "$WORK/recipe.toml" --iso "$WORK/test.iso" \
+    --name test.iso > "$WORK/catalog.log" 2>&1 ||
+    { cat "$WORK/catalog.log" >&2; fail "catalog-add failed"; }
+grep -q "Casper" "$WORK/catalog.log" || fail "the image was not identified as casper"
+grep -q "own loopback:   true" "$WORK/catalog.log" ||
+    fail "its own loopback.cfg was not detected"
+ok "catalogued the image as casper with its own loopback.cfg"
+
+truncate -s $((1024 * MIB)) "$WORK/stick.img"
+LOOP=$(losetup -fP --show "$WORK/stick.img")
+"$LODESTONE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \
+    --passphrase-file "$WORK/pw.txt" > "$WORK/provision.log" 2>&1 ||
+    { cat "$WORK/provision.log" >&2; fail "provisioning failed"; }
+ok "provisioned the stick"
+
+partprobe "$LOOP" 2>/dev/null || true
+i=0
+while [ ! -b "${LOOP}p2" ] && [ "$i" -lt 50 ]; do
+    i=$((i + 1))
+    sleep 0.2
+done
+[ -b "${LOOP}p2" ] || fail "the payload partition node never appeared"
+
+# The payload is exFAT and mtools cannot write exFAT, which is the open gap that stops
+# `lodestone` copying images itself. For this test, reformat it as FAT32 so the image
+# can be placed, then reinstall the boot chain so grub.cfg carries the new UUID.
+mkfs.vfat -F32 -n LODE-DATA "${LOOP}p2" >/dev/null 2>&1 || fail "could not format the payload"
+MTOOLS_SKIP_CHECK=1 mmd -i "${LOOP}p2" ::/isos 2>/dev/null || true
+MTOOLS_SKIP_CHECK=1 mcopy -o -i "${LOOP}p2" "$WORK/test.iso" ::/isos/test.iso 2>/dev/null ||
+    fail "could not copy the image onto the payload"
+"$LODESTONE" boot-install --recipe "$WORK/recipe.toml" --device "$LOOP" \
+    > "$WORK/bootinstall.log" 2>&1 ||
+    { cat "$WORK/bootinstall.log" >&2; fail "boot-install failed"; }
+ok "placed the image and reinstalled the boot chain"
+
+losetup -d "$LOOP"
+LOOP=""
+
+cp "$OVMF_VARS" "$WORK/vars.fd"
+timeout 60 qemu-system-x86_64 \
+    -machine q35 -m 1024 -nographic -no-reboot \
+    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
+    -drive "if=pflash,format=raw,unit=1,file=$WORK/vars.fd" \
+    -drive "format=raw,file=$WORK/stick.img,if=none,id=usbstick" \
+    -device qemu-xhci -device usb-storage,drive=usbstick \
+    -serial mon:stdio > "$WORK/qemu.log" 2>&1 || true
+
+# Strip the ANSI escapes GRUB's console emits before matching.
+sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' "$WORK/qemu.log" | tr -s ' ' > "$WORK/console.txt"
+
+grep -q "GNU GRUB" "$WORK/console.txt" ||
+    fail "GRUB never started: the firmware did not load /EFI/BOOT/BOOTX64.EFI"
+ok "the firmware loaded BOOTX64.EFI and GRUB started"
+
+grep -q "Lodestone Test Image" "$WORK/console.txt" ||
+    fail "our generated menu entry did not appear, so grub.cfg was not found or not parsed"
+ok "GRUB loaded our generated menu"
+
+grep -q "Shut down" "$WORK/console.txt" || fail "the menu is incomplete"
+ok "the full menu rendered"
+
+if grep -q "not found" "$WORK/console.txt"; then
+    fail "GRUB could not find the image: the payload partition was not located by UUID"
+fi
+ok "GRUB located the payload partition by filesystem UUID and found the image"
+
+grep -q "LODESTONE-LOOPBACK-REACHED" "$WORK/console.txt" ||
+    fail "the ISO's own loopback.cfg was never sourced: the loopback hand-off failed"
+ok "GRUB loopback-mounted the unmodified ISO and sourced its own loopback.cfg"
+
+if grep -q "error:" "$WORK/console.txt"; then
+    echo "note: the console contains an error line:" >&2
+    grep -o "error:[^ ]* [^|]\{0,60\}" "$WORK/console.txt" | head -3 >&2
+    fail "the boot chain reported an error"
+fi
+ok "the boot chain reported no errors"
+
+echo
+echo "$checks checks passed"

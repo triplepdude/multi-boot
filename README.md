@@ -1,2 +1,201 @@
 # multi-boot
-An attempt to develop software to support multi boot encrypted persistence on a USB; ideally to super portable workflows across multiple same-architecture systems
+
+A multi-boot USB tool with encrypted, multi-container persistence, a duress
+passphrase, and portability of one encrypted workload across many x86_64 machines.
+
+The working name for the tool is **lodestone**. It is a placeholder; the crate prefix
+`lode-` and the binary name are the only places it appears.
+
+> **Status: early, but it builds a bootable stick and has a graphical installer.**
+>
+> `lodestone provision` writes a GPT, a FAT32 ESP and an exFAT payload partition,
+> fills the persistence region with CSPRNG output, creates LUKS2 containers and seals
+> their headers into a count-deniable vault — then builds GRUB from source with
+> `grub-mkimage` and installs it with a generated menu that boots unmodified ISO
+> images. All of that is verified against real `cryptsetup`, real loop devices, real
+> `xorriso`-built ISOs and GRUB's own config parser.
+>
+> **It boots.** `tests/qemu_boot.sh` provisions a stick, boots it under OVMF — real
+> UEFI firmware — and checks the whole chain: the firmware loads `BOOTX64.EFI`, GRUB
+> loads our generated menu, locates the payload partition by filesystem UUID, finds
+> the image, loopback-mounts it, and sources the ISO's *own* `loopback.cfg`. That last
+> step is the one worth having, because the menu entry it prints comes from inside the
+> image — which is what proves the hand-off worked.
+>
+> **There is an installer.** `image/build.sh` produces a bootable Debian live image
+> that comes up into a graphical installer: pick operating systems, choose how each is
+> encrypted, confirm, done.
+>
+> **No physical machine has booted one yet.** Everything is verified under emulated
+> UEFI firmware, which is not the same thing.
+
+## Getting started
+
+**[docs/INSTALLING.md](docs/INSTALLING.md)** — build the installer, write it to a
+stick, use it. Or drive the command-line tool directly.
+
+**[docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)** — read this before relying on any of
+it. Several of the limits come from how USB flash storage works rather than from any
+choice made here.
+
+## The graphical installer
+
+Something that behaves like balenaEtcher or Raspberry Pi Imager: pick operating
+systems from a list or supply your own ISOs, choose how each one is encrypted, press
+go. Per-OS encryption is a first-class choice — one container per operating system, so
+a passphrase surrendered for one reveals nothing about the others — as is a single
+shared container, or none.
+
+It ships as a small bootable Linux image rather than as a native application, and the
+reason is worth being plain about: every privileged operation here is a call to a
+Linux-only tool (`cryptsetup`, `losetup`, `sgdisk`, `mkfs.exfat`, `blkid`). A Windows
+installer is not a user-interface problem, it is a reimplementation of GPT, FAT32,
+exFAT and LUKS2 container creation — comparable in size to everything else here, in
+the one place where a bug destroys data silently. Shipping an image that already has
+every tool gets the user the same result and keeps that code as one implementation.
+
+The image is built from Debian, carries full device firmware so it finds drivers on
+unfamiliar hardware, brings up ethernet or WiFi by itself, and renders its interface
+with a kiosk browser drawing straight onto a KMS device — no X server, no compositor,
+no desktop. [image/README.md](image/README.md) explains what is in it and why, and
+what the one non-free part is.
+
+## How the encryption is put together
+
+Three measured facts about LUKS2 shape the whole design. None of them were assumed;
+each is checked by a test.
+
+**A LUKS2 header announces itself in cleartext.** `LUKS\xba\xbe` at offset 0,
+`SKUL\xba\xbe` at offset 16384. A region holding N detached headers can be counted with
+`grep`, so it offers no secrecy about how many containers exist.
+
+**Token metadata is plaintext.** `cryptsetup token export --header H` returns the token
+JSON with no passphrase at all. Duress policy stored in a token would be a labelled map
+of which passphrase does what, readable by anyone holding the stick.
+
+**Every keyslot unwraps the same volume key.** Two passphrases on one container cannot
+open two different plaintexts, so multiple containers are structurally required.
+
+So each container's detached header is sealed into a fixed-size slot of a **vault**:
+
+```
+persistence partition (no filesystem, uniformly random to an observer)
+┌──────────────────────────┬────────────────────┬────────────────────┬─────────┐
+│ vault: N × 2 MiB slots   │ container 0        │ container 1        │ slack   │
+│ each either a sealed     │ LUKS2 ciphertext   │ LUKS2 ciphertext   │ random  │
+│ header or random fill    │                    │                    │         │
+└──────────────────────────┴────────────────────┴────────────────────┴─────────┘
+
+slot i = [ nonce, 24 B cleartext ][ XChaCha20( Argon2id(passphrase, salt_i) ) ]
+         sealed plaintext: magic, version, role, header length, data extent, header
+```
+
+Unlocking probes every slot, decrypting each with a key derived from the typed
+passphrase and looking for our own magic. A match yields the role, the LUKS2 header and
+the extent it belongs to. Unused slots are indistinguishable from used ones without the
+corresponding passphrase, so **the number of real containers is not observable** — only
+the vault's capacity, which a fixed-size region of random bytes already implies.
+
+The role is sealed in the slot rather than inside the volume, deliberately: a duress
+passphrase has to be actionable *before* anything is mounted, or learning "you should
+not have opened this" requires having already opened it.
+
+Containers are bounded by a size-limited loop device, not by LUKS2. `luksFormat`
+rejects both `--size` and `--device-size`, so a detached header's data segment is always
+"whole device"; a container given only an offset would map to the end of the partition
+and overwrite its neighbour. `losetup --offset --sizelimit` makes the kernel enforce the
+bound, and leaves the header recording offset 0 with no length — so it carries no clue
+about where the container lives.
+
+## Duress
+
+Four roles, and which one a passphrase has is sealed with it:
+
+- `normal` — the real volume, read-write.
+- `read-only` — the real volume, mapped read-only, for a machine you do not trust.
+- `decoy` — a volume with plausible, unimportant content. **Hand this passphrase over
+  if you want to comply without destroying anything.**
+- `duress` — opens the decoy *and* scrubs every other vault slot, which revokes the real
+  volume's passphrase.
+
+A duress unlock prints exactly what a normal unlock prints, and a failed unlock says
+only "no volume opened with that passphrase" — distinguishing "wrong passphrase" from
+"that slot was scrubbed" would let someone detect a wipe by trying the real passphrase
+afterwards.
+
+**Read [docs/DURESS.md](docs/DURESS.md) before relying on any of this.** In short: it
+destroys key material, not ciphertext; it is useless against an adversary who imaged the
+stick first; and on USB flash the overwrite may not destroy the old physical blocks at
+all, because the flash translation layer is free to retain them and there is no portable
+way to compel an erase. In some jurisdictions triggering it is itself an offence.
+
+## How the booting works
+
+No patched bootloader, no virtual CD-ROM driver, no rewriting of the distro's
+initramfs. Modern Linux ISOs already support being booted from a file on a partition,
+and say so in their own documentation — Ubuntu even ships `/boot/grub/loopback.cfg`
+inside its ISO doing exactly that. So the generated menu `loopback`-mounts the image
+and either hands control to the image's own config or sets the command line that
+family documents:
+
+| family | how | injection needed |
+|---|---|---|
+| Ubuntu / casper | the image's own `loopback.cfg`, else `iso-scan/filename=` | none |
+| Fedora / dracut | `iso-scan/filename=` + `root=live:CDLABEL=` | none |
+| Debian live-boot | `findiso=` | none |
+| archiso | `img_dev=` + `img_loop=` | none |
+
+Two details that matter. The payload partition is found by **filesystem UUID**, not
+device number, because the stick is a different device on every machine. And kernel
+paths are **probed at boot** with `if [ -f ... ]` chains rather than recorded, because
+they move between releases — Fedora's kernel went from `/isolinux/vmlinuz0` to
+`/boot/x86_64/loader/linux`.
+
+[docs/BOOT-CHAIN.md](docs/BOOT-CHAIN.md) has the evidence for every recipe, and the
+Secure Boot position: user-enrolled keys via `sbctl`, never a bypass.
+
+## What a user can verify
+
+Everything here is built from source. There are no prebuilt binaries in the tree, and
+a CI step rejects any committed `.efi`, `.exe`, `.so`, `.a`, `.bin`, `.img`, `.iso` or
+`.ko`, so the policy cannot quietly lapse. The bootloader a user ends up with is
+compiled by `grub-mkimage` during the install from the modules on the machine doing
+it. Test fixtures needing binary input are generated at test time rather than
+committed.
+
+The dependency graph is deliberately small enough to read — 66 third-party crates,
+with the cryptography from RustCrypto and no C dependencies at all. The installer's
+interface is HTML and CSS rendered by the image's own browser, and its HTTP server is
+about 500 lines written here rather than taken from a crate, which is what keeps a
+graphical installer from multiplying that graph several times over.
+
+[docs/OPENNESS.md](docs/OPENNESS.md) records what is enforced mechanically and what is
+still missing — reproducible builds above all.
+
+## Layout of the repository
+
+| crate | what it does |
+|---|---|
+| `lode-vault` | the count-deniable header vault. No primitives implemented here; RustCrypto only |
+| `lode-layout` | pure partition and container layout planning, no side effects |
+| `lode-manifest` | the private recipe and the reduced public manifest, kept apart by construction |
+| `lode-sys` | typed, recordable wrappers around `cryptsetup`, `sgdisk`, `losetup`, `mkfs` |
+| `lode-cli` | the `lodestone` binary |
+| `lode-iso` | ISO9660 probing and boot-recipe detection, written as an untrusted-input parser |
+| `lode-boot` | generates the GRUB menu; every config validated by `grub-script-check` |
+| `lode-unlock` | the static helper that runs inside a distro's initramfs, 516 KiB |
+| `lode-catalog` | the installer's planner: OS catalogue, per-OS encryption, space arithmetic |
+| `lode-installer` | the graphical installer: a loopback web UI over the planner and provisioner |
+
+`image/` builds the bootable installer image. `boot/` holds the initramfs hooks that
+run inside a booted distribution. `tests/` holds the harnesses that need root.
+
+Documentation: [INSTALLING](docs/INSTALLING.md) to use it,
+[THREAT-MODEL](docs/THREAT-MODEL.md) and [DURESS](docs/DURESS.md) for what it does and
+does not protect, [ARCHITECTURE](docs/ARCHITECTURE.md) and
+[BOOT-CHAIN](docs/BOOT-CHAIN.md) for how, [OPENNESS](docs/OPENNESS.md) for what is
+auditable.
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE).

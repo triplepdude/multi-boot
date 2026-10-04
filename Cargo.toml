@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lode-vault",
+    "crates/lode-layout",
+    "crates/lode-manifest",
+    "crates/lode-iso",
+    "crates/lode-boot",
+    "crates/lode-unlock",
+    "crates/lode-catalog",
+    "crates/lode-installer",
+    "crates/lode-sys",
+    "crates/lode-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+repository = "https://github.com/triplepdude/multi-boot"
+authors = ["the multi-boot contributors"]
+
+[workspace.dependencies]
+# --- crypto: RustCrypto (US/EU maintained, permissive, no prebuilt blobs) ---
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+chacha20 = { version = "0.9", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+subtle = { version = "2", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
+rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
+
+# --- plumbing ---
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+
+# Size-optimised profile for the initramfs helper. Profiles are only honoured at the
+# workspace root, so it lives here rather than in lode-unlock's own manifest.
+#   cargo build -p lode-unlock --profile initramfs --target x86_64-unknown-linux-musl
+[profile.initramfs]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+panic = "warn"
+unwrap_used = "warn"
+expect_used = "warn"

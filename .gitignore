@@ -1,0 +1,8 @@
+target/
+*.img
+*.hdr
+*.bin
+/tests/scratch/
+/out/
+*.iso
+*.squashfs

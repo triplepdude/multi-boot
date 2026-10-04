@@ -1,0 +1,597 @@
+#!/bin/bash
+# Build the bootable installer image.
+#
+# The output is a hybrid ISO: write it to a USB stick with `dd` or balenaEtcher, boot
+# a machine from it, and the graphical installer comes up. That indirection is the
+# whole point of the design, and the reason for it is worth stating plainly.
+#
+# ## Why the installer ships as a bootable image
+#
+# Every privileged operation provisioning needs is a call to a Linux-only tool:
+# cryptsetup, losetup, sgdisk, mkfs.exfat, blkid. A native installer for another
+# platform is therefore not a port, it is a reimplementation of GPT, FAT32, exFAT and
+# LUKS2 container creation — comparable in size to everything else in this repository
+# put together, in the one place where a bug destroys data. Shipping a small Linux
+# image that already has all of those tools gets the same result for the user, and
+# the thing that has to be correct stays one implementation rather than two.
+#
+# ## What is in it, and why it is around a gigabyte
+#
+# See packages.list, which says for each group why it is there. The short version:
+# most of the size is device firmware, and firmware is the difference between a
+# machine that has WiFi and one that does not. There is no way to download it on a
+# machine whose network card needs it.
+#
+# ## Reproducibility
+#
+# SOURCE_DATE_EPOCH is honoured by mksquashfs and xorriso, and set from the last git
+# commit when not supplied. That makes the image deterministic given the same package
+# versions; pinning the packages themselves needs snapshot.debian.org, which
+# LODE_MIRROR can be pointed at. Full byte-for-byte reproducibility is not claimed —
+# see docs/OPENNESS.md for what is and is not true today.
+#
+# ## Usage
+#
+#   sudo ./image/build.sh                       # build out/lodestone-installer.iso
+#   sudo LODE_FREE_FIRMWARE_ONLY=1 ./image/build.sh    # omit non-free firmware
+#   sudo LODE_SKIP_GROUPS=ui ./image/build.sh   # no graphical stack, ~400 MB smaller
+#   sudo LODE_MIRROR=http://snapshot.debian.org/archive/debian/20261001T000000Z \
+#        ./image/build.sh                       # pin to an archive snapshot
+
+set -euo pipefail
+
+# ------------------------------------------------------------------ settings
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/.." && pwd)"
+
+: "${LODE_SUITE:=trixie}"
+: "${LODE_MIRROR:=http://deb.debian.org/debian}"
+: "${LODE_OUT:=$REPO/out}"
+: "${LODE_WORK:=$LODE_OUT/work}"
+: "${LODE_NAME:=lodestone-installer}"
+# The ISO9660 volume identifier. live-boot finds the medium by looking for this, so
+# it must match what the kernel command line says.
+: "${LODE_VOLID:=LODESTONE}"
+: "${LODE_FREE_FIRMWARE_ONLY:=0}"
+: "${LODE_SKIP_GROUPS:=}"
+: "${LODE_KEEP_WORK:=0}"
+# Skip the bootstrap and reuse an existing chroot. For iterating on the parts after
+# it -- the squashfs, the boot menu, the ESP, the image -- without re-downloading
+# every package. It implies LODE_KEEP_WORK.
+: "${LODE_REUSE_ROOT:=0}"
+# zstd at level 19: about 15% smaller than xz here and several times faster to
+# decompress, which matters because every file read on a live system goes through it.
+: "${LODE_COMPRESSION:=zstd}"
+: "${LODE_COMPRESSION_LEVEL:=19}"
+
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    SOURCE_DATE_EPOCH="$(cd "$REPO" && git log -1 --format=%ct 2>/dev/null || echo 0)"
+fi
+export SOURCE_DATE_EPOCH
+
+COMPONENTS="main,non-free-firmware"
+if [ "$LODE_FREE_FIRMWARE_ONLY" = "1" ]; then
+    COMPONENTS="main"
+fi
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m warning:\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[1;31m error:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# ------------------------------------------------------------------ preflight
+
+[ "$(id -u)" = 0 ] || die "this needs root: mmdebstrap installs packages into a chroot."
+
+missing=()
+for tool in mmdebstrap mksquashfs xorriso grub-mkimage mkfs.vfat mmd mcopy cargo; do
+    command -v "$tool" >/dev/null || missing+=("$tool")
+done
+[ ${#missing[@]} -eq 0 ] || die "missing tools: ${missing[*]}
+On Debian or Ubuntu:
+  apt-get install mmdebstrap squashfs-tools xorriso grub-common grub-efi-amd64-bin \\
+                  dosfstools mtools"
+
+[ -d /usr/lib/grub/x86_64-efi ] || die "no GRUB x86_64-efi modules.
+  apt-get install grub-efi-amd64-bin"
+
+# ------------------------------------------------------------------ the archive keys
+#
+# apt will not install from an archive it cannot verify, and the build host's keyring
+# may not carry the keys for the suite being built -- an Ubuntu host, for instance,
+# ships Debian keys that are several releases old, so a trixie build fails with
+# NO_PUBKEY and nothing that says what to do about it.
+#
+# When the host cannot verify the suite, the keys are fetched from Debian's own key
+# server over HTTPS and then checked against the fingerprints below. The pinning is
+# the part that matters: TLS alone would make this build trust whatever that host
+# served, so the fingerprints are recorded here, in the repository, where a change to
+# them is a reviewable diff.
+#
+# The Debian 13 archive, security-archive and stable-release keys, plus the Debian 12
+# archive key: trixie's InRelease carries three signatures and one of them is still
+# made with bookworm's key, which is normal across a release transition. Each
+# fingerprint below was checked against the key IDs the archive's own InRelease file
+# is signed with, and with all four keys present every signature on it verifies.
+TRIXIE_KEY_FILES=(
+    archive-key-12.asc
+    archive-key-13.asc
+    archive-key-13-security.asc
+    release-13.asc
+)
+TRIXIE_FINGERPRINTS=(
+    B8B80B5B623EAB6AD8775C45B7C5D7D6350947F8  # 12/bookworm archive key
+    4CB50190207B4758A3F73A796ED0E7B82643E131  # ... its signing subkey
+    04B54C3CDCA79751B16BC6B5225629DF75B188BD  # 13/trixie archive key
+    B8E5F13176D2A7A75220028078DBA3BC47EF2265  # ... its signing subkey
+    5E04A1E3223A19A20706E20F9904613D4CCE68C6  # 13/trixie security archive key
+    89C87ACEA5DD6B8E6A7068808E9F831205B4BA95  # ... its signing subkey
+    41587F7DB8C774BCCF131416762F67A0B2C39DE4  # 13/trixie stable release key
+)
+
+: "${LODE_KEYRING:=}"
+
+ensure_keyring() {
+    # Nothing is fetched from the archive when the chroot is being reused.
+    if [ "$LODE_REUSE_ROOT" = "1" ]; then
+        return
+    fi
+    # An explicit keyring is taken as given: someone who passed one has already
+    # decided what to trust.
+    if [ -n "$LODE_KEYRING" ]; then
+        [ -r "$LODE_KEYRING" ] || die "LODE_KEYRING=$LODE_KEYRING is not readable"
+        say "using the keyring given in LODE_KEYRING"
+        return
+    fi
+
+    if [ "$LODE_SUITE" != "trixie" ]; then
+        # No pinned fingerprints for another suite, so the host's keyring is all
+        # there is. Said out loud rather than silently assumed.
+        warn "no pinned archive keys for '$LODE_SUITE'; relying on this host's keyring"
+        return
+    fi
+
+    # Does the host already trust the suite? Cheapest test is to ask apt to verify
+    # the real InRelease file with the system keyring.
+    local probe="$LODE_WORK/keycheck"
+    mkdir -p "$probe"
+    if curl -sfL --max-time 60 "$LODE_MIRROR/dists/$LODE_SUITE/InRelease" \
+            -o "$probe/InRelease" 2>/dev/null &&
+       gpgv --keyring /usr/share/keyrings/debian-archive-keyring.gpg \
+            "$probe/InRelease" >/dev/null 2>&1; then
+        say "this host's keyring verifies $LODE_SUITE"
+        rm -rf "$probe"
+        return
+    fi
+
+    say "fetching Debian's archive keys (this host's keyring does not cover $LODE_SUITE)"
+    command -v gpg >/dev/null || die "gpg is needed to verify the archive keys"
+
+    local keydir="$LODE_WORK/keys"
+    mkdir -p "$keydir"
+    local fetched=0 k
+    for k in "${TRIXIE_KEY_FILES[@]}"; do
+        if curl -sfL --max-time 60 "https://ftp-master.debian.org/keys/$k" \
+                -o "$keydir/$k"; then
+            fetched=$((fetched + 1))
+        else
+            warn "could not fetch $k"
+        fi
+    done
+    [ "$fetched" -gt 0 ] || die "could not fetch any archive keys from ftp-master.debian.org.
+Supply one yourself instead:
+  LODE_KEYRING=/path/to/debian-archive-keyring.gpg ./image/build.sh"
+
+    LODE_KEYRING="$keydir/trixie.gpg"
+    rm -f "$LODE_KEYRING"
+    cat "$keydir"/*.asc | gpg --no-default-keyring --keyring "$LODE_KEYRING" \
+        --quiet --import 2>/dev/null
+
+    # Every fingerprint that arrived.
+    local got
+    got=$(gpg --no-default-keyring --keyring "$LODE_KEYRING" --list-keys \
+          --with-colons 2>/dev/null | awk -F: '$1=="fpr"{print $10}' | sort -u)
+    [ -n "$got" ] || die "the fetched keys contained no usable key material"
+
+    # Refuse anything not on the pinned list. A key server that served an extra key
+    # is exactly the case this is here to catch, so an unexpected one is fatal rather
+    # than a warning.
+    local unexpected=""
+    while IFS= read -r fpr; do
+        local known=0 want
+        for want in "${TRIXIE_FINGERPRINTS[@]}"; do
+            [ "$fpr" = "$want" ] && known=1 && break
+        done
+        [ "$known" = 1 ] || unexpected="$unexpected $fpr"
+    done <<< "$got"
+    if [ -n "$unexpected" ]; then
+        die "ftp-master.debian.org served a key that is not pinned in this script:$unexpected
+Nothing was installed. Either the pinned list in image/build.sh is out of date, or
+this is not Debian's key material."
+    fi
+
+    # And require that the keyring actually verifies the archive, so a build cannot
+    # proceed on a keyring that is pinned but useless.
+    #
+    # The test is "at least one good signature", which is apt's own rule, rather than
+    # gpgv's exit status: gpgv fails if ANY signature is uncheckable, so one extra
+    # signature from a future release's key -- which the archive adds unilaterally --
+    # would otherwise break every build until this script was updated.
+    if [ -s "$probe/InRelease" ]; then
+        local good
+        good=$(gpgv --keyring "$LODE_KEYRING" "$probe/InRelease" 2>&1 |
+               grep -c 'Good signature' || true)
+        [ "${good:-0}" -ge 1 ] || die "the fetched keys do not verify $LODE_SUITE's InRelease"
+        say "$good of the archive's signatures verify against the pinned keys"
+    fi
+
+    say "archive keys verified against the pinned fingerprints"
+    rm -rf "$probe"
+}
+
+# A full build needs room for the chroot (~4 GB), the squashfs (~1 GB) and the ISO.
+avail=$(df -B1 --output=avail "$(dirname "$LODE_OUT")" | tail -1)
+need=$((9 * 1024 * 1024 * 1024))
+if [ "$avail" -lt "$need" ]; then
+    die "need about 9 GiB free under $(dirname "$LODE_OUT"), have $((avail / 1024 / 1024 / 1024)) GiB"
+fi
+
+# ------------------------------------------------------------------ the package set
+
+# Read packages.list, honouring @groups and LODE_SKIP_GROUPS.
+read_packages() {
+    local skip=",${LODE_SKIP_GROUPS},"
+    local group="" line
+    while IFS= read -r line; do
+        line="${line%%#*}"
+        line="$(printf '%s' "$line" | tr -d '[:space:]')"
+        [ -n "$line" ] || continue
+        case "$line" in
+            @*)
+                group="${line#@}"
+                continue
+                ;;
+        esac
+        case "$skip" in
+            *",$group,"*) continue ;;
+        esac
+        printf '%s\n' "$line"
+    done < "$HERE/packages.list"
+}
+
+mapfile -t PACKAGES < <(read_packages)
+[ ${#PACKAGES[@]} -gt 0 ] || die "no packages selected; check LODE_SKIP_GROUPS"
+
+if [ "$LODE_FREE_FIRMWARE_ONLY" = "1" ]; then
+    # Dropped rather than left to fail: these live only in non-free-firmware, so with
+    # that component gone apt would stop with "unable to locate package" and the
+    # reason would not be obvious.
+    filtered=()
+    dropped=()
+    for p in "${PACKAGES[@]}"; do
+        case "$p" in
+            firmware-*) dropped+=("$p") ;;
+            *) filtered+=("$p") ;;
+        esac
+    done
+    PACKAGES=("${filtered[@]}")
+    warn "LODE_FREE_FIRMWARE_ONLY: omitting ${dropped[*]}.
+         Expect no WiFi and no display on most GPUs made after about 2015."
+fi
+
+if [ "$LODE_REUSE_ROOT" = "1" ]; then
+    [ -d "$LODE_WORK/root/usr" ] || die "LODE_REUSE_ROOT=1 but $LODE_WORK/root is not a root filesystem.
+Run a full build first."
+    LODE_KEEP_WORK=1
+else
+    rm -rf "$LODE_WORK"
+fi
+mkdir -p "$LODE_WORK" "$LODE_OUT"
+ensure_keyring
+
+say "building $LODE_NAME from Debian $LODE_SUITE"
+echo "    mirror       $LODE_MIRROR"
+echo "    components   $COMPONENTS"
+echo "    packages     ${#PACKAGES[@]}"
+echo "    timestamp    $SOURCE_DATE_EPOCH"
+
+# ------------------------------------------------------------------ our binaries
+
+say "building the lodestone binaries"
+# Statically linked against musl so they do not depend on the build host's glibc
+# being older than the image's. Nothing here links to C, so no cross C toolchain is
+# needed.
+( cd "$REPO" && cargo build --release --target x86_64-unknown-linux-musl \
+    -p lode-cli -p lode-installer )
+( cd "$REPO" && cargo build --profile initramfs --target x86_64-unknown-linux-musl \
+    -p lode-unlock )
+
+BIN_DIR="$REPO/target/x86_64-unknown-linux-musl/release"
+UNLOCK_BIN="$REPO/target/x86_64-unknown-linux-musl/initramfs/lode-unlock"
+for b in "$BIN_DIR/lodestone" "$BIN_DIR/lode-installer" "$UNLOCK_BIN"; do
+    [ -x "$b" ] || die "expected $b to have been built"
+done
+
+# ------------------------------------------------------------------ the root filesystem
+
+ROOT="$LODE_WORK/root"
+mkdir -p "$ROOT"
+
+# Written to a file because it runs inside the chroot, where the build script's
+# variables do not exist.
+CUSTOMISE="$LODE_WORK/customise.sh"
+cat > "$CUSTOMISE" <<'HOOK'
+#!/bin/sh
+# Runs inside the chroot, after packages are installed.
+set -eu
+
+# The hostname a machine shows while it is being installed from.
+echo lodestone > /etc/hostname
+printf '127.0.0.1\tlocalhost lodestone\n' > /etc/hosts
+
+# No password on the console shell. The image is read-only and holds no secrets, and
+# shipping a password would mean publishing it.
+passwd -d root >/dev/null 2>&1 || true
+
+# C.UTF-8 only. Generating every locale adds roughly 200 MB for no benefit to a tool
+# that runs once.
+if [ -f /etc/locale.gen ]; then
+    echo 'C.UTF-8 UTF-8' > /etc/locale.gen
+    locale-gen >/dev/null 2>&1 || true
+fi
+printf 'LANG=C.UTF-8\n' > /etc/default/locale
+
+systemctl enable lode-installer.service >/dev/null
+systemctl enable lode-kiosk.service >/dev/null
+systemctl enable NetworkManager.service >/dev/null
+systemctl enable systemd-resolved.service >/dev/null
+systemctl enable getty@tty2.service >/dev/null
+
+# systemd-resolved owns resolv.conf; on a read-only root the symlink has to exist
+# before boot or name resolution silently does not work.
+ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+
+# Nothing in a live installer should be updating itself mid-install.
+systemctl mask apt-daily.timer apt-daily-upgrade.timer \
+    systemd-timesyncd.service >/dev/null 2>&1 || true
+
+if command -v plymouth-set-default-theme >/dev/null; then
+    plymouth-set-default-theme spinner >/dev/null 2>&1 || true
+fi
+
+# The initramfs must be rebuilt after live-boot is installed, or it has no hook for
+# finding the squashfs and the kernel panics on a root that does not exist.
+update-initramfs -u -k all
+
+# Build the linker cache now, and record that /etc is current.
+#
+# Otherwise systemd-update-done sees /etc/.updated missing or older than /usr and
+# runs ldconfig at every boot -- 20 seconds of a progress spinner, measured, before
+# the installer can appear. On a read-only live system the result is thrown away
+# afterwards, so it is pure waiting. Doing it here is a one-off cost at build time.
+ldconfig
+touch /etc/.updated /var/.updated
+
+# Shrink what is about to be squashed. apt lists and docs are of no use on a live
+# system and are a surprising fraction of the total.
+apt-get clean
+rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man \
+       /usr/share/info /usr/share/locale/??* /usr/share/locale/??_* 2>/dev/null || true
+HOOK
+chmod +x "$CUSTOMISE"
+
+if [ "$LODE_REUSE_ROOT" = "1" ]; then
+
+say "reusing the existing root filesystem (LODE_REUSE_ROOT=1)"
+
+else
+
+say "bootstrapping the root filesystem (this is the slow part)"
+
+# Hooks run in the order given. mmdebstrap expands $1 in a hook itself, passing it the
+# chroot's path, so the two hooks that use it are single-quoted to reach it unexpanded.
+# shellcheck disable=SC2016
+HOOKS=(
+    --customize-hook="sync-in '$HERE/overlay' /"
+    --customize-hook="upload '$BIN_DIR/lodestone' /usr/bin/lodestone"
+    --customize-hook="upload '$BIN_DIR/lode-installer' /usr/bin/lode-installer"
+    --customize-hook='mkdir -p "$1/usr/lib/lodestone"'
+    --customize-hook="upload '$UNLOCK_BIN' /usr/lib/lodestone/lode-unlock"
+    --customize-hook="upload '$REPO/boot/initramfs/lode-askpass' /usr/lib/lodestone/lode-askpass"
+    --customize-hook='chmod 0755 "$1/usr/bin/lodestone" "$1/usr/bin/lode-installer" "$1/usr/lib/lodestone/lode-unlock" "$1/usr/lib/lodestone/lode-askpass"'
+    --customize-hook="copy-in '$CUSTOMISE' /tmp"
+    --customize-hook='chroot "$1" /tmp/customise.sh'
+    --customize-hook='rm "$1/tmp/customise.sh"'
+)
+
+KEYRING_ARGS=()
+if [ -n "$LODE_KEYRING" ]; then
+    KEYRING_ARGS=(--keyring "$LODE_KEYRING")
+fi
+
+mmdebstrap \
+    "${KEYRING_ARGS[@]}" \
+    --variant=important \
+    --components="$COMPONENTS" \
+    --include="$(IFS=,; echo "${PACKAGES[*]}")" \
+    --aptopt='Acquire::Retries "3"' \
+    --aptopt='APT::Install-Recommends "false"' \
+    --dpkgopt='path-exclude=/usr/share/doc/*' \
+    --dpkgopt='path-exclude=/usr/share/man/*' \
+    "${HOOKS[@]}" \
+    "$LODE_SUITE" "$ROOT" "$LODE_MIRROR"
+
+fi
+
+# What went in, recorded next to the image. Someone auditing a built image should not
+# have to unpack it to find out.
+say "recording the manifest"
+# shellcheck disable=SC2016  # ${Package} is dpkg-query's own format syntax.
+chroot "$ROOT" dpkg-query -W -f='${Package}\t${Version}\t${Section}\n' \
+    | sort > "$LODE_OUT/$LODE_NAME.packages"
+nonfree=$(awk -F'\t' '$3 ~ /non-free/ {print $1"="$2}' "$LODE_OUT/$LODE_NAME.packages")
+if [ -n "$nonfree" ]; then
+    # Printed, not just filed. The one place this project is not fully free software
+    # is device firmware, and it should be impossible to ship it without noticing.
+    warn "this image contains non-free firmware:"
+    printf '%s\n' "$nonfree" | sed 's/^/           /' >&2
+fi
+
+# Newest by version, in case a package upgrade left two kernels installed.
+newest() {
+    find "$ROOT/boot" -maxdepth 1 -name "$1" -printf '%f\n' | sort -V | tail -1
+}
+KERNEL="$(newest 'vmlinuz-*')"
+INITRD="$(newest 'initrd.img-*')"
+if [ -z "$KERNEL" ] || [ -z "$INITRD" ]; then
+    die "no kernel was installed into the image"
+fi
+say "kernel $KERNEL"
+
+# ------------------------------------------------------------------ the squashfs
+
+STAGE="$LODE_WORK/stage"
+mkdir -p "$STAGE/live" "$STAGE/EFI/BOOT"
+
+say "compressing the root filesystem ($LODE_COMPRESSION -$LODE_COMPRESSION_LEVEL)"
+# /boot is excluded: the kernel and initramfs are copied out alongside the squashfs
+# because the bootloader has to read them before any of this is mounted, so a copy
+# inside it would be dead weight.
+mksquashfs "$ROOT" "$STAGE/live/filesystem.squashfs" \
+    -comp "$LODE_COMPRESSION" -Xcompression-level "$LODE_COMPRESSION_LEVEL" \
+    -b 1M -no-recovery -noappend -quiet \
+    -e boot/vmlinuz-\* boot/initrd.img-\*
+
+cp "$ROOT/boot/$KERNEL" "$STAGE/live/vmlinuz"
+cp "$ROOT/boot/$INITRD" "$STAGE/live/initrd.img"
+cp "$LODE_OUT/$LODE_NAME.packages" "$STAGE/packages.txt"
+
+# ------------------------------------------------------------------ the boot chain
+
+# `boot=live` hands over to live-boot, which finds the medium by its volume id.
+# `quiet splash` is what plymouth watches for. `toram` is offered rather than default:
+# it needs as much RAM as the squashfs is large, but it frees the USB port and makes
+# everything afterwards fast.
+#
+# The two `console=` parameters are there for diagnosis. If the installer does not
+# come up on an unfamiliar machine, a serial log is often the only thing that can be
+# captured from outside it, and on hardware with no serial port the parameter is
+# simply inert. The order matters: the last `console=` becomes /dev/console, so tty0
+# is named last to keep the screen as the system console on real hardware.
+CMDLINE="boot=live components quiet splash console=ttyS0,115200 console=tty0"
+
+say "generating the boot menu"
+cat > "$STAGE/EFI/BOOT/grub.cfg" <<EOF
+# The installer image's own boot menu. Generated by image/build.sh.
+set default=0
+set timeout=5
+set gfxmode=auto
+terminal_output console
+
+insmod all_video
+insmod gzio
+insmod part_gpt
+insmod iso9660
+
+menuentry "Install with lodestone" {
+    linux /live/vmlinuz $CMDLINE
+    initrd /live/initrd.img
+}
+
+menuentry "Install with lodestone (copy to RAM first)" {
+    linux /live/vmlinuz $CMDLINE toram
+    initrd /live/initrd.img
+}
+
+menuentry "Install with lodestone (no graphics)" {
+    # For a machine whose GPU has no kernel driver, or where the screen stays black.
+    # systemd.mask= rather than a different target, so the server still runs and the
+    # console says how to reach it.
+    linux /live/vmlinuz $CMDLINE systemd.mask=lode-kiosk.service nomodeset
+    initrd /live/initrd.img
+}
+
+menuentry "Boot from the first hard disk" {
+    insmod chain
+    set root=(hd0)
+    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+}
+EOF
+
+say "building BOOTX64.EFI from GRUB's modules"
+# Compiled here from the modules in grub-efi-amd64-bin rather than copied from
+# anywhere prebuilt, which is the same rule the provisioning path follows.
+grub-mkimage \
+    -O x86_64-efi \
+    -p /EFI/BOOT \
+    -o "$STAGE/EFI/BOOT/BOOTX64.EFI" \
+    part_gpt part_msdos fat iso9660 normal linux linux16 chain configfile \
+    search search_fs_uuid search_fs_file search_label test echo \
+    all_video video video_fb gfxterm gfxmenu gzio efi_gop efi_uga \
+    loadenv minicmd reboot halt ls cat help boot
+
+# The EFI system partition, as a FAT image appended to the ISO. This is what makes
+# the result bootable both as a CD and as a USB stick written with dd: the firmware
+# finds a real ESP in the GPT rather than having to understand El Torito.
+say "building the EFI system partition"
+ESP="$LODE_WORK/esp.img"
+# FAT32, and at least 48 MiB.
+#
+# The size is not cosmetic. FAT32 needs more than 65524 clusters to be valid at all,
+# which at 512-byte sectors is about 33 MiB, and mkfs.vfat refuses anything smaller
+# with "attempting to create a too small or a too large filesystem" -- a message that
+# does not mention clusters and sends you looking in the wrong place. FAT16 would fit
+# in less, but the UEFI specification names FAT32 for the EFI system partition, and
+# the few megabytes saved are not worth depending on firmware being lenient.
+esp_content_mib=$(( $(du -sm "$STAGE/EFI" | cut -f1) + 8 ))
+esp_mib=48
+[ "$esp_content_mib" -gt "$esp_mib" ] && esp_mib="$esp_content_mib"
+rm -f "$ESP"
+mkfs.vfat -C -F 32 -n LODE-ESP "$ESP" $(( esp_mib * 1024 )) >/dev/null
+mmd -i "$ESP" ::/EFI ::/EFI/BOOT
+mcopy -o -i "$ESP" "$STAGE/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+mcopy -o -i "$ESP" "$STAGE/EFI/BOOT/grub.cfg" ::/EFI/BOOT/grub.cfg
+
+# ------------------------------------------------------------------ the image
+
+ISO="$LODE_OUT/$LODE_NAME.iso"
+say "assembling $ISO"
+rm -f "$ISO"
+xorriso -as mkisofs \
+    -iso-level 3 \
+    -volid "$LODE_VOLID" \
+    -full-iso9660-filenames \
+    -rational-rock \
+    -partition_offset 16 \
+    -append_partition 2 0xef "$ESP" \
+    -eltorito-alt-boot \
+    -e --interval:appended_partition_2:all:: \
+    -no-emul-boot \
+    -isohybrid-gpt-basdat \
+    -o "$ISO" \
+    "$STAGE" 2>&1 | grep -vE '^(xorriso|libisofs|libisoburn|Drive|Media|Added|xorriso :)' || true
+
+[ -s "$ISO" ] || die "xorriso produced no image"
+
+sha256sum "$ISO" | tee "$ISO.sha256"
+
+if [ "$LODE_KEEP_WORK" != "1" ]; then
+    say "cleaning up the build tree (LODE_KEEP_WORK=1 to keep it)"
+    rm -rf "$LODE_WORK"
+fi
+
+size=$(stat -c %s "$ISO")
+say "done: $ISO ($((size / 1024 / 1024)) MiB)"
+cat <<EOF
+
+Write it to a USB stick:
+
+    sudo dd if=$ISO of=/dev/sdX bs=4M status=progress conv=fsync
+
+or open it with balenaEtcher. Then boot the machine from that stick; the installer
+comes up on its own.
+
+To try it without hardware:
+
+    ./tests/image_boot.sh
+EOF

@@ -1,0 +1,118 @@
+# Packages in the installer image, grouped by the reason each group is there.
+#
+# Lines are package names; `#` starts a comment; blank lines are ignored. Groups are
+# marked `@name` and can be switched off individually by build.sh, which is how the
+# non-free firmware set is made optional.
+#
+# The three requirements this list exists to satisfy, in order:
+#
+#   1. It must find drivers for whatever hardware it is plugged into.
+#   2. It must get on the internet, including over WiFi.
+#   3. It must look like a finished piece of software.
+#
+# Everything else is the provisioning tooling `lodestone` shells out to, and the
+# minimum needed to boot.
+
+@base
+# A live system boots a squashfs read-only and layers a tmpfs over it. live-boot is
+# Debian's implementation of that; without the -initramfs-tools half, the initramfs
+# has no idea how to find the medium and the kernel panics on a missing root.
+live-boot
+live-boot-initramfs-tools
+initramfs-tools
+linux-image-amd64
+systemd-sysv
+dbus
+# Chooses the C.UTF-8 locale rather than shipping every locale, which is ~200 MB.
+locales
+# `lodestone` reads /proc and /sys; busybox's versions of some tools are not enough.
+util-linux
+coreutils
+# Looking at what went wrong, on the machine it went wrong on.
+less
+nano
+
+@drivers
+# This group is why the image is as large as it is, and it is the point of the image.
+#
+# A Linux kernel contains the drivers; what it does not contain is the firmware those
+# drivers load onto the device at probe time. Without it, the driver binds and then
+# fails: no WiFi, no display on most recent GPUs, no Bluetooth. There is no way to
+# obtain it later over a network that does not work yet, so it ships.
+#
+# `firmware-linux` is the metapackage covering GPUs (amdgpu, i915/Xe, nouveau) and
+# the common peripheral blobs. The WiFi packages are separate in Debian and are each
+# named here, because WiFi is the case where "it did not work" is least diagnosable
+# by the person holding the stick.
+firmware-linux
+firmware-iwlwifi
+firmware-realtek
+firmware-atheros
+firmware-brcm80211
+firmware-misc-nonfree
+# Regulatory database. Without it the kernel applies the most restrictive rules it
+# knows and some cards will not transmit at all.
+wireless-regdb
+# So that "my WiFi does not work" can be answered. `lspci -k` names the driver bound
+# to each device and the firmware it wanted.
+pciutils
+usbutils
+
+@network
+# NetworkManager rather than hand-rolled scripting: it does DHCP, WPA2/WPA3, and
+# ethernet-then-WiFi fallback without configuration, which is what an installer that
+# runs once on an unknown machine needs.
+network-manager
+wpasupplicant
+# Unblocking a radio that the firmware's wireless switch left off, which is a
+# surprisingly common reason for "there is no WiFi here".
+rfkill
+iw
+iproute2
+iputils-ping
+# curl does the downloading, and without ca-certificates every HTTPS download fails
+# with a certificate error rather than anything that points at the cause.
+curl
+ca-certificates
+# systemd-resolved: a working /etc/resolv.conf without NetworkManager's own DNS
+# plugin guessing.
+systemd-resolved
+
+@tools
+# The tools `lodestone` runs. Each is a hard requirement of provisioning, not a
+# convenience: see lode-sys, where every one of them is wrapped.
+cryptsetup-bin
+gdisk
+parted
+dosfstools
+exfatprogs
+mtools
+# GRUB is built from these modules onto the target stick by `grub-mkimage`. Nothing
+# prebuilt is copied: the bootloader the user ends up with is compiled during the
+# install from the modules in this package.
+grub-efi-amd64-bin
+grub-common
+
+@ui
+# The installer's interface is a web page, so the image needs something to render it.
+#
+# cog is a kiosk browser over WPE WebKit — the embedded build of WebKit, rather than
+# the desktop one — and it ships a `drm` platform module that draws directly on a KMS
+# device. That means no X server, no Wayland compositor and no desktop environment:
+# the whole graphical stack is this browser and Mesa. It also ships a `headless`
+# platform, which is how the UI gets exercised in a test with no display at all.
+cog
+# Mesa's drivers, including the software rasteriser, so the UI still renders on a
+# machine whose GPU has no accelerated driver.
+libgl1-mesa-dri
+libegl-mesa0
+# Keyboard layouts, for typing a passphrase.
+xkb-data
+# Inter for the interface, DejaVu for the monospaced log and as the fallback that
+# guarantees something legible for text Inter has no glyph for.
+fonts-inter
+fonts-dejavu-core
+# A boot splash, so the twenty seconds before the UI appears are not a wall of
+# kernel messages.
+plymouth
+plymouth-themes

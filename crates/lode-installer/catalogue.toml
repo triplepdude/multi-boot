@@ -1,0 +1,85 @@
+# The operating systems the installer offers, with the digest each is checked
+# against.
+#
+# Every `sha256` and `bytes` below was taken from the publisher's own checksum file
+# --- Fedora's `-CHECKSUM`, Ubuntu's `SHA256SUMS`, Debian's `SHA256SUMS`, Arch's
+# `sha256sums.txt` --- and the sizes from the servers' own `Content-Length`. Nothing
+# here is computed by us or copied from a third party, because the digest is the only
+# thing standing between a hostile mirror and a booted image.
+#
+# ## Why these versions are pinned, and what that costs
+#
+# A digest pins an exact file, so this list goes out of date the moment a
+# distribution makes a point release: the URL starts returning something else and
+# the download is rejected with "does not match its recorded SHA-256". That is the
+# intended failure. The alternative --- fetching whatever is at a URL and trusting
+# it --- is what the digest exists to prevent.
+#
+# So the list is refreshed per release of this project, and two escapes exist for a
+# stick built in between: `lode-installer --catalogue mine.toml`, and the
+# "use an image you already have" path, which probes and hashes a local file.
+#
+# ## Which systems are here, and which are not
+#
+# One per supported initramfs family, which is what determines whether an image can
+# be booted from a file at all (see docs/BOOT-CHAIN.md). Rolling releases are left
+# out on purpose: their digests change daily, so a pinned entry would be broken
+# almost always.
+
+format_version = 1
+updated = "2026-10-04"
+
+[[os]]
+id = "fedora-44-workstation"
+name = "Fedora Workstation 44"
+description = "GNOME. The dracut family, which supports booting from an ISO file directly."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Workstation/x86_64/iso/Fedora-Workstation-Live-44-1.7.x86_64.iso"
+bytes = 2851612672
+sha256 = "1620295f6a00c27c3208f0c00b8ece4eab1ec69b9002152d97488bf26a426ddf"
+website = "https://fedoraproject.org/workstation/"
+released = "2026-10"
+
+[[os]]
+id = "ubuntu-26.04.1-desktop"
+name = "Ubuntu 26.04.1 LTS"
+description = "Long-term support, supported until 2031. The casper family."
+recipe = "casper"
+url = "https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-desktop-amd64.iso"
+bytes = 6482409472
+sha256 = "601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f"
+website = "https://ubuntu.com/download/desktop"
+released = "2026-08"
+
+[[os]]
+id = "debian-13.7-gnome"
+name = "Debian 13.7 GNOME"
+description = "The stable release, with a full desktop. Debian live-boot."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-gnome.iso"
+bytes = 3804708864
+sha256 = "e94859a83b305cae5125dc9c6080ced040c59d099ea7381e7f300fd1dba87a17"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+
+[[os]]
+id = "debian-13.7-standard"
+name = "Debian 13.7 (no desktop)"
+description = "A console-only rescue and recovery system. 2 GB rather than 4."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-standard.iso"
+bytes = 2020130816
+sha256 = "040a44f35186321eb6cdaab52a8a2d06224fe6b77f6fbb9f1861ad89c14e17ec"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+
+[[os]]
+id = "arch-2026.10.01"
+name = "Arch Linux 2026.10.01"
+description = "The monthly installation image. archiso, booted with img_dev and img_loop."
+recipe = "archiso"
+url = "https://geo.mirror.pkgbuild.com/iso/2026.10.01/archlinux-2026.10.01-x86_64.iso"
+bytes = 1640497152
+sha256 = "684ded26c63240ff4a41e8c25ee84ea6da233f557364821f13d12c2b0a9059a5"
+website = "https://archlinux.org/download/"
+released = "2026-10-01"

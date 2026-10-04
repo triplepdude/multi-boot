@@ -1,0 +1,105 @@
+#!/bin/sh
+# lode-askpass: the duress check, at the point where a passphrase is actually typed.
+#
+# This is modelled on Kali's cryptsetup-nuke-password, which diverts
+# /lib/cryptsetup/askpass and compares the typed string against a stored hash. That
+# hook point is the right one and worth stealing: every initramfs that unlocks a LUKS
+# volume asks for a passphrase somehow, so wrapping the prompt works without patching
+# cryptsetup, without a custom initramfs, and without needing a cryptsetup binary of
+# our own -- Fedora's live initrd ships only libcryptsetup and systemd-cryptsetup, so
+# a hook that tried to call `cryptsetup luksOpen` would have nothing to call.
+#
+# Where this deliberately differs from Kali's, in each case because the Kali design
+# leaks something:
+#
+#   1. Kali stores a sha512crypt hash at glibc's default 5000 rounds. That is orders of
+#      magnitude weaker than the LUKS2 argon2id keyslot KDF, so an adversary who images
+#      the stick can brute-force the duress password offline cheaply -- and once they
+#      have it, they know it is a duress password. Here the passphrase is checked by
+#      deriving an argon2id key and trying to unseal a vault slot, which is the same
+#      work as a real unlock.
+#
+#   2. Kali's /etc/cryptsetup-nuke-password/password_hash sits in cleartext in the
+#      unencrypted initramfs on /boot. Its mere presence advertises that a nuke
+#      password exists. Here there is no marker file of any kind: the role is a byte
+#      sealed inside an encrypted vault slot, so nothing on the medium says a duress
+#      passphrase was ever configured.
+#
+#   3. Kali runs `cryptsetup --batch-mode erase`, which removes keyslots only. Its own
+#      man page notes a header backup defeats it. Here the whole 2 MiB slot is
+#      overwritten, which covers both LUKS2 metadata copies -- overwriting only the
+#      primary leaves the container openable, because cryptsetup transparently falls
+#      back to the secondary at offset 16384.
+#
+# It does NOT improve on Kali's fundamental limitation, and neither can any host-side
+# code: on flash, the overwrite may not destroy the old blocks. See
+# docs/THREAT-MODEL.md.
+#
+# Installed as /lib/cryptsetup/askpass, with the original moved aside.
+
+set -eu
+
+# Where the real askpass was moved to.
+DIVERTED_ASKPASS="/lib/cryptsetup/askpass.real"
+
+# Our helper. Static, so it does not need the distro's libraries.
+LODE_UNLOCK="/usr/lib/lodestone/lode-unlock"
+
+# Written by the hook that installed us: the payload filesystem UUID, so the helper can
+# find the persistence partition. Public information; see docs/ARCHITECTURE.md.
+LODE_CONF="/etc/lodestone/boot.conf"
+
+prompt_passphrase() {
+    if [ -x "$DIVERTED_ASKPASS" ]; then
+        "$DIVERTED_ASKPASS" "$@"
+    else
+        # No diverted askpass: read directly. Echo is suppressed with stty rather than
+        # a termios call, to keep this a plain POSIX shell script.
+        printf '%s' "${1:-Passphrase: }" >&2
+        stty -echo 2>/dev/null || true
+        IFS= read -r _pass
+        stty echo 2>/dev/null || true
+        printf '\n' >&2
+        printf '%s' "$_pass"
+    fi
+}
+
+main() {
+    # Get the passphrase first, exactly as the unmodified askpass would, so that
+    # nothing about our presence changes what the user sees.
+    pass=$(prompt_passphrase "$@")
+
+    # Without the helper or the config there is nothing to check. Hand the passphrase
+    # on unchanged rather than failing: a missing duress check must never stop a
+    # legitimate unlock.
+    if [ ! -x "$LODE_UNLOCK" ] || [ ! -r "$LODE_CONF" ]; then
+        printf '%s' "$pass"
+        return 0
+    fi
+
+    # The helper probes the vault and prints the role it found, or nothing. It is given
+    # the passphrase on stdin, never as an argument, because argv is world-readable
+    # through /proc.
+    role=$(printf '%s' "$pass" | "$LODE_UNLOCK" --config "$LODE_CONF" --print-role 2>/dev/null || true)
+
+    case "$role" in
+    duress)
+        # Scrub first, so that an interruption the moment anything appears on screen
+        # still leaves the revocation done. Output is discarded: a duress unlock must
+        # look exactly like a normal one to anyone watching.
+        printf '%s' "$pass" | "$LODE_UNLOCK" --config "$LODE_CONF" --execute-duress \
+            >/dev/null 2>&1 || true
+        ;;
+    *)
+        # Normal, decoy, read-only, or no match at all: nothing to do here. A wrong
+        # passphrase is handled by whatever asked for it, with the same message it
+        # would have given anyway.
+        ;;
+    esac
+
+    # Always emit the passphrase the user typed. The caller unlocks with it, or fails
+    # to, exactly as it would without us.
+    printf '%s' "$pass"
+}
+
+main "$@"

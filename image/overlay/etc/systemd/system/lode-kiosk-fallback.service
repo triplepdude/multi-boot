@@ -1,0 +1,14 @@
+# What happens when the graphical interface cannot start.
+#
+# Without this the screen stays black and the only clue is in the journal, which
+# needs a working console to read — so the failure hides the instructions for
+# recovering from it. This prints what went wrong and how to carry on by hand.
+[Unit]
+Description=lodestone installer, text fallback
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardOutput=tty
+TTYPath=/dev/tty1
+ExecStart=/usr/local/bin/lode-kiosk-fallback

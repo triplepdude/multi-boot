@@ -1,0 +1,35 @@
+[package]
+name = "lode-cli"
+description = "The lodestone command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "lodestone"
+path = "src/main.rs"
+
+[dependencies]
+lode-vault = { path = "../lode-vault", version = "0.1.0" }
+lode-layout = { path = "../lode-layout", version = "0.1.0" }
+lode-manifest = { path = "../lode-manifest", version = "0.1.0" }
+lode-sys = { path = "../lode-sys", version = "0.1.0" }
+lode-boot = { path = "../lode-boot", version = "0.1.0" }
+lode-iso = { path = "../lode-iso", version = "0.1.0" }
+lode-unlock = { path = "../lode-unlock", version = "0.1.0" }
+clap = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+rand_core = { workspace = true }
+
+[lints]
+workspace = true
+
+[lib]
+name = "lode_cli"
+path = "src/lib.rs"

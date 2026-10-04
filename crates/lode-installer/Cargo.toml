@@ -1,0 +1,37 @@
+[package]
+name = "lode-installer"
+description = "The graphical installer: a local web UI over the lodestone planner and provisioner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "lode-installer"
+path = "src/main.rs"
+
+[dependencies]
+lode-catalog = { path = "../lode-catalog", version = "0.1.0" }
+lode-layout = { path = "../lode-layout", version = "0.1.0" }
+lode-vault = { path = "../lode-vault", version = "0.1.0" }
+lode-cli = { path = "../lode-cli", version = "0.1.0" }
+lode-manifest = { path = "../lode-manifest", version = "0.1.0" }
+lode-sys = { path = "../lode-sys", version = "0.1.0" }
+lode-iso = { path = "../lode-iso", version = "0.1.0" }
+serde = { workspace = true }
+subtle = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+rand_core = { workspace = true }
+
+[lints]
+workspace = true
+
+[lib]
+name = "lode_installer"
+path = "src/lib.rs"
