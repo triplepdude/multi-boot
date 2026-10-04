@@ -119,6 +119,20 @@ repository, statically against musl so they do not depend on the build host's gl
 being older than the image's. Nothing in `image/` is a committed binary, and CI fails
 the build if one appears.
 
+## Logins, and what is deliberately open
+
+Root has no password, and `getty@tty2` logs in automatically. That is intentional: the
+image is read-only and holds no secrets, anyone who can press Alt+F2 is already
+holding the machine, and the alternative is publishing a password. It is also what
+makes the text fallback useful when the graphical interface will not start.
+
+The serial port is treated differently. The kernel command line names
+`console=ttyS0` so a machine where the installer does not come up can be diagnosed
+from outside it, but `serial-getty@ttyS0` is masked, because systemd would otherwise
+offer a login there as well — and on server hardware a serial port is often wired to
+a BMC, which is reachable by whoever administers the lights-out controller rather
+than by someone standing at the machine. Output goes out; nothing comes in.
+
 ## The self-test
 
 `lode-selftest.service` is gated on `lode.selftest` on the kernel command line and is
