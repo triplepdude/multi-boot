@@ -1,0 +1,59 @@
+#!/bin/sh
+# Check that this machine can actually run the installer, and say so.
+#
+# Runs only when `lode.selftest` is on the kernel command line, so it costs a booted
+# installer nothing. Two uses:
+#
+#   - Someone with a machine where the installer did not appear can boot with
+#     `lode.selftest=1` and get the four facts that decide it -- is there a display,
+#     is there network, is the firmware there, did the server start -- on the console,
+#     without needing a working browser to read a journal.
+#   - tests/image_boot.sh greps this output. That is why each line is a fixed
+#     `lode-selftest <name>: <value>` rather than prose: one format, parsed in one
+#     place, and a change to the wording cannot silently break the test.
+set -u
+
+URL=http://127.0.0.1:7865
+say() { echo "lode-selftest $1: $2"; }
+
+echo
+echo "lode-selftest: checking whether this machine can run the installer"
+
+# The server binds immediately once started, so this is normally instant. The wait is
+# for a slow machine, and the bound is so a failure reports rather than hangs.
+waited=0
+while [ "$waited" -lt 60 ]; do
+    curl -sf -o /dev/null --max-time 2 "$URL/" && break
+    sleep 2
+    waited=$((waited + 2))
+done
+
+say server "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$URL/")"
+
+# The page carries the per-run API token. Its length is checked rather than its value,
+# which must not be printed: anything holding it can drive the installer.
+TOKEN=$(curl -s --max-time 10 "$URL/" | sed -n 's/.*data-token="\([a-f0-9]*\)".*/\1/p')
+say token-length "${#TOKEN}"
+
+# Both of these must be refused. They are the two ways a web page the user happens to
+# have open could otherwise reach a process that formats disks.
+say untokened "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    "$URL/api/disks")"
+say foreign-origin "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H "X-Lode-Token: $TOKEN" -H 'Origin: http://evil.example' "$URL/api/disks")"
+
+say catalogue "$(curl -s --max-time 10 -H "X-Lode-Token: $TOKEN" \
+    "$URL/api/catalogue" | grep -o '"id":' | wc -l)"
+say disks "$(curl -s --max-time 10 -H "X-Lode-Token: $TOKEN" "$URL/api/disks")"
+
+say firmware "$(find /lib/firmware -maxdepth 1 -mindepth 1 2>/dev/null | wc -l)"
+say network-manager "$(systemctl is-active NetworkManager.service)"
+say resolved "$(systemctl is-active systemd-resolved.service)"
+say interfaces "$(for i in /sys/class/net/*; do n=${i##*/}; [ "$n" = lo ] || printf '%s ' "$n"; done)"
+say drm "$(for d in /dev/dri/*; do [ -e "$d" ] && printf '%s ' "${d##*/}"; done)"
+say kiosk "$(systemctl is-active lode-kiosk.service)"
+say installer-unit "$(systemctl is-active lode-installer.service)"
+say lodestone "$(lodestone --version 2>&1 | head -1)"
+
+echo "lode-selftest done: ok"
+echo

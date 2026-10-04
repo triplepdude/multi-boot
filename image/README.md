@@ -119,12 +119,29 @@ repository, statically against musl so they do not depend on the build host's gl
 being older than the image's. Nothing in `image/` is a committed binary, and CI fails
 the build if one appears.
 
+## The self-test
+
+`lode-selftest.service` is gated on `lode.selftest` on the kernel command line and is
+inert without it. Asked for, it prints whether the server answered, whether the two
+API refusals work, how many firmware directories are present, whether NetworkManager
+is up, which network interfaces exist, and whether there is a DRM device — the facts
+that decide why the installer did not appear, on the console, without needing a
+working browser to read a journal.
+
+It exists for the person holding the machine. `tests/image_boot.sh` also greps it,
+which is why each line is a fixed `lode-selftest <name>: <value>` rather than prose:
+one format, parsed in one place.
+
 ## Testing it
 
 ```sh
 sudo ../tests/image_boot.sh
 ```
 
-Boots the image under OVMF and checks that it reaches the installer. `cog` also ships
-a `headless` platform module, which is how the interface is exercised where there is
-no display at all.
+Two runs under OVMF. The first goes through the firmware exactly as a stick does and
+checks the appended ESP, GRUB and the generated menu. The second takes the kernel and
+initramfs out of the image, boots them with the command line from the image's own
+`grub.cfg`, and asks the running system fifteen questions through the self-test.
+
+`cog` also ships a `headless` platform module, which is how the interface can be
+exercised where there is no display at all.
