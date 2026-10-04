@@ -12,6 +12,7 @@ pub mod boot;
 pub mod catalog;
 pub mod device;
 pub mod passphrase;
+pub mod payload;
 pub mod provision;
 pub mod scratch;
 pub mod unlock;

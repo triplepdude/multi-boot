@@ -748,6 +748,30 @@ impl<R: Runner> Sys<R> {
         Ok(())
     }
 
+    /// Read the filesystem type of `device`, e.g. `exfat` or `vfat`.
+    ///
+    /// Returns an empty string when blkid reports nothing, which is the normal answer
+    /// for an unformatted partition rather than an error. Callers that are searching
+    /// for a particular filesystem want to skip those, not stop at them.
+    pub fn fs_type(&mut self, device: &Path) -> Result<String, SysError> {
+        let live = self.runner.is_live();
+        let out = self.runner.run(
+            Invocation::new(
+                "blkid",
+                format!("read the filesystem type of {}", device.display()),
+            )
+            .args(["-s", "TYPE", "-o", "value"])
+            .arg(device),
+        )?;
+        if !live {
+            return Ok(String::new());
+        }
+        // blkid exits non-zero for a device it cannot identify. That is a legitimate
+        // answer here, so the exit status is not checked and the empty output speaks
+        // for itself.
+        Ok(out.stdout.trim().to_string())
+    }
+
     /// Download `url` to `dest`.
     ///
     /// Through `curl` rather than a Rust HTTP client, which is a deliberate trade: a

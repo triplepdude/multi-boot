@@ -16,6 +16,7 @@ env:
   OUBLIETTE_REQUIRE_GRUB: "1"
   OUBLIETTE_REQUIRE_QEMU: "1"
   OUBLIETTE_REQUIRE_IMAGE: "1"
+  OUBLIETTE_REQUIRE_EXFAT: "1"
 
 jobs:
   check:
@@ -75,6 +76,12 @@ jobs:
           ls -l target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock
       - name: the whole duress chain, through the static helper
         run: sudo -E env "PATH=$PATH" ./tests/duress_e2e.sh
+      - name: copy images onto a stick and read them back
+        # The command-line path's last mile, and the one part of it that mounts
+        # anything. The hosted runners have the exFAT module, so the require flag
+        # above turns a skip into a failure rather than letting this quietly stop
+        # being tested.
+        run: sudo -E env "PATH=$PATH" ./tests/payload_e2e.sh
       - name: boot a provisioned stick under UEFI firmware
         # The only check that answers "does a machine boot it".
         run: sudo -E env "PATH=$PATH" ./tests/qemu_boot.sh

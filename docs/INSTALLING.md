@@ -131,7 +131,7 @@ For a Linux machine that already has the tooling. Nothing here needs a USB stick
 
 ```sh
 cargo build --release
-L=./target/release/oubliette
+O=./target/release/oubliette
 ```
 
 You need, on `PATH`: `cryptsetup`, `sgdisk`, `losetup`, `mkfs.vfat`, `mkfs.exfat`,
@@ -148,16 +148,16 @@ sudo apt-get install cryptsetup-bin gdisk dosfstools exfatprogs mtools \
 ```sh
 # A starter recipe. It is PRIVATE: it records which slot holds which container and
 # what each passphrase is for, which is exactly what the vault hides.
-$L init --device-bytes $((64 * 1024 ** 3)) --name mine > mine.toml
+$O init --device-bytes $((64 * 1024 ** 3)) --name mine > mine.toml
 
 # What it would do, without touching anything.
-$L plan --recipe mine.toml
+$O plan --recipe mine.toml
 
 # Probe an image: family, volume id, whether it ships its own loopback.cfg, SHA-256.
-$L catalog-add --recipe mine.toml --iso ~/Downloads/fedora.iso
+$O catalog-add --recipe mine.toml --iso ~/Downloads/fedora.iso
 
 # The boot menu that produces.
-$L boot-menu --recipe mine.toml --payload-uuid 1A2B-3C4D
+$O boot-menu --recipe mine.toml --payload-uuid 1A2B-3C4D
 ```
 
 ### Write it
@@ -165,30 +165,41 @@ $L boot-menu --recipe mine.toml --payload-uuid 1A2B-3C4D
 ```sh
 # --dry-run prints the exact commands the live path would run. Same code, side
 # effects off.
-sudo $L provision --recipe mine.toml --device /dev/sdX --dry-run
+sudo $O provision --recipe mine.toml --device /dev/sdX --dry-run
 
 # For real. --yes is required; without it this refuses rather than prompting,
 # because a prompt in a script is a prompt someone pipes `yes` into.
-sudo $L provision --recipe mine.toml --device /dev/sdX --yes
+sudo $O provision --recipe mine.toml --device /dev/sdX --yes
 ```
 
 Provisioning asks for one passphrase per container, in recipe order. To script it, put
 them in a file one per line and pass `--passphrase-file`; it requires exactly as many
 lines as there are containers and refuses duplicates.
 
-Copying images onto the payload partition is still a manual step here — mount the exFAT
-partition and copy them into `/isos/` — because the command-line tool writes the stick
-without mounting anything. The graphical installer does it for you.
+### Put the images on it
+
+```sh
+# A directory copies every .iso in it. --recipe also verifies each image against the
+# SHA-256 the recipe recorded, and writes the public manifest onto the stick.
+sudo $O copy-images --device /dev/sdX --recipe mine.toml ~/Downloads/isos/
+```
+
+This is the one command that mounts anything. The ESP is written with mtools, so
+provisioning needs no FAT driver on the host, but there is no mount-free way to copy a
+multi-gigabyte ISO onto exFAT — so this mounts the payload, which needs root and a
+kernel with exFAT support. If yours does not have it, the error says so and names the
+kernel rather than blaming the stick.
 
 ### Open it again
 
 ```sh
-# What is on a stick, from the stick itself.
-sudo $L status --device /dev/sdX
+# What is on a stick, read off the stick. Needs root and exFAT, as above;
+# --manifest <path> reads a local copy instead and mounts nothing.
+sudo $O status --device /dev/sdX
 
 # Unlock. Prints the same thing whatever role the passphrase has, deliberately: see
 # DURESS.md.
-sudo $L unlock --device /dev/sdX
+sudo $O unlock --device /dev/sdX
 ```
 
 ## Booting the finished stick
@@ -214,6 +225,7 @@ labeled as unrecognized rather than guessed at.
 ```sh
 cargo test --workspace                                  # the whole suite
 sudo ./tests/duress_e2e.sh                              # the duress chain, real device
+sudo ./tests/payload_e2e.sh                             # copy images on, read them back
 sudo ./tests/qemu_boot.sh                               # boots a stick under UEFI firmware
 sudo ./tests/image_boot.sh                              # boots the installer image
 ```

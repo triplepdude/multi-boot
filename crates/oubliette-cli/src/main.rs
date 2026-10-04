@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use oubliette_cli::{boot, catalog, device, passphrase, provision, scratch, unlock};
+use oubliette_cli::{boot, catalog, device, passphrase, payload, provision, scratch, unlock};
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -110,6 +110,22 @@ enum Command {
         /// Directory holding the images, e.g. a mounted payload partition's /isos.
         #[arg(long)]
         dir: PathBuf,
+    },
+    /// Copy images onto the payload partition of a provisioned stick.
+    ///
+    /// Mounts the exFAT payload, which needs root and a kernel with exFAT support.
+    /// The graphical installer does this as part of an install; this is the
+    /// command-line equivalent for a stick that already exists.
+    CopyImages {
+        /// The provisioned device, e.g. /dev/sdb.
+        #[arg(long)]
+        device: PathBuf,
+        /// Images to copy. A directory copies every .iso in it.
+        #[arg(required = true)]
+        images: Vec<PathBuf>,
+        /// Check each image against a recipe's recorded SHA-256 after copying.
+        #[arg(long)]
+        recipe: Option<PathBuf>,
     },
     /// Generate a key pair for signing catalogs.
     ///
@@ -224,6 +240,8 @@ enum CliError {
     Vault(#[from] oubliette_vault::VaultError),
     #[error("catalog: {0}")]
     Catalog(#[from] catalog::CatalogError),
+    #[error(transparent)]
+    Payload(#[from] payload::PayloadError),
     #[error("could not write {path}: {source}")]
     Write {
         path: String,
@@ -312,6 +330,11 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             force,
         } => cmd_catalog_add(&recipe, &iso, name, force),
         Command::CatalogVerify { recipe, dir } => cmd_catalog_verify(&recipe, &dir),
+        Command::CopyImages {
+            device,
+            images,
+            recipe,
+        } => cmd_copy_images(&device, &images, recipe.as_deref()),
         Command::CatalogKeygen { out } => cmd_catalog_keygen(&out),
         Command::CatalogSign { catalog, key, out } => cmd_catalog_sign(&catalog, &key, out),
         Command::CatalogVerifySignature {
@@ -1024,20 +1047,136 @@ fn load_stick_manifest(
     if let Some(p) = override_path {
         return Ok(PublicManifest::from_toml(&read_to_string(&p)?)?);
     }
-    // The payload partition holds the manifest, but mounting exFAT needs a driver and
-    // root. Until the mount path is implemented, require --manifest and say so clearly
-    // rather than failing with something cryptic.
-    Err(CliError::Read {
+    // Read it off the stick. This mounts the exFAT payload, which needs root and a
+    // kernel with exFAT support; --manifest stays available for the cases where
+    // neither is true, and payload::PayloadError says which one is missing.
+    let scratch = scratch::Scratch::namespaced("status").map_err(CliError::Scratch)?;
+    let mount = payload::PayloadMount::open(device, scratch.dir())?;
+    let path = mount.path().join(oubliette_manifest::PUBLIC_MANIFEST_NAME);
+    let text = std::fs::read_to_string(&path).map_err(|source| CliError::Read {
         path: format!(
-            "{} on the payload partition of {}",
-            oubliette_manifest::PUBLIC_MANIFEST_NAME,
-            device.display()
+            "{} ({} is mounted, but the manifest is not on it, so this is probably \
+             not an oubliette stick)",
+            path.display(),
+            mount.device().display()
         ),
-        source: std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "reading the manifest off the stick is not implemented yet; pass --manifest <path>",
-        ),
-    })
+        source,
+    })?;
+    let manifest = PublicManifest::from_toml(&text)?;
+    mount.release()?;
+    Ok(manifest)
+}
+
+fn cmd_copy_images(
+    device: &Path,
+    images: &[PathBuf],
+    recipe: Option<&Path>,
+) -> Result<(), CliError> {
+    // A directory argument means "every image in here", because that is what someone
+    // with a folder of ISOs expects, and naming eight files by hand is not an
+    // improvement.
+    let mut files = Vec::new();
+    for given in images {
+        if given.is_dir() {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(given)
+                .map_err(|source| CliError::Read {
+                    path: given.display().to_string(),
+                    source,
+                })?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .map(|e| e.eq_ignore_ascii_case("iso"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            // Sorted so the output and the resulting boot menu order are stable
+            // rather than whatever order the directory happened to be read in.
+            found.sort();
+            if found.is_empty() {
+                return Err(CliError::Read {
+                    path: given.display().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "no .iso files in this directory",
+                    ),
+                });
+            }
+            files.extend(found);
+        } else {
+            files.push(given.clone());
+        }
+    }
+
+    let scratch = scratch::Scratch::namespaced("copy-images").map_err(CliError::Scratch)?;
+    let mount = payload::PayloadMount::open(device, scratch.dir())?;
+    println!(
+        "payload {} mounted at {}",
+        mount.device().display(),
+        mount.path().display()
+    );
+
+    let mut say = |s: &str| println!("  {s}");
+    let copied = payload::copy_images(&mount, &files, &mut say)?;
+
+    // Verify after copying rather than before. What matters is that the bytes on the
+    // stick are right, and a stick is exactly where a bad write happens.
+    if let Some(recipe_path) = recipe {
+        println!();
+        println!("verifying against {}", recipe_path.display());
+        let dir = mount.path().join(payload::ISO_DIR);
+        let recipe = load_recipe(&recipe_path.to_path_buf(), None)?;
+
+        // Write the public manifest while the payload is mounted, which is the step
+        // that completes the command-line path: `provision` can only print the
+        // manifest because it never mounts anything, so without this nothing ever
+        // puts it on the stick and `status` has nothing to read. The public manifest
+        // is the reduced one -- it carries no container names, sizes or roles -- so
+        // putting it on a partition anyone can read gives away only what the vault's
+        // fixed size already implies.
+        let public = recipe.public_manifest()?;
+        let public_toml = public.to_toml()?;
+        let manifest_path = mount.path().join(oubliette_manifest::PUBLIC_MANIFEST_NAME);
+        std::fs::write(&manifest_path, &public_toml).map_err(|source| CliError::Write {
+            path: manifest_path.display().to_string(),
+            source,
+        })?;
+        println!("  wrote    {}", oubliette_manifest::PUBLIC_MANIFEST_NAME);
+
+        let mut bad = 0usize;
+        for iso in &recipe.isos {
+            let on_stick = dir.join(&iso.path);
+            if !on_stick.exists() {
+                continue;
+            }
+            let got = oubliette_iso::sha256_file(&on_stick)
+                .map_err(|e| CliError::CatalogSigning(e.to_string()))?;
+            if got == iso.sha256 {
+                println!("  ok       {}", iso.path);
+            } else {
+                println!("  MISMATCH {}", iso.path);
+                println!("    recipe {}", iso.sha256);
+                println!("    stick  {got}");
+                bad += 1;
+            }
+        }
+        if bad > 0 {
+            // Unmount before returning, so the stick is consistent even though the
+            // command failed.
+            mount.release()?;
+            return Err(CliError::CatalogMismatch(bad));
+        }
+    }
+
+    mount.release()?;
+    println!();
+    println!(
+        "copied {} image(s), {} total",
+        copied.len(),
+        human(copied.iter().map(|(_, b)| b).sum())
+    );
+    Ok(())
 }
 
 fn cmd_status(device: PathBuf, manifest: Option<PathBuf>) -> Result<(), CliError> {
@@ -1192,12 +1331,21 @@ alignment = {align}
     }
 
     #[test]
-    fn status_without_a_manifest_explains_what_to_pass() {
-        let err = cmd_status(PathBuf::from("/dev/sdx"), None).expect_err("not implemented yet");
+    fn status_on_a_device_that_is_not_there_still_points_at_the_manifest_flag() {
+        // `status` now reads the manifest off the stick, which needs root, a kernel
+        // with exFAT, and an actual oubliette payload. On a machine or a device where
+        // any of those is missing, the message has to offer the route that needs
+        // none of them -- which is why every payload::PayloadError names --manifest.
+        //
+        // Deliberately not asserting *which* precondition failed: that depends on the
+        // machine running the test, and a test that only passes as non-root (or only
+        // as root) is worse than one that checks the property that matters.
+        let err = cmd_status(PathBuf::from("/dev/sdx"), None)
+            .expect_err("/dev/sdx does not exist, so this cannot succeed");
         let msg = err.to_string();
         assert!(
             msg.contains("--manifest"),
-            "the error must say what to do instead: {msg}"
+            "the error must offer the no-mount route: {msg}"
         );
     }
 }

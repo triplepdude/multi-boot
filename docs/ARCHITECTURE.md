@@ -339,16 +339,11 @@ they were code is worse than no document.
 - **FIDO2 enrollment does not exist.** The design calls for it — a token's unlock key
   mixes in no host identifier, so unlike a TPM it does not bind the stick to one
   machine — but nothing is implemented.
-- **The catalog is not authenticated.** `Catalog::signature` is declared and
-  nothing verifies it. A per-entry SHA-256 stops a tampered *image*; only a signature
-  stops a tampered *catalog* pointing at an attacker's image whose hash matches what
-  the catalog claims. Until that exists, a catalog is exactly as trustworthy as
-  where it came from, and nothing in the interface may imply otherwise. This is the
-  largest open gap in the project.
-- **`oubliette status` cannot read its manifest off a stick**, because that needs
-  mounting exFAT and the command-line tool deliberately mounts nothing. The graphical
-  installer has no such constraint — it runs from an image whose kernel reads exFAT —
-  which is why copying images onto the payload is automatic there and manual here.
+- **No catalog signing key has been published.** The mechanism exists and is tested:
+  detached Ed25519 signatures, verified before the catalog is parsed, failing closed
+  on an empty trust list. What does not exist yet is a published key, so
+  `TRUSTED_CATALOG_KEYS` is empty and a supplied catalog is refused unless the user
+  pins a key or accepts the risk explicitly. That is a release step, not a code gap.
 - **Builds are not reproducible byte for byte.** [OPENNESS.md](OPENNESS.md) says what
   is and is not true.
 - **Legacy BIOS is out of scope**, and so is a Secure Boot bypass. Both are decisions
