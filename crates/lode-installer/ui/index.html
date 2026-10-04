@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en" data-token="__LODE_TOKEN__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lodestone</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<aside class="rail">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 2.5 14.1 9h6.8l-5.5 4 2.1 6.5-5.5-4-5.5 4L8.6 13l-5.5-4h6.8z"/>
+    </svg>
+    <div>
+      <div class="brand-name">lodestone</div>
+      <div class="brand-sub">encrypted multi-boot</div>
+    </div>
+  </div>
+
+  <ol class="steps" id="steps">
+    <li data-step="disk"><span class="dot"></span><span>Disk</span></li>
+    <li data-step="systems"><span class="dot"></span><span>Systems</span></li>
+    <li data-step="encryption"><span class="dot"></span><span>Encryption</span></li>
+    <li data-step="passphrases"><span class="dot"></span><span>Passphrases</span></li>
+    <li data-step="review"><span class="dot"></span><span>Review</span></li>
+    <li data-step="install"><span class="dot"></span><span>Install</span></li>
+  </ol>
+
+  <div class="rail-foot">
+    <div class="net" id="net" hidden>
+      <span class="net-dot"></span><span id="net-text">checking network…</span>
+    </div>
+  </div>
+</aside>
+
+<main>
+
+<!-- 1. disk -->
+<section class="panel" data-panel="disk">
+  <header>
+    <h1>Choose a disk</h1>
+    <p>Everything on it will be erased. Pick the stick you want to turn into a
+       multi-boot drive.</p>
+  </header>
+  <div class="list" id="disks" role="radiogroup" aria-label="Target disk"></div>
+  <p class="empty" id="disks-empty" hidden>No disks found. Plug one in — the list
+     refreshes on its own.</p>
+  <footer>
+    <button class="ghost" id="refresh-disks" type="button">Refresh</button>
+    <button class="primary" data-next="systems" disabled>Continue</button>
+  </footer>
+</section>
+
+<!-- 2. systems -->
+<section class="panel" data-panel="systems" hidden>
+  <header>
+    <h1>Choose operating systems</h1>
+    <p>Pick as many as fit. Each is downloaded and checked against a recorded
+       SHA-256 before anything is written.</p>
+  </header>
+  <div class="grid" id="catalogue"></div>
+
+  <div class="own">
+    <h2>Or use an image you already have</h2>
+    <p>Give the full path to an <code>.iso</code> file. It is examined locally —
+       nothing is uploaded anywhere.</p>
+    <div class="row">
+      <input type="text" id="own-path" spellcheck="false"
+             placeholder="/media/my-disk/images/alpine.iso" aria-label="Path to an ISO file">
+      <button class="ghost" id="own-add" type="button">Examine</button>
+    </div>
+    <p class="note" id="own-status" hidden></p>
+  </div>
+
+  <footer>
+    <button class="ghost" data-back="disk" type="button">Back</button>
+    <button class="primary" data-next="encryption" disabled>Continue</button>
+  </footer>
+</section>
+
+<!-- 3. encryption -->
+<section class="panel" data-panel="encryption" hidden>
+  <header>
+    <h1>Encryption</h1>
+    <p>Persistence means your files, settings and installed packages survive a
+       reboot. Each system can keep its own encrypted container, share one, or have
+       none at all.</p>
+  </header>
+
+  <div class="list" id="encryption-rows"></div>
+
+  <div class="card setting">
+    <label class="switch">
+      <input type="checkbox" id="include-duress">
+      <span class="slider" aria-hidden="true"></span>
+      <span>
+        <strong>Add a duress passphrase</strong>
+        <small>Creates two extra containers: a decoy you can hand over, and a duress
+          passphrase that opens the decoy <em>and</em> destroys the key material for
+          everything else on the stick. Read the warning on the passphrase step before
+          turning this on.</small>
+      </span>
+    </label>
+    <div class="sub" id="duress-size" hidden>
+      <label for="decoy-bytes">Size of each of the decoy and duress containers</label>
+      <div class="row">
+        <input type="range" id="decoy-bytes" min="1" max="64" value="4" step="1">
+        <output id="decoy-bytes-out">4 GiB</output>
+      </div>
+    </div>
+  </div>
+
+  <div class="card setting">
+    <label for="shared-bytes"><strong>Shared container size</strong></label>
+    <small>Used by every system set to “share one container”.</small>
+    <div class="row">
+      <input type="range" id="shared-bytes" min="1" max="256" value="8" step="1">
+      <output id="shared-bytes-out">8 GiB</output>
+    </div>
+  </div>
+
+  <div class="card setting">
+    <label for="vault-slots"><strong>Vault capacity</strong></label>
+    <small>The vault is a fixed block of random bytes holding one sealed header per
+      slot. Spare slots are indistinguishable from used ones, which is what keeps the
+      number of real containers unobservable — so leave room.</small>
+    <div class="row">
+      <input type="range" id="vault-slots" min="2" max="16" value="8" step="1">
+      <output id="vault-slots-out">8 slots</output>
+    </div>
+  </div>
+
+  <p class="error" id="plan-error" hidden></p>
+
+  <footer>
+    <button class="ghost" data-back="systems" type="button">Back</button>
+    <button class="primary" data-next="passphrases" disabled>Continue</button>
+  </footer>
+</section>
+
+<!-- 4. passphrases -->
+<section class="panel" data-panel="passphrases" hidden>
+  <header>
+    <h1>Passphrases</h1>
+    <p>One per container. They must all be different: unlocking tries every slot and
+       takes the first that opens, so a repeated passphrase would open the wrong
+       volume.</p>
+  </header>
+  <div class="list" id="passphrase-rows"></div>
+  <p class="error" id="passphrase-error" hidden></p>
+  <footer>
+    <button class="ghost" data-back="encryption" type="button">Back</button>
+    <button class="primary" data-next="review" disabled>Continue</button>
+  </footer>
+</section>
+
+<!-- 5. review -->
+<section class="panel" data-panel="review" hidden>
+  <header>
+    <h1>Review</h1>
+    <p>Nothing has been written yet. This is the last step before the disk is erased.</p>
+  </header>
+
+  <div class="card summary" id="summary"></div>
+
+  <div class="card danger">
+    <h2>This erases <span id="confirm-device-name">the disk</span></h2>
+    <p>Type the device path below to confirm. There is no undo and no cancel once the
+       install starts.</p>
+    <input type="text" id="confirm-device" spellcheck="false" autocomplete="off"
+           aria-label="Type the device path to confirm">
+  </div>
+
+  <footer>
+    <button class="ghost" data-back="passphrases" type="button">Back</button>
+    <button class="danger-btn" id="go" disabled>Erase and install</button>
+  </footer>
+</section>
+
+<!-- 6. install -->
+<section class="panel" data-panel="install" hidden>
+  <header>
+    <h1 id="install-title">Installing</h1>
+    <p id="install-sub">Leave the stick plugged in. This takes a while — most of it is
+       filling the encrypted region with random bytes.</p>
+  </header>
+  <div class="phases" id="phases"></div>
+
+  <div class="bar-wrap" id="bar-wrap" hidden>
+    <div class="bar-head">
+      <span id="bar-what">working</span>
+      <span id="bar-pct">0%</span>
+    </div>
+    <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+         aria-valuenow="0" id="bar-role">
+      <div class="bar-fill" id="bar-fill"></div>
+    </div>
+    <p class="note" id="bar-note"></p>
+  </div>
+
+  <pre class="log" id="log" aria-live="polite" aria-label="Installation log"></pre>
+  <p class="error" id="install-error" hidden></p>
+  <div class="card done" id="done-card" hidden>
+    <h2>Done</h2>
+    <p>Remove the stick and boot a machine from it. Keep the vault salt from the log
+       somewhere safe — it is public, but it is required to unlock.</p>
+  </div>
+</section>
+
+</main>
+<script src="app.js"></script>
+</body>
+</html>

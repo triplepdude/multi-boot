@@ -1,0 +1,1217 @@
+//! Typed wrappers around the external tools provisioning needs.
+//!
+//! Every privileged, destructive action this project takes goes through [`Runner`].
+//! That indirection buys three things that matter more than the small amount of
+//! ceremony it costs:
+//!
+//! - **A real dry run.** [`DryRun`] implements the same trait and records instead of
+//!   executing, so `lodestone provision --dry-run` prints exactly the commands the
+//!   real path would run. Not an approximation written separately and left to drift —
+//!   the same code, with the side effects removed.
+//! - **Testability.** [`Recording`] lets tests assert on the exact argument vectors
+//!   produced for a given plan, so "did we pass `--sizelimit`?" is a unit test rather
+//!   than a thing you find out by corrupting a container.
+//! - **Passphrase hygiene in one place.** Passphrases go to a command's stdin, never
+//!   into `argv` where they would be visible in `/proc`. [`Invocation`] has no way to
+//!   express "passphrase as an argument", and [`Invocation::redacted`] is what gets
+//!   logged.
+//!
+//! # Why shell out at all
+//!
+//! Binding libcryptsetup would avoid the subprocesses, but `cryptsetup` the binary is
+//! what distributions audit, ship and patch; matching its behaviour exactly matters
+//! more here than process-spawn overhead on a path that runs a handful of times. The
+//! same goes for `sgdisk` and the `mkfs` family.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use lode_layout::Filesystem;
+
+/// How a passphrase reaches a command.
+///
+/// Only stdin is modelled. There is deliberately no variant for passing a passphrase
+/// as an argument: `argv` is world-readable through `/proc` for the lifetime of the
+/// process, and a type that cannot express the mistake is better than a comment asking
+/// people not to make it.
+#[derive(Clone)]
+pub enum Secret {
+    /// Nothing secret is involved.
+    None,
+    /// Bytes to write to the child's stdin.
+    Stdin(Vec<u8>),
+}
+
+impl std::fmt::Debug for Secret {
+    /// Never render secret bytes, not even in a panic message or a test failure.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Secret::None => f.write_str("Secret::None"),
+            Secret::Stdin(b) => write!(f, "Secret::Stdin(<{} bytes redacted>)", b.len()),
+        }
+    }
+}
+
+/// One command to run.
+#[derive(Clone, Debug)]
+pub struct Invocation {
+    /// Program name, resolved via `PATH`.
+    pub program: String,
+    /// Arguments, excluding the program name.
+    pub args: Vec<OsString>,
+    /// Anything secret this command needs.
+    pub secret: Secret,
+    /// A short description of intent, for dry-run output and error messages.
+    pub purpose: String,
+}
+
+impl Invocation {
+    /// Build an invocation with no secret.
+    pub fn new(program: &str, purpose: impl Into<String>) -> Self {
+        Self {
+            program: program.to_string(),
+            args: Vec::new(),
+            secret: Secret::None,
+            purpose: purpose.into(),
+        }
+    }
+
+    /// Append an argument.
+    pub fn arg(mut self, a: impl Into<OsString>) -> Self {
+        self.args.push(a.into());
+        self
+    }
+
+    /// Append several arguments.
+    pub fn args<I, S>(mut self, it: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.args.extend(it.into_iter().map(Into::into));
+        self
+    }
+
+    /// Attach a passphrase, delivered on stdin.
+    pub fn with_stdin_secret(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.secret = Secret::Stdin(bytes.into());
+        self
+    }
+
+    /// The command as a human-readable line, safe to log or print.
+    ///
+    /// Arguments are shown verbatim because none of them carry secrets; the secret, if
+    /// any, is shown only as a note that stdin is used.
+    pub fn redacted(&self) -> String {
+        let mut s = self.program.clone();
+        for a in &self.args {
+            s.push(' ');
+            s.push_str(&a.to_string_lossy());
+        }
+        if matches!(self.secret, Secret::Stdin(_)) {
+            s.push_str("  # passphrase on stdin");
+        }
+        s
+    }
+}
+
+/// What a command produced.
+#[derive(Clone, Debug)]
+pub struct Output {
+    /// Exit status code, if the process exited normally.
+    pub code: Option<i32>,
+    /// Captured stdout.
+    pub stdout: String,
+    /// Captured stderr.
+    pub stderr: String,
+}
+
+impl Output {
+    /// Whether the command exited zero.
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// Something went wrong running a command.
+#[derive(Debug, thiserror::Error)]
+pub enum SysError {
+    /// The program could not be spawned at all.
+    #[error("could not run {program}: {source}\n  (needed in order to {purpose})")]
+    Spawn {
+        /// Program name.
+        program: String,
+        /// What it was for.
+        purpose: String,
+        /// Underlying IO error.
+        source: std::io::Error,
+    },
+    /// The program ran and failed.
+    #[error("{purpose} failed: {program} exited with {code:?}\n  stderr: {stderr}")]
+    Failed {
+        /// Program name.
+        program: String,
+        /// What it was for.
+        purpose: String,
+        /// Exit code.
+        code: Option<i32>,
+        /// Captured stderr, to save the user a second run.
+        stderr: String,
+    },
+    /// An IO error outside command execution.
+    #[error("{context}: {source}")]
+    Io {
+        /// What we were doing.
+        context: String,
+        /// Underlying error.
+        source: std::io::Error,
+    },
+    /// A planned partition boundary is not a whole number of sectors.
+    #[error(
+        "partition {name}: {field} is {value} bytes, not a multiple of the {sector_size}-byte \
+         sector size"
+    )]
+    Misaligned {
+        /// Partition name.
+        name: &'static str,
+        /// Which value was wrong.
+        field: &'static str,
+        /// The offending byte value.
+        value: u64,
+        /// The device's logical sector size.
+        sector_size: u64,
+    },
+    /// A command's output did not look the way we expected.
+    #[error("could not parse output of {program}: {detail}")]
+    Parse {
+        /// Program name.
+        program: String,
+        /// What was wrong.
+        detail: String,
+    },
+}
+
+/// Runs commands, or pretends to.
+pub trait Runner {
+    /// Execute, or record, one invocation.
+    fn run(&mut self, inv: Invocation) -> Result<Output, SysError>;
+
+    /// Whether this runner actually changes anything. Used to decide whether to
+    /// believe a command's output or synthesise a plausible stand-in.
+    fn is_live(&self) -> bool;
+}
+
+/// Executes commands for real.
+#[derive(Debug, Default)]
+pub struct Live;
+
+impl Runner for Live {
+    fn run(&mut self, inv: Invocation) -> Result<Output, SysError> {
+        use std::io::Write;
+
+        let mut cmd = std::process::Command::new(&inv.program);
+        cmd.args(&inv.args)
+            .stdin(if matches!(inv.secret, Secret::Stdin(_)) {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|source| SysError::Spawn {
+            program: inv.program.clone(),
+            purpose: inv.purpose.clone(),
+            source,
+        })?;
+
+        if let Secret::Stdin(bytes) = &inv.secret {
+            let stdin = child.stdin.as_mut().ok_or_else(|| SysError::Io {
+                context: format!("stdin was not piped for {}", inv.program),
+                source: std::io::Error::other("missing stdin"),
+            })?;
+            stdin.write_all(bytes).map_err(|source| SysError::Io {
+                context: format!("writing passphrase to {}", inv.program),
+                source,
+            })?;
+        }
+
+        let out = child.wait_with_output().map_err(|source| SysError::Io {
+            context: format!("waiting for {}", inv.program),
+            source,
+        })?;
+
+        Ok(Output {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+
+    fn is_live(&self) -> bool {
+        true
+    }
+}
+
+/// Records commands without running them.
+///
+/// Used by `--dry-run` and by tests. Synthesises success for everything, which is why
+/// [`Runner::is_live`] exists: callers that need to parse real output must not believe
+/// what they get back from this.
+#[derive(Debug, Default)]
+pub struct DryRun {
+    /// Every invocation offered, in order.
+    pub recorded: Vec<Invocation>,
+}
+
+impl Runner for DryRun {
+    fn run(&mut self, inv: Invocation) -> Result<Output, SysError> {
+        self.recorded.push(inv);
+        Ok(Output {
+            code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+
+    fn is_live(&self) -> bool {
+        false
+    }
+}
+
+impl DryRun {
+    /// The recorded commands as redacted lines.
+    pub fn lines(&self) -> Vec<String> {
+        self.recorded.iter().map(Invocation::redacted).collect()
+    }
+}
+
+/// The operations provisioning and unlocking need.
+///
+/// Thin by design: each method is one command, named for what it does, so the call
+/// sites read as a procedure and the arguments are checked in one place.
+pub struct Sys<R: Runner> {
+    runner: R,
+}
+
+impl<R: Runner> Sys<R> {
+    /// Wrap a runner.
+    pub fn new(runner: R) -> Self {
+        Self { runner }
+    }
+
+    /// Borrow the runner, to inspect what a dry run recorded.
+    pub fn runner(&self) -> &R {
+        &self.runner
+    }
+
+    /// Consume and return the runner.
+    pub fn into_runner(self) -> R {
+        self.runner
+    }
+
+    /// Run an invocation and fail on a non-zero exit.
+    fn checked(&mut self, inv: Invocation) -> Result<Output, SysError> {
+        let program = inv.program.clone();
+        let purpose = inv.purpose.clone();
+        let out = self.runner.run(inv)?;
+        if out.success() {
+            Ok(out)
+        } else {
+            Err(SysError::Failed {
+                program,
+                purpose,
+                code: out.code,
+                stderr: out.stderr,
+            })
+        }
+    }
+
+    /// Erase any existing partition table and write a fresh GPT.
+    pub fn wipe_partition_table(&mut self, device: &Path) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new(
+                "sgdisk",
+                format!("write a fresh GPT to {}", device.display()),
+            )
+            .arg("--zap-all")
+            .arg(device),
+        )?;
+        Ok(())
+    }
+
+    /// Create one partition from a planned entry.
+    ///
+    /// `sgdisk` takes sizes in **sectors**, not bytes. It has no byte suffix — only
+    /// `K`, `M`, `G` and friends — so a bare number is a sector count and a `B` suffix
+    /// is simply not understood. An earlier version of this function passed byte
+    /// values with a `B` suffix; `sgdisk` read them as sectors, which put a 4 MiB
+    /// offset at sector 4194304 and failed on a 1 GiB device with nothing more
+    /// helpful than "could not create partition 1". The unit tests asserted the same
+    /// wrong thing and so agreed with it; only the end-to-end test against a real
+    /// device caught it.
+    ///
+    /// The conversion therefore happens here, explicitly, against the device's real
+    /// logical sector size, and a boundary that is not a whole number of sectors is an
+    /// error rather than a silent rounding.
+    pub fn create_partition(
+        &mut self,
+        device: &Path,
+        part: &lode_layout::Partition,
+        sector_size: u64,
+    ) -> Result<(), SysError> {
+        for (field, value) in [("start", part.start), ("size", part.bytes)] {
+            if sector_size == 0 || value % sector_size != 0 {
+                return Err(SysError::Misaligned {
+                    name: part.name,
+                    field,
+                    value,
+                    sector_size,
+                });
+            }
+        }
+        let start_lba = part.start / sector_size;
+        let length_lba = part.bytes / sector_size;
+        self.checked(
+            Invocation::new(
+                "sgdisk",
+                format!("create partition {} ({})", part.number, part.name),
+            )
+            .arg(format!(
+                "--new={}:{}:+{}",
+                part.number, start_lba, length_lba
+            ))
+            .arg(format!("--typecode={}:{}", part.number, part.type_guid))
+            .arg(format!("--change-name={}:lode-{}", part.number, part.name))
+            .arg(device),
+        )?;
+        Ok(())
+    }
+
+    /// Ask the kernel to re-read the partition table.
+    ///
+    /// Writing a GPT does not by itself make `/dev/sdb1` appear: the kernel holds the
+    /// old table until told otherwise, and `sgdisk` says as much on every run ("run
+    /// partprobe(8) or kpartx(8)"). Without this step, provisioning writes a perfectly
+    /// good partition table and then fails at the first `mkfs` with "No such file or
+    /// directory" — which reads like a bug in the planner and is not.
+    ///
+    /// Both commands are best-effort. `partprobe` comes from parted and `udevadm` from
+    /// systemd, and neither is guaranteed to be installed; a failure here is not fatal
+    /// because the caller then waits for the nodes to appear and reports honestly if
+    /// they do not.
+    pub fn reread_partition_table(&mut self, device: &Path) -> Result<(), SysError> {
+        let _ = self.runner.run(
+            Invocation::new("partprobe", "ask the kernel to re-read the partition table")
+                .arg(device),
+        );
+        let _ = self
+            .runner
+            .run(Invocation::new("udevadm", "wait for device nodes to be created").arg("settle"));
+        Ok(())
+    }
+
+    /// Create the filesystem a planned partition calls for.
+    pub fn make_filesystem(
+        &mut self,
+        partition_device: &Path,
+        fs: Filesystem,
+        label: &str,
+    ) -> Result<(), SysError> {
+        match fs {
+            Filesystem::None => Ok(()),
+            Filesystem::Fat32 => {
+                // -F 32 is explicit on purpose: left to choose, mkfs.vfat picks FAT16
+                // on smaller volumes, and firmware is only guaranteed to read FAT32
+                // on the ESP of removable media.
+                self.checked(
+                    Invocation::new("mkfs.vfat", "create the FAT32 EFI system partition")
+                        .args(["-F", "32", "-n"])
+                        .arg(label)
+                        .arg(partition_device),
+                )?;
+                Ok(())
+            }
+            Filesystem::ExFat => {
+                self.checked(
+                    Invocation::new("mkfs.exfat", "create the exFAT payload filesystem")
+                        .arg("-n")
+                        .arg(label)
+                        .arg(partition_device),
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Attach a byte range of `device` as its own loop device.
+    ///
+    /// This is how a container is bounded. `cryptsetup luksFormat` rejects both
+    /// `--size` and `--device-size`, so with a detached header the LUKS2 data segment
+    /// is always "whole device" — a container given only an offset would map to the
+    /// end of the partition and overwrite whatever came after it. Restricting the loop
+    /// device instead makes the kernel enforce the bound, and has the side benefit that
+    /// the header records offset 0 and no length, so it carries no clue about where
+    /// the container lives.
+    ///
+    /// Returns the loop device path. Under a non-live runner there is nothing to parse,
+    /// so a placeholder path is returned and must not be used for real IO.
+    pub fn loop_attach(
+        &mut self,
+        device: &Path,
+        offset: u64,
+        size_limit: u64,
+        read_only: bool,
+    ) -> Result<PathBuf, SysError> {
+        let mut inv = Invocation::new(
+            "losetup",
+            format!(
+                "attach {offset}+{size_limit} of {} as a bounded loop device",
+                device.display()
+            ),
+        )
+        .arg("--find")
+        .arg("--show")
+        .arg("--offset")
+        .arg(offset.to_string())
+        .arg("--sizelimit")
+        .arg(size_limit.to_string());
+        if read_only {
+            inv = inv.arg("--read-only");
+        }
+        let inv = inv.arg(device);
+
+        let live = self.runner.is_live();
+        let out = self.checked(inv)?;
+        if !live {
+            return Ok(PathBuf::from("/dev/loop-dry-run"));
+        }
+        let path = out.stdout.trim();
+        if path.is_empty() {
+            return Err(SysError::Parse {
+                program: "losetup".into(),
+                detail: "no loop device path on stdout".into(),
+            });
+        }
+        Ok(PathBuf::from(path))
+    }
+
+    /// Detach a loop device.
+    pub fn loop_detach(&mut self, loop_device: &Path) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new("losetup", format!("detach {}", loop_device.display()))
+                .arg("--detach")
+                .arg(loop_device),
+        )?;
+        Ok(())
+    }
+
+    /// Format a LUKS2 container with a detached header.
+    ///
+    /// `device` should be a bounded loop device from [`Self::loop_attach`], not a whole
+    /// partition.
+    pub fn luks_format(
+        &mut self,
+        header: &Path,
+        device: &Path,
+        passphrase: &[u8],
+        pbkdf_memory_kib: u32,
+        pbkdf_iterations: u32,
+        pbkdf_parallel: u32,
+    ) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new("cryptsetup", "format a LUKS2 container")
+                .arg("luksFormat")
+                .args(["--type", "luks2"])
+                .arg("--header")
+                .arg(header)
+                .arg("--luks2-metadata-size")
+                .arg(format!("{}k", lode_vault::LUKS2_METADATA_SIZE / 1024))
+                .arg("--luks2-keyslots-size")
+                .arg(format!("{}k", lode_vault::LUKS2_KEYSLOTS_SIZE / 1024))
+                .args(["--pbkdf", "argon2id"])
+                .arg("--pbkdf-memory")
+                .arg(pbkdf_memory_kib.to_string())
+                .arg("--pbkdf-force-iterations")
+                .arg(pbkdf_iterations.to_string())
+                // Set explicitly: with forced iterations cryptsetup skips its
+                // benchmark, and the lane count is baked into the keyslot, so pinning
+                // it keeps provisioning reproducible across build machines.
+                .arg("--pbkdf-parallel")
+                .arg(pbkdf_parallel.to_string())
+                .arg("--batch-mode")
+                .arg(device)
+                .arg("-")
+                .with_stdin_secret(passphrase.to_vec()),
+        )?;
+        Ok(())
+    }
+
+    /// Check a passphrase against a detached header without mapping a device.
+    ///
+    /// Works unprivileged and without device-mapper, which is what lets the test suite
+    /// verify unlocking in a container.
+    pub fn luks_test_passphrase(
+        &mut self,
+        header: &Path,
+        device: &Path,
+        passphrase: &[u8],
+    ) -> Result<bool, SysError> {
+        let inv = Invocation::new("cryptsetup", "verify a passphrase against a LUKS2 header")
+            .arg("open")
+            .arg("--header")
+            .arg(header)
+            .arg("--test-passphrase")
+            .arg(device)
+            .arg("-")
+            .with_stdin_secret(passphrase.to_vec());
+        let out = self.runner.run(inv)?;
+        Ok(out.success())
+    }
+
+    /// Map a LUKS2 container to `/dev/mapper/<name>`.
+    pub fn luks_open(
+        &mut self,
+        header: &Path,
+        device: &Path,
+        mapper_name: &str,
+        passphrase: &[u8],
+        read_only: bool,
+    ) -> Result<PathBuf, SysError> {
+        let mut inv = Invocation::new("cryptsetup", format!("unlock container as {mapper_name}"))
+            .arg("open")
+            .arg("--header")
+            .arg(header)
+            .arg(device)
+            .arg(mapper_name);
+        if read_only {
+            inv = inv.arg("--read-only");
+        }
+        self.checked(inv.arg("-").with_stdin_secret(passphrase.to_vec()))?;
+        Ok(PathBuf::from(format!("/dev/mapper/{mapper_name}")))
+    }
+
+    /// Tear down a mapped container.
+    pub fn luks_close(&mut self, mapper_name: &str) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new("cryptsetup", format!("close {mapper_name}"))
+                .arg("close")
+                .arg(mapper_name),
+        )?;
+        Ok(())
+    }
+
+    /// Read a filesystem's UUID.
+    ///
+    /// Needed because the whole boot chain locates the payload partition by UUID
+    /// rather than by device number: the stick is a different device on every machine,
+    /// and dracut's `iso-scan` searches `/dev/disk/by-uuid/*` and nothing else. The
+    /// UUID is generated by `mkfs`, so it has to be read back after formatting.
+    pub fn fs_uuid(&mut self, device: &Path) -> Result<String, SysError> {
+        let live = self.runner.is_live();
+        let out = self.checked(
+            Invocation::new(
+                "blkid",
+                format!("read the filesystem UUID of {}", device.display()),
+            )
+            .args(["-s", "UUID", "-o", "value"])
+            .arg(device),
+        )?;
+        if !live {
+            return Ok("DRYR-UNUU".to_string());
+        }
+        let uuid = out.stdout.trim().to_string();
+        if uuid.is_empty() {
+            return Err(SysError::Parse {
+                program: "blkid".into(),
+                detail: format!(
+                    "no UUID reported for {}; the filesystem may not have been created yet",
+                    device.display()
+                ),
+            });
+        }
+        Ok(uuid)
+    }
+
+    /// Build a GRUB EFI binary from the host's GRUB modules.
+    ///
+    /// `grub-mkimage` links an EFI application out of the `.mod` files GRUB ships as
+    /// build output, so the bootloader is produced from source on the machine doing the
+    /// provisioning. Nothing prebuilt is carried in this repository, which is the whole
+    /// point — see `docs/OPENNESS.md`.
+    ///
+    /// `prefix` is compiled into the image as the directory it will look for
+    /// `grub.cfg` in, relative to the partition it was loaded from.
+    pub fn grub_mkimage(
+        &mut self,
+        output: &Path,
+        prefix: &str,
+        modules: &[&str],
+    ) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new(
+                "grub-mkimage",
+                "build the GRUB EFI binary from source modules",
+            )
+            .args(["-O", "x86_64-efi"])
+            .arg("-p")
+            .arg(prefix)
+            .arg("-o")
+            .arg(output)
+            .args(modules.iter().copied()),
+        )?;
+        Ok(())
+    }
+
+    /// The GRUB modules the generated menu needs.
+    ///
+    /// Kept explicit rather than using `grub-install`'s defaults, so the image carries
+    /// what the boot recipes actually use and the list can be read. `exfat` and
+    /// `iso9660` are the ones a stick like this fails without: the payload filesystem
+    /// and the loopback-mounted images respectively.
+    pub fn grub_modules() -> &'static [&'static str] {
+        &[
+            "part_gpt",
+            "part_msdos",
+            "fat",
+            "exfat",
+            "iso9660",
+            "loopback",
+            "linux",
+            "chain",
+            "search",
+            "search_fs_uuid",
+            "search_label",
+            "normal",
+            "configfile",
+            "echo",
+            "test",
+            "sleep",
+            "halt",
+            "reboot",
+            "all_video",
+            "gfxterm",
+            "videoinfo",
+            "cat",
+            "ls",
+            "minicmd",
+            "read",
+            "regexp",
+            "probe",
+        ]
+    }
+
+    /// Create directories on a FAT filesystem image without mounting it.
+    ///
+    /// mtools writes FAT directly, which avoids needing a mount — and therefore avoids
+    /// needing a kernel vfat driver and a privileged mount on the provisioning host.
+    /// Directories that already exist are not an error.
+    pub fn fat_mkdir(&mut self, image: &Path, dirs: &[&str]) -> Result<(), SysError> {
+        for dir in dirs {
+            let inv = Invocation::new("mmd", format!("create {dir} on the ESP"))
+                .arg("-i")
+                .arg(image)
+                .arg(format!("::{dir}"));
+            // An existing directory is the expected case on re-provisioning.
+            let _ = self.runner.run(inv)?;
+        }
+        Ok(())
+    }
+
+    /// Copy a file onto a FAT filesystem image without mounting it.
+    pub fn fat_copy(&mut self, image: &Path, source: &Path, dest: &str) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new(
+                "mcopy",
+                format!("copy {} to {dest} on the ESP", source.display()),
+            )
+            // Overwrite without prompting: provisioning is not interactive.
+            .arg("-o")
+            .arg("-i")
+            .arg(image)
+            .arg(source)
+            .arg(format!("::{dest}")),
+        )?;
+        Ok(())
+    }
+
+    /// Flush buffers to the device.
+    pub fn sync(&mut self) -> Result<(), SysError> {
+        self.checked(Invocation::new("sync", "flush writes to the device"))?;
+        Ok(())
+    }
+
+    /// Download `url` to `dest`.
+    ///
+    /// Through `curl` rather than a Rust HTTP client, which is a deliberate trade: a
+    /// TLS stack and an async runtime would be the largest dependency in the tree by
+    /// a wide margin, and this is the one place in the project that needs them. The
+    /// flags are the point of the method:
+    ///
+    /// - `--proto =https` and `--proto-redir =https` confine both the request and any
+    ///   redirect to HTTPS, so a catalogue entry cannot be downgraded to plain HTTP
+    ///   by a redirect.
+    /// - `--tlsv1.2` sets a floor on the protocol version.
+    /// - `--fail` makes an HTTP error status a non-zero exit rather than a saved
+    ///   error page, which would otherwise fail the digest check with a confusing
+    ///   message.
+    /// - `--location` follows redirects, which mirrors and release-asset URLs need.
+    ///
+    /// The digest is checked by the caller afterwards. That is the real defence: these
+    /// flags stop an *active* attacker downgrading the transport, and the recorded
+    /// SHA-256 stops a hostile mirror regardless of transport.
+    pub fn fetch(&mut self, url: &str, dest: &Path) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new("curl", format!("download {url}"))
+                .args([
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
+                    "--tlsv1.2",
+                    "--fail",
+                    "--location",
+                    "--silent",
+                    "--show-error",
+                    "--retry",
+                    "3",
+                    "--retry-connrefused",
+                    "--output",
+                ])
+                .arg(dest)
+                .arg(url),
+        )?;
+        Ok(())
+    }
+
+    /// Mount `device` at `mountpoint`.
+    ///
+    /// Used only by the graphical installer, which runs from a live image with a full
+    /// kernel and is already root. The command-line tool deliberately writes the ESP
+    /// with mtools instead, so that provisioning needs no mount and no FAT driver on
+    /// whatever host it runs on; but copying multi-gigabyte images onto the exFAT
+    /// payload has no mount-free equivalent, so the installer mounts it.
+    pub fn mount(
+        &mut self,
+        device: &Path,
+        mountpoint: &Path,
+        fstype: &str,
+    ) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new(
+                "mount",
+                format!("mount {} at {}", device.display(), mountpoint.display()),
+            )
+            .args(["-t", fstype])
+            // nodev/nosuid/noexec: the payload holds downloaded images and nothing
+            // that should ever be executed or honoured as a device node.
+            .args(["-o", "nodev,nosuid,noexec"])
+            .arg(device)
+            .arg(mountpoint),
+        )?;
+        Ok(())
+    }
+
+    /// Unmount `mountpoint`, flushing first.
+    pub fn unmount(&mut self, mountpoint: &Path) -> Result<(), SysError> {
+        self.sync()?;
+        self.checked(
+            Invocation::new("umount", format!("unmount {}", mountpoint.display())).arg(mountpoint),
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "assertions are the point in tests"
+)]
+mod tests {
+    use super::*;
+    use lode_layout::{plan, LayoutRequest};
+
+    fn dry() -> Sys<DryRun> {
+        Sys::new(DryRun::default())
+    }
+
+    #[test]
+    fn a_passphrase_never_reaches_argv() {
+        // The property that matters: /proc/<pid>/cmdline must not contain the secret.
+        let mut sys = dry();
+        sys.luks_format(
+            Path::new("/tmp/h"),
+            Path::new("/dev/loop0"),
+            b"super-secret-passphrase",
+            65536,
+            4,
+            4,
+        )
+        .expect("dry run");
+        let rec = &sys.runner().recorded[0];
+        for a in &rec.args {
+            assert!(
+                !a.to_string_lossy().contains("super-secret"),
+                "passphrase leaked into argv: {a:?}"
+            );
+        }
+        assert!(
+            matches!(rec.secret, Secret::Stdin(_)),
+            "passphrase should go to stdin"
+        );
+        assert!(
+            !rec.redacted().contains("super-secret"),
+            "passphrase leaked into the log line"
+        );
+        assert!(rec.redacted().contains("passphrase on stdin"));
+    }
+
+    #[test]
+    fn secret_debug_never_prints_bytes() {
+        // Debug output ends up in panic messages and test failures.
+        let s = Secret::Stdin(b"hunter2".to_vec());
+        let shown = format!("{s:?}");
+        assert!(
+            !shown.contains("hunter2"),
+            "Debug leaked the secret: {shown}"
+        );
+        assert!(shown.contains("redacted"));
+        assert_eq!(format!("{:?}", Secret::None), "Secret::None");
+    }
+
+    #[test]
+    fn loop_attach_passes_both_offset_and_sizelimit() {
+        // Omitting --sizelimit is the bug that would let one container overwrite the
+        // next, and it is invisible until data is lost. Assert it directly.
+        let mut sys = dry();
+        sys.loop_attach(
+            Path::new("/dev/sdx4"),
+            16 * 1024 * 1024,
+            64 * 1024 * 1024,
+            false,
+        )
+        .expect("dry run");
+        let line = sys.runner().recorded[0].redacted();
+        assert!(line.contains("--offset 16777216"), "{line}");
+        assert!(line.contains("--sizelimit 67108864"), "{line}");
+        assert!(!line.contains("--read-only"), "{line}");
+    }
+
+    #[test]
+    fn read_only_attachment_is_requested_when_asked() {
+        let mut sys = dry();
+        sys.loop_attach(Path::new("/dev/sdx4"), 0, 1024, true)
+            .expect("dry run");
+        assert!(sys.runner().recorded[0].redacted().contains("--read-only"));
+
+        let mut sys = dry();
+        sys.luks_open(
+            Path::new("/tmp/h"),
+            Path::new("/dev/loop0"),
+            "lode-ro",
+            b"p",
+            true,
+        )
+        .expect("dry run");
+        assert!(sys.runner().recorded[0].redacted().contains("--read-only"));
+    }
+
+    #[test]
+    fn a_dry_run_returns_a_placeholder_loop_path_it_cannot_be_mistaken_for() {
+        let mut sys = dry();
+        let p = sys
+            .loop_attach(Path::new("/dev/sdx"), 0, 1, false)
+            .expect("dry run");
+        assert_eq!(p, PathBuf::from("/dev/loop-dry-run"));
+        assert!(
+            !Path::new("/dev/loop-dry-run").exists(),
+            "placeholder must not be a real device"
+        );
+    }
+
+    #[test]
+    fn fat32_is_forced_explicitly() {
+        // Left to choose, mkfs.vfat picks FAT16 on small volumes and firmware is only
+        // guaranteed to read FAT32 on a removable ESP.
+        let mut sys = dry();
+        sys.make_filesystem(Path::new("/dev/sdx1"), Filesystem::Fat32, "LODE-ESP")
+            .expect("dry run");
+        let line = sys.runner().recorded[0].redacted();
+        assert!(line.starts_with("mkfs.vfat"), "{line}");
+        assert!(line.contains("-F 32"), "{line}");
+        assert!(line.contains("LODE-ESP"), "{line}");
+    }
+
+    #[test]
+    fn no_filesystem_means_no_command() {
+        let mut sys = dry();
+        sys.make_filesystem(Path::new("/dev/sdx4"), Filesystem::None, "unused")
+            .expect("dry run");
+        assert!(
+            sys.runner().recorded.is_empty(),
+            "raw partitions must not be formatted"
+        );
+    }
+
+    #[test]
+    fn partition_creation_converts_bytes_to_sectors() {
+        // sgdisk has no byte suffix: a bare number is a sector count. Passing bytes
+        // put a 4 MiB offset at sector 4194304 and failed obscurely on a 1 GiB device.
+        let layout = plan(&LayoutRequest::new(64 * 1024 * 1024 * 1024)).expect("plan");
+        for sector_size in [512u64, 4096] {
+            let mut sys = dry();
+            for p in &layout.partitions {
+                sys.create_partition(Path::new("/dev/sdx"), p, sector_size)
+                    .expect("dry run");
+            }
+            let lines = sys.runner().lines();
+            assert_eq!(lines.len(), layout.partitions.len());
+            for (line, p) in lines.iter().zip(&layout.partitions) {
+                let start = p.start / sector_size;
+                let len = p.bytes / sector_size;
+                assert!(
+                    line.contains(&format!("--new={}:{}:+{}", p.number, start, len)),
+                    "sector_size={sector_size}: {line}"
+                );
+                // Check the --new argument specifically: a type GUID legitimately
+                // contains 'B' characters.
+                let new_arg = line
+                    .split_whitespace()
+                    .find(|a| a.starts_with("--new="))
+                    .expect("a --new argument");
+                assert!(
+                    !new_arg.contains('B'),
+                    "a byte suffix crept back into {new_arg}"
+                );
+                assert!(line.contains(&format!("--typecode={}:{}", p.number, p.type_guid)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_boundary_that_is_not_a_whole_sector_is_refused() {
+        // Better to fail here than to let sgdisk round and misplace everything.
+        let part = lode_layout::Partition {
+            number: 1,
+            name: "esp",
+            type_guid: lode_layout::type_guid::ESP,
+            start: 1024 * 1024 + 1,
+            bytes: 64 * 1024 * 1024,
+            filesystem: Filesystem::Fat32,
+        };
+        let mut sys = dry();
+        let err = sys
+            .create_partition(Path::new("/dev/sdx"), &part, 512)
+            .expect_err("should refuse");
+        assert!(
+            matches!(err, SysError::Misaligned { field: "start", .. }),
+            "{err:?}"
+        );
+        assert!(
+            sys.runner().recorded.is_empty(),
+            "ran sgdisk despite a bad boundary"
+        );
+
+        let mut sys = dry();
+        let err = sys
+            .create_partition(Path::new("/dev/sdx"), &part, 0)
+            .expect_err("a zero sector size is nonsense");
+        assert!(matches!(err, SysError::Misaligned { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn luks_format_uses_the_geometry_the_vault_expects() {
+        // If these drift apart, headers stop fitting their slots.
+        let mut sys = dry();
+        sys.luks_format(
+            Path::new("/tmp/h"),
+            Path::new("/dev/loop0"),
+            b"p",
+            1048576,
+            4,
+            4,
+        )
+        .expect("dry run");
+        let line = sys.runner().recorded[0].redacted();
+        assert!(line.contains("--luks2-metadata-size 16k"), "{line}");
+        assert!(line.contains("--luks2-keyslots-size 1536k"), "{line}");
+        assert!(line.contains("--pbkdf argon2id"), "{line}");
+        assert!(line.contains("--pbkdf-memory 1048576"), "{line}");
+        assert!(line.contains("--pbkdf-parallel 4"), "{line}");
+        assert!(line.contains("--batch-mode"), "{line}");
+    }
+
+    #[test]
+    fn an_empty_uuid_is_an_error_rather_than_an_empty_string() {
+        // An empty UUID would silently produce a grub.cfg whose `search` finds
+        // nothing, which fails at boot on another machine rather than here.
+        struct Blank;
+        impl Runner for Blank {
+            fn run(&mut self, _inv: Invocation) -> Result<Output, SysError> {
+                Ok(Output {
+                    code: Some(0),
+                    stdout: "\n".into(),
+                    stderr: String::new(),
+                })
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+        let mut sys = Sys::new(Blank);
+        let err = sys
+            .fs_uuid(Path::new("/dev/sdx2"))
+            .expect_err("should refuse");
+        assert!(matches!(err, SysError::Parse { .. }), "{err:?}");
+        assert!(err.to_string().contains("/dev/sdx2"), "{err}");
+    }
+
+    #[test]
+    fn the_grub_image_is_built_from_source_modules() {
+        // The bootloader must be produced on the provisioning machine from GRUB's own
+        // modules, never shipped prebuilt in this repository.
+        let mut sys = dry();
+        sys.grub_mkimage(
+            Path::new("/tmp/bootx64.efi"),
+            "/EFI/lodestone",
+            Sys::<DryRun>::grub_modules(),
+        )
+        .expect("dry run");
+        let line = sys.runner().recorded[0].redacted();
+        assert!(line.starts_with("grub-mkimage"), "{line}");
+        assert!(line.contains("-O x86_64-efi"), "{line}");
+        assert!(line.contains("-p /EFI/lodestone"), "{line}");
+        // The two modules a stick like this is useless without.
+        assert!(
+            line.contains(" exfat"),
+            "payload filesystem module missing: {line}"
+        );
+        assert!(
+            line.contains(" iso9660"),
+            "loopback image module missing: {line}"
+        );
+        assert!(line.contains(" loopback"), "{line}");
+        assert!(
+            line.contains(" search_fs_uuid"),
+            "needed to find the payload: {line}"
+        );
+    }
+
+    #[test]
+    fn fat_writes_do_not_require_a_mount() {
+        // mtools writes FAT directly, so provisioning needs no vfat driver and no
+        // privileged mount on the host.
+        let mut sys = dry();
+        sys.fat_mkdir(Path::new("/dev/sdx1"), &["/EFI", "/EFI/BOOT"])
+            .expect("dry run");
+        sys.fat_copy(
+            Path::new("/dev/sdx1"),
+            Path::new("/tmp/bootx64.efi"),
+            "/EFI/BOOT/BOOTX64.EFI",
+        )
+        .expect("dry run");
+        let lines = sys.runner().lines();
+        assert!(
+            lines[0].starts_with("mmd -i /dev/sdx1 ::/EFI"),
+            "{:?}",
+            lines[0]
+        );
+        assert!(lines[1].contains("::/EFI/BOOT"), "{:?}", lines[1]);
+        let copy = lines.last().expect("a copy");
+        assert!(copy.starts_with("mcopy"), "{copy}");
+        // -o so re-provisioning overwrites instead of prompting.
+        assert!(copy.contains(" -o "), "{copy}");
+        assert!(copy.contains("::/EFI/BOOT/BOOTX64.EFI"), "{copy}");
+        assert!(
+            !lines.iter().any(|l| l.starts_with("mount")),
+            "a mount crept in"
+        );
+    }
+
+    #[test]
+    fn an_existing_esp_directory_is_not_an_error() {
+        // mmd fails on a directory that already exists, which is the normal case when
+        // re-provisioning a stick. That must not abort the run.
+        struct Failing;
+        impl Runner for Failing {
+            fn run(&mut self, _inv: Invocation) -> Result<Output, SysError> {
+                Ok(Output {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: "mmd: Directory \\EFI exists".into(),
+                })
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+        let mut sys = Sys::new(Failing);
+        sys.fat_mkdir(Path::new("/dev/sdx1"), &["/EFI"])
+            .expect("should tolerate an existing dir");
+    }
+
+    #[test]
+    fn a_failed_command_reports_stderr_so_the_user_need_not_rerun_it() {
+        struct Failing;
+        impl Runner for Failing {
+            fn run(&mut self, _inv: Invocation) -> Result<Output, SysError> {
+                Ok(Output {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: "Device /dev/sdx is in use.".into(),
+                })
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+        let mut sys = Sys::new(Failing);
+        let err = sys
+            .wipe_partition_table(Path::new("/dev/sdx"))
+            .expect_err("should fail");
+        let msg = err.to_string();
+        assert!(msg.contains("Device /dev/sdx is in use."), "{msg}");
+        assert!(msg.contains("sgdisk"), "{msg}");
+    }
+
+    #[test]
+    fn a_missing_program_says_what_it_was_needed_for() {
+        let mut sys = Sys::new(Live);
+        let err = sys
+            .checked(Invocation::new(
+                "lodestone-definitely-not-a-real-program",
+                "demonstrate the error path",
+            ))
+            .expect_err("should fail to spawn");
+        let msg = err.to_string();
+        assert!(msg.contains("demonstrate the error path"), "{msg}");
+    }
+
+    #[test]
+    fn test_passphrase_reports_false_rather_than_erroring_on_a_wrong_passphrase() {
+        // A wrong passphrase is an answer, not a failure; callers probe with it.
+        struct Rejecting;
+        impl Runner for Rejecting {
+            fn run(&mut self, _inv: Invocation) -> Result<Output, SysError> {
+                Ok(Output {
+                    code: Some(2),
+                    stdout: String::new(),
+                    stderr: "No key available with this passphrase.".into(),
+                })
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+        let mut sys = Sys::new(Rejecting);
+        let ok = sys
+            .luks_test_passphrase(Path::new("/tmp/h"), Path::new("/dev/loop0"), b"wrong")
+            .expect("should not error");
+        assert!(!ok);
+    }
+}

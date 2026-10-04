@@ -1,0 +1,805 @@
+//! The JSON the web UI speaks, and the handlers behind it.
+//!
+//! Every rejection carries a sentence a person can act on. That is not politeness: the
+//! planner in [`lode_catalog`] was written to be total for the same reason, and a
+//! graphical installer that reduces "this needs 3.2 GiB more than the stick has" to
+//! "an error occurred" throws away the only useful part.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use lode_catalog::{Catalogue, Encryption, ImageSource, InstallOptions, Selection};
+use lode_manifest::BootRecipe;
+
+use crate::http::{Request, Response};
+use crate::job::{Job, JobRequest};
+
+/// What a probed local image turned out to be.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Probed {
+    /// Absolute path on the running system.
+    pub path: String,
+    /// Filename it will have on the stick.
+    pub name: String,
+    /// Size in bytes.
+    pub bytes: u64,
+    /// SHA-256, lowercase hex.
+    pub sha256: String,
+    /// Which initramfs family it belongs to.
+    pub recipe: BootRecipe,
+    /// ISO9660 volume identifier, if it has a usable one.
+    pub volume_id: Option<String>,
+    /// Whether it ships its own `loopback.cfg`.
+    pub has_loopback_cfg: bool,
+}
+
+/// One installable system, as the UI sees it.
+///
+/// A shape of this crate's own rather than [`lode_catalog::OsEntry`] serialised
+/// directly. The catalogue's own field names are chosen for the TOML file people edit
+/// — its list of systems is keyed `os` there — and letting that leak onto the wire
+/// means the page breaks whenever the file format is tidied up. It also keeps the
+/// URL out of the response, which the UI has no use for.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OsSummary {
+    /// Stable id, used in selections.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// One line about it.
+    pub description: String,
+    /// Which initramfs family it belongs to.
+    pub recipe: BootRecipe,
+    /// Download size.
+    pub bytes: u64,
+    /// When it was published, if recorded.
+    pub released: Option<String>,
+    /// The project's own page, if recorded.
+    pub website: Option<String>,
+}
+
+/// What `/api/catalogue` returns.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogueResponse {
+    /// When the catalogue was published.
+    pub updated: String,
+    /// The systems on offer.
+    pub entries: Vec<OsSummary>,
+}
+
+/// Everything the server holds between requests.
+pub struct App {
+    /// The catalogue of installable systems.
+    pub catalogue: Catalogue,
+    /// Probed local images, keyed by path. See [`App::probe`].
+    probed: Mutex<HashMap<String, Probed>>,
+    /// The install, once started. At most one per run of the installer.
+    pub job: Arc<Job>,
+    /// Where downloads are staged.
+    pub scratch: PathBuf,
+}
+
+/// How the UI names an image in a selection.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceRef {
+    /// An id from the catalogue.
+    Catalogue(String),
+    /// A path the user supplied, which must already have been probed.
+    Local(String),
+}
+
+/// One row of the UI's selection list.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionRef {
+    /// Which image.
+    pub source: SourceRef,
+    /// How it is encrypted.
+    pub encryption: Encryption,
+    /// Size of its own container, when `encryption` is `per-os`.
+    #[serde(default)]
+    pub persistence_bytes: u64,
+}
+
+/// A whole install, as the UI posts it.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanRequest {
+    /// Target device path.
+    #[serde(default)]
+    pub device: String,
+    /// Name for the stick.
+    #[serde(default = "default_name")]
+    pub name: String,
+    /// What to install.
+    pub selections: Vec<SelectionRef>,
+    /// Size of the container shared by the OSes that asked to share one.
+    #[serde(default)]
+    pub shared_persistence_bytes: u64,
+    /// Whether to create the decoy and duress containers.
+    #[serde(default)]
+    pub include_duress: bool,
+    /// Size of each of the decoy and duress containers.
+    #[serde(default)]
+    pub decoy_bytes: u64,
+    /// Vault capacity in slots.
+    #[serde(default = "default_slots")]
+    pub vault_slots: usize,
+    /// Device size in bytes, when planning without a real device attached.
+    #[serde(default)]
+    pub device_bytes: u64,
+}
+
+fn default_name() -> String {
+    "lodestone".to_string()
+}
+
+fn default_slots() -> usize {
+    8
+}
+
+/// What planning produced, in the shape the UI renders.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanSummary {
+    /// Images to download, with their expected digests.
+    pub downloads: Vec<DownloadSummary>,
+    /// Total bytes of images.
+    pub image_bytes: u64,
+    /// Total bytes of persistence.
+    pub persistence_bytes: u64,
+    /// Bytes the device must have.
+    pub required_bytes: u64,
+    /// Device size the plan was made against.
+    pub device_bytes: u64,
+    /// Which container each image's persistence lives in.
+    pub container_for: Vec<ImageContainer>,
+    /// Containers that will be created, each needing a passphrase.
+    pub containers: Vec<ContainerSummary>,
+    /// Vault slots used out of the capacity.
+    pub slots_used: usize,
+    /// Vault capacity.
+    pub slots_available: usize,
+}
+
+/// One image to fetch.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadSummary {
+    /// Where from.
+    pub url: String,
+    /// Filename on the stick.
+    pub name: String,
+    /// Expected size.
+    pub bytes: u64,
+    /// Expected SHA-256, lowercase hex.
+    ///
+    /// Carried through to the UI so the digest being checked is the one shown, and
+    /// so the install thread has it to hand without re-deriving which catalogue
+    /// entry a filename came from.
+    pub sha256: String,
+}
+
+/// Which container holds an image's persistence.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageContainer {
+    /// Image filename.
+    pub image: String,
+    /// Container name, or absent for no persistence.
+    pub container: Option<String>,
+}
+
+/// A container the user must supply a passphrase for.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerSummary {
+    /// Container name, which is also the key in the passphrase map.
+    pub name: String,
+    /// Size in bytes.
+    pub bytes: u64,
+    /// Vault slot its header is sealed into.
+    pub slot: usize,
+    /// What the passphrase for it does, as a word the UI can label.
+    pub role: &'static str,
+    /// One sentence explaining the role, shown next to the passphrase field.
+    pub explanation: &'static str,
+}
+
+/// Describe a container for the UI.
+///
+/// `holds_data` says whether an operating system's persistence lives in this
+/// container, which the plan knows from its image-to-container mapping.
+///
+/// That distinction has to be made here, and getting it wrong is dangerous. The
+/// recipe format allows exactly one container to carry the `Normal` role — the rule
+/// exists so two cannot both claim to be "the" real volume — so the planner marks the
+/// second and later *data* containers `Decoy` to satisfy it. They are not decoys:
+/// they hold the user's real files. Labelling one "decoy" in a UI, next to the
+/// sentence "hand this passphrase over", would invite someone to surrender the
+/// passphrase to their own data believing it was bait.
+fn describe(role: lode_manifest::RoleSpec, holds_data: bool) -> (&'static str, &'static str) {
+    use lode_manifest::RoleSpec as R;
+    match role {
+        R::Duress => (
+            "duress",
+            "Opens the decoy AND erases the key material for every other container on \
+             this stick. The data becomes unrecoverable. In some jurisdictions \
+             triggering this is itself an offence.",
+        ),
+        R::ReadOnly => (
+            "read-only",
+            "Your real data, mounted read-only, for a machine you do not trust.",
+        ),
+        R::Normal => (
+            "your data",
+            "Your real files, settings and installed packages. This is the passphrase \
+             you use day to day.",
+        ),
+        // The one genuine decoy is the container created for that purpose, which no
+        // operating system stores its persistence in.
+        R::Decoy if !holds_data => (
+            "decoy",
+            "A separate volume with plausible, unimportant content. Hand this \
+             passphrase over if you want to comply without destroying anything.",
+        ),
+        R::Decoy => (
+            "your data",
+            "Your real files for this operating system, in a container of its own. A \
+             passphrase surrendered for one container reveals nothing about the \
+             others.",
+        ),
+    }
+}
+
+impl App {
+    /// A new server state.
+    pub fn new(catalogue: Catalogue, scratch: PathBuf) -> Self {
+        Self {
+            catalogue,
+            probed: Mutex::new(HashMap::new()),
+            job: Job::new(),
+            scratch,
+        }
+    }
+
+    /// Probe a local image and remember the result.
+    ///
+    /// Remembered because this hashes the whole file — tens of seconds for a 5 GiB
+    /// image — and the UI re-plans every time a slider moves. The key includes size
+    /// and modification time, so replacing the file at the same path re-probes it
+    /// rather than silently reusing a stale digest.
+    pub fn probe(&self, path: &Path) -> Result<Probed, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} is not a file", path.display()));
+        }
+        let key = cache_key(path, &meta);
+        if let Some(hit) = self.probed.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            return Ok(hit);
+        }
+
+        let mut image = lode_iso::FileImage::open(path)
+            .map_err(|e| format!("{} is not readable as an image: {e}", path.display()))?;
+        let probe = lode_iso::probe(&mut image).map_err(|e| {
+            format!(
+                "{} does not look like a bootable ISO image: {e}",
+                path.display()
+            )
+        })?;
+        let sha256 = lode_iso::sha256_file(path)
+            .map_err(|e| format!("could not hash {}: {e}", path.display()))?;
+
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image.iso".to_string());
+        let out = Probed {
+            path: path.display().to_string(),
+            name,
+            bytes: meta.len(),
+            sha256,
+            recipe: probe.recipe,
+            volume_id: (!probe.volume_id.trim().is_empty()).then(|| probe.volume_id.clone()),
+            has_loopback_cfg: probe.has_loopback_cfg,
+        };
+        if let Ok(mut cache) = self.probed.lock() {
+            cache.insert(key, out.clone());
+        }
+        Ok(out)
+    }
+
+    /// A previously probed image, by the path the UI refers to it by.
+    fn probed_by_path(&self, path: &str) -> Option<Probed> {
+        let cache = self.probed.lock().ok()?;
+        cache.values().find(|p| p.path == path).cloned()
+    }
+
+    /// Turn the UI's selection list into the planner's.
+    fn resolve(&self, req: &PlanRequest) -> Result<Vec<Selection>, String> {
+        req.selections
+            .iter()
+            .map(|s| {
+                let source = match &s.source {
+                    SourceRef::Catalogue(id) => ImageSource::Catalogue(id.clone()),
+                    SourceRef::Local(path) => {
+                        let p = self.probed_by_path(path).ok_or_else(|| {
+                            format!("{path} has not been examined yet — add it again")
+                        })?;
+                        ImageSource::Local {
+                            name: p.name,
+                            bytes: p.bytes,
+                            sha256: p.sha256,
+                            recipe: p.recipe,
+                            volume_id: p.volume_id,
+                            has_loopback_cfg: p.has_loopback_cfg,
+                        }
+                    }
+                };
+                Ok(Selection {
+                    source,
+                    encryption: s.encryption,
+                    persistence_bytes: s.persistence_bytes,
+                })
+            })
+            .collect()
+    }
+
+    /// Plan an install without touching anything.
+    pub fn plan(&self, req: &PlanRequest) -> Result<PlanSummary, String> {
+        let (plan, device_bytes) = self.plan_inner(req)?;
+        Ok(summarise(&plan, device_bytes, req.vault_slots))
+    }
+
+    /// The recipe an install would use.
+    ///
+    /// Separate from [`App::plan`] because the install thread needs the recipe itself,
+    /// and re-planning rather than carrying one across the request boundary is what
+    /// keeps the container order the passphrases were matched against identical to the
+    /// order provisioning uses.
+    pub fn recipe_for(&self, req: &PlanRequest) -> Result<lode_manifest::Recipe, String> {
+        Ok(self.plan_inner(req)?.0.recipe)
+    }
+
+    fn plan_inner(&self, req: &PlanRequest) -> Result<(lode_catalog::InstallPlan, u64), String> {
+        let selections = self.resolve(req)?;
+        let device_bytes = if req.device_bytes > 0 {
+            req.device_bytes
+        } else {
+            crate::disks::current()
+                .into_iter()
+                .find(|d| d.path == req.device)
+                .map(|d| d.bytes)
+                .ok_or_else(|| {
+                    if req.device.is_empty() {
+                        "choose a disk first".to_string()
+                    } else {
+                        format!("{} is not attached any more", req.device)
+                    }
+                })?
+        };
+
+        let opts = InstallOptions {
+            name: req.name.clone(),
+            device_bytes,
+            shared_persistence_bytes: req.shared_persistence_bytes,
+            include_duress: req.include_duress,
+            decoy_bytes: req.decoy_bytes,
+            vault_slots: req.vault_slots,
+        };
+        let plan =
+            lode_catalog::plan(&self.catalogue, &selections, &opts).map_err(|e| e.to_string())?;
+        Ok((plan, device_bytes))
+    }
+}
+
+/// Render a plan in the shape the UI consumes.
+fn summarise(
+    plan: &lode_catalog::InstallPlan,
+    device_bytes: u64,
+    slots_available: usize,
+) -> PlanSummary {
+    PlanSummary {
+        downloads: plan
+            .downloads
+            .iter()
+            .map(|d| DownloadSummary {
+                url: d.url.clone(),
+                name: d.name.clone(),
+                bytes: d.bytes,
+                sha256: d.sha256.clone(),
+            })
+            .collect(),
+        image_bytes: plan.image_bytes,
+        persistence_bytes: plan.persistence_bytes,
+        required_bytes: plan.required_bytes(),
+        device_bytes,
+        container_for: plan
+            .container_for
+            .iter()
+            .map(|(image, container)| ImageContainer {
+                image: image.clone(),
+                container: container.clone(),
+            })
+            .collect(),
+        containers: plan
+            .recipe
+            .containers
+            .iter()
+            .map(|c| {
+                let holds_data = plan
+                    .container_for
+                    .iter()
+                    .any(|(_, container)| container.as_deref() == Some(c.name.as_str()));
+                let (role, explanation) = describe(c.role, holds_data);
+                ContainerSummary {
+                    name: c.name.clone(),
+                    bytes: c.bytes,
+                    slot: c.slot,
+                    role,
+                    explanation,
+                }
+            })
+            .collect(),
+        slots_used: plan.recipe.containers.len(),
+        slots_available,
+    }
+}
+
+/// Build the cache key for a probed file: path, size and modification time.
+fn cache_key(path: &Path, meta: &std::fs::Metadata) -> String {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}|{}|{mtime}", path.display(), meta.len())
+}
+
+/// Route a request.
+pub fn route(app: &Arc<App>, req: &Request) -> Response {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") => crate::assets::index(),
+        ("GET", path) if crate::assets::is_asset(path) => crate::assets::serve(path),
+
+        ("GET", "/api/catalogue") => json_or_500(&CatalogueResponse {
+            updated: app.catalogue.updated.clone(),
+            entries: app
+                .catalogue
+                .entries
+                .iter()
+                .map(|e| OsSummary {
+                    id: e.id.clone(),
+                    name: e.name.clone(),
+                    description: e.description.clone(),
+                    recipe: e.recipe,
+                    bytes: e.bytes,
+                    released: e.released.clone(),
+                    website: e.website.clone(),
+                })
+                .collect(),
+        }),
+        ("GET", "/api/disks") => json_or_500(&crate::disks::current()),
+
+        ("POST", "/api/probe") => match parse::<ProbeRequest>(&req.body) {
+            Ok(body) => match app.probe(Path::new(&body.path)) {
+                Ok(p) => json_or_500(&p),
+                Err(why) => Response::error(422, &why),
+            },
+            Err(why) => Response::error(400, &why),
+        },
+
+        ("POST", "/api/plan") => match parse::<PlanRequest>(&req.body) {
+            Ok(body) => match app.plan(&body) {
+                Ok(summary) => json_or_500(&summary),
+                Err(why) => Response::error(422, &why),
+            },
+            Err(why) => Response::error(400, &why),
+        },
+
+        ("POST", "/api/install") => match parse::<JobRequest>(&req.body) {
+            Ok(body) => match crate::job::start(app, body) {
+                Ok(()) => Response::json(200, br#"{"started":true}"#.to_vec()),
+                Err(why) => Response::error(409, &why),
+            },
+            Err(why) => Response::error(400, &why),
+        },
+
+        ("GET", "/api/progress") => Response::events(Box::new(app.job.progress.follow())),
+        ("GET", "/api/state") => json_or_500(&app.job.state()),
+
+        ("GET" | "POST", _) => Response::error(404, "no such endpoint"),
+        _ => Response::error(405, "method not allowed"),
+    }
+}
+
+/// What `/api/probe` takes.
+#[derive(Debug, serde::Deserialize)]
+struct ProbeRequest {
+    /// Path to an image on the running system.
+    path: String,
+}
+
+/// Parse a JSON body, turning serde's message into something a person can read.
+fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(body).map_err(|e| format!("could not read the request: {e}"))
+}
+
+/// Serialise a response, or report the failure rather than panicking.
+fn json_or_500<T: serde::Serialize>(value: &T) -> Response {
+    match serde_json::to_vec(value) {
+        Ok(bytes) => Response::json(200, bytes),
+        Err(e) => Response::error(500, &format!("could not build the response: {e}")),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod tests {
+    use super::*;
+
+    fn catalogue() -> Catalogue {
+        Catalogue {
+            format_version: lode_catalog::CATALOGUE_FORMAT_VERSION,
+            updated: "2026-10-04".into(),
+            signature: None,
+            entries: vec![lode_catalog::OsEntry {
+                id: "fedora".into(),
+                name: "Fedora Workstation".into(),
+                description: "d".into(),
+                recipe: BootRecipe::Dracut,
+                url: "https://example.invalid/fedora.iso".into(),
+                bytes: 2 * 1024 * 1024 * 1024,
+                sha256: "a".repeat(64),
+                volume_id: Some("FEDORA".into()),
+                has_loopback_cfg: false,
+                website: None,
+                released: None,
+            }],
+        }
+    }
+
+    fn app() -> Arc<App> {
+        Arc::new(App::new(
+            catalogue(),
+            std::env::temp_dir().join("lode-installer-api-test"),
+        ))
+    }
+
+    fn base() -> PlanRequest {
+        PlanRequest {
+            device: String::new(),
+            name: "test".into(),
+            selections: vec![SelectionRef {
+                source: SourceRef::Catalogue("fedora".into()),
+                encryption: Encryption::PerOs,
+                persistence_bytes: 8 * 1024 * 1024 * 1024,
+            }],
+            shared_persistence_bytes: 0,
+            include_duress: true,
+            decoy_bytes: 2 * 1024 * 1024 * 1024,
+            vault_slots: 8,
+            device_bytes: 128 * 1024 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn a_plan_lists_every_container_that_needs_a_passphrase() {
+        // The UI builds its passphrase form from this list. If a container were
+        // missing, provisioning would reject the install at the last moment with
+        // "missing passphrase", after the user had already confirmed the wipe.
+        let summary = app().plan(&base()).unwrap();
+        let names: Vec<&str> = summary.containers.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"decoy"), "{names:?}");
+        assert!(names.contains(&"duress"), "{names:?}");
+        assert_eq!(summary.slots_used, summary.containers.len());
+    }
+
+    #[test]
+    fn a_data_container_is_never_labelled_a_decoy() {
+        // The recipe format lets only one container hold the Normal role, so the
+        // planner marks later data containers Decoy to satisfy it. Showing one of
+        // those as "decoy", beside the words "hand this passphrase over", would
+        // invite someone to surrender the passphrase to their own files.
+        // Per-OS persistence for the one image, plus the decoy/duress pair: the
+        // planner marks the data container Normal and both others Decoy.
+        let summary = app().plan(&base()).unwrap();
+        for c in &summary.containers {
+            let holds_data = summary
+                .container_for
+                .iter()
+                .any(|m| m.container.as_deref() == Some(c.name.as_str()));
+            if holds_data {
+                assert_ne!(
+                    c.role, "decoy",
+                    "{} holds an operating system's data and must not be called a decoy",
+                    c.name
+                );
+                assert!(
+                    !c.explanation.contains("Hand this"),
+                    "{} holds real data but is described as bait: {}",
+                    c.name,
+                    c.explanation
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_real_decoy_is_still_labelled_a_decoy() {
+        // The container created for the purpose, which no OS stores data in.
+        let summary = app().plan(&base()).unwrap();
+        let decoy = summary
+            .containers
+            .iter()
+            .find(|c| c.name == "decoy")
+            .expect("a decoy container");
+        assert_eq!(decoy.role, "decoy");
+        assert!(
+            decoy.explanation.contains("Hand this"),
+            "{}",
+            decoy.explanation
+        );
+    }
+
+    #[test]
+    fn the_duress_container_is_labelled_with_what_it_destroys() {
+        // A duress passphrase field that does not say it erases the stick is a trap.
+        let summary = app().plan(&base()).unwrap();
+        let duress = summary
+            .containers
+            .iter()
+            .find(|c| c.role == "duress")
+            .expect("a duress container");
+        let text = duress.explanation.to_lowercase();
+        assert!(text.contains("erase"), "{text}");
+        assert!(text.contains("unrecoverable"), "{text}");
+    }
+
+    #[test]
+    fn a_device_too_small_is_reported_in_gib_not_as_a_generic_failure() {
+        let mut req = base();
+        req.device_bytes = 4 * 1024 * 1024 * 1024;
+        let err = app().plan(&req).unwrap_err();
+        assert!(err.contains("GiB"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_catalogue_id_names_the_id() {
+        let mut req = base();
+        req.selections[0].source = SourceRef::Catalogue("nope".into());
+        let err = app().plan(&req).unwrap_err();
+        assert!(err.contains("nope"), "{err}");
+    }
+
+    #[test]
+    fn a_local_image_that_was_never_probed_says_to_add_it_again() {
+        // Rather than hashing a multi-gigabyte file inside a plan call that the UI
+        // makes on every slider move.
+        let mut req = base();
+        req.selections[0].source = SourceRef::Local("/tmp/never-probed.iso".into());
+        let err = app().plan(&req).unwrap_err();
+        assert!(err.contains("never-probed.iso"), "{err}");
+    }
+
+    #[test]
+    fn selecting_nothing_says_so() {
+        let mut req = base();
+        req.selections.clear();
+        let err = app().plan(&req).unwrap_err();
+        assert!(err.contains("no operating systems selected"), "{err}");
+    }
+
+    #[test]
+    fn more_containers_than_slots_is_rejected_with_the_numbers() {
+        let mut req = base();
+        req.vault_slots = 2;
+        let err = app().plan(&req).unwrap_err();
+        assert!(err.contains("vault slots"), "{err}");
+    }
+
+    #[test]
+    fn probing_something_that_is_not_an_image_names_the_file() {
+        let dir = std::env::temp_dir().join("lode-installer-probe-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("not-an-iso.bin");
+        std::fs::write(&path, b"this is not an ISO").unwrap();
+        let err = app().probe(&path).unwrap_err();
+        assert!(err.contains("not-an-iso.bin"), "{err}");
+    }
+
+    #[test]
+    fn probing_a_directory_is_refused() {
+        let err = app().probe(Path::new("/tmp")).unwrap_err();
+        assert!(err.contains("not a file"), "{err}");
+    }
+
+    #[test]
+    fn the_ui_request_shape_deserialises_from_what_the_page_sends() {
+        // Pinned because the page and this struct are edited in different files and
+        // nothing else would catch a renamed field until someone clicked Install.
+        let body = br#"{
+            "device": "/dev/sdb",
+            "name": "my stick",
+            "selections": [
+                {"source": {"catalogue": "fedora"}, "encryption": "per-os",
+                 "persistenceBytes": 8589934592},
+                {"source": {"local": "/mnt/x.iso"}, "encryption": "none"}
+            ],
+            "sharedPersistenceBytes": 1073741824,
+            "includeDuress": true,
+            "decoyBytes": 2147483648,
+            "vaultSlots": 8,
+            "deviceBytes": 137438953472
+        }"#;
+        let req: PlanRequest = serde_json::from_slice(body).unwrap();
+        assert_eq!(req.device, "/dev/sdb");
+        assert_eq!(req.selections.len(), 2);
+        assert!(matches!(
+            req.selections[1].source,
+            SourceRef::Local(ref p) if p == "/mnt/x.iso"
+        ));
+        assert_eq!(req.selections[1].encryption, Encryption::None);
+        // Omitted persistenceBytes defaults rather than failing the whole parse.
+        assert_eq!(req.selections[1].persistence_bytes, 0);
+    }
+
+    #[test]
+    fn the_catalogue_endpoint_returns_entries_under_the_key_the_page_reads() {
+        // The catalogue's TOML schema keys its list "os"; the page reads "entries".
+        // Serialising lode_catalog::Catalogue straight out would therefore give the
+        // page an empty list and no error, which is exactly how it broke once.
+        let app = app();
+        let req = Request {
+            method: "GET".into(),
+            path: "/api/catalogue".into(),
+            ..Default::default()
+        };
+        let res = route(&app, &req);
+        assert_eq!(res.status, 200);
+        let crate::http::Body::Bytes(body) = res.body else {
+            panic!("expected a fixed body")
+        };
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let entries = json["entries"].as_array().expect("an entries array");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "fedora");
+        assert_eq!(entries[0]["recipe"], "dracut");
+        // The URL is of no use to the page and is not sent.
+        assert!(entries[0].get("url").is_none(), "{:?}", entries[0]);
+    }
+
+    #[test]
+    fn an_unknown_endpoint_is_a_404_not_a_panic() {
+        let app = app();
+        let req = Request {
+            method: "GET".into(),
+            path: "/api/nonsense".into(),
+            ..Default::default()
+        };
+        assert_eq!(route(&app, &req).status, 404);
+    }
+
+    #[test]
+    fn a_malformed_body_is_a_400_with_a_readable_message() {
+        let app = app();
+        let req = Request {
+            method: "POST".into(),
+            path: "/api/plan".into(),
+            body: b"{not json".to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(route(&app, &req).status, 400);
+    }
+}

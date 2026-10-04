@@ -1,0 +1,29 @@
+#!/bin/sh
+# Shown on the console when the graphical interface could not start.
+#
+# The point is that every instruction needed to finish the job by hand is on screen,
+# because the person reading it has no browser and may have no second machine.
+cat <<'MSG'
+
+  lodestone installer
+
+  The graphical interface could not start on this machine. Everything still works
+  from the command line, and the reason is in the journal:
+
+      journalctl -u lode-kiosk -u lode-installer --no-pager
+
+  The most common cause is a GPU with no kernel driver. To use the web interface
+  from another machine on the same network, forward the port over ssh rather than
+  exposing it -- the installer listens on loopback only, deliberately:
+
+      ssh -L 7865:127.0.0.1:7865 root@this-machine
+
+  To provision a stick from here instead:
+
+      lodestone init --device-bytes $((64 * 1024 ** 3)) --name mine > mine.toml
+      lodestone plan --recipe mine.toml
+      lodestone provision --recipe mine.toml --device /dev/sdX --yes
+
+  `lodestone --help` lists the rest. Press Alt+F2 for a login shell.
+
+MSG

@@ -1,0 +1,53 @@
+#!/bin/bash
+# dracut module-setup.sh for lodestone.
+#
+# Installed as /usr/lib/dracut/modules.d/91lodestone/module-setup.sh. Bash rather than
+# POSIX sh because dracut sources these with bash and provides bash-only helpers
+# (inst, inst_hook, inst_simple).
+#
+# Two things are installed: the askpass diversion that performs the duress check, and
+# a pre-mount hook. pre-mount is the correct stage and not an arbitrary choice --
+# dracut-pre-mount.service carries `After=...cryptsetup.target`, so by then a LUKS
+# unlock has happened and /dev/mapper/<name> exists. Running earlier means
+# dmsquash-live-root finds no overlay device and silently falls back to a RAM overlay,
+# because that mount failure is swallowed with `|| :`.
+
+# shellcheck disable=SC2317  # dracut sources this; functions are called by dracut.
+# shellcheck disable=SC2154  # moddir and hostonly are set by dracut before sourcing.
+
+check() {
+    # Never build into a host-only initramfs: this is for portable media by definition.
+    [[ $hostonly ]] && return 1
+    return 255
+}
+
+depends() {
+    echo "crypt dm"
+    return 0
+}
+
+install() {
+    inst_hook pre-mount 05 "$moddir/lodestone-pre-mount.sh"
+
+    # The duress check, at the point a passphrase is typed.
+    if [[ -x /usr/lib/lodestone/lode-unlock ]]; then
+        inst_simple /usr/lib/lodestone/lode-unlock /usr/lib/lodestone/lode-unlock
+    fi
+    if [[ -r /etc/lodestone/boot.conf ]]; then
+        inst_simple /etc/lodestone/boot.conf /etc/lodestone/boot.conf
+    fi
+
+    # Divert askpass if the distro ships one.
+    if [[ -x /lib/cryptsetup/askpass ]]; then
+        inst_simple /lib/cryptsetup/askpass /lib/cryptsetup/askpass.real
+        inst_simple "$moddir/lode-askpass" /lib/cryptsetup/askpass
+    fi
+
+    # stty, for suppressing echo without a termios call.
+    inst_multiple -o stty
+}
+
+installkernel() {
+    # Not hostonly: the modules must be present whatever machine this boots on.
+    hostonly='' instmods dm_crypt loop overlay
+}

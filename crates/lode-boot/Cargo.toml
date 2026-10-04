@@ -1,0 +1,16 @@
+[package]
+name = "lode-boot"
+description = "Generates an unpatched-GRUB boot menu that boots unmodified ISO images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+lode-manifest = { path = "../lode-manifest", version = "0.1.0" }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

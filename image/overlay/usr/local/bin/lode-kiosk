@@ -1,0 +1,49 @@
+#!/bin/sh
+# Start the installer's interface once the server is answering.
+#
+# cog draws straight onto a KMS device through its drm platform module: no X server,
+# no Wayland compositor. That keeps the graphical stack to a browser and Mesa, and it
+# is why this script has to wait for a DRM device to exist — udev may still be
+# settling when systemd reaches us.
+set -eu
+
+URL="http://127.0.0.1:7865/"
+
+# Wait for the server. It binds immediately, so this is short; the timeout exists so
+# a failure surfaces as the text fallback rather than a black screen.
+waited=0
+while [ "$waited" -lt 30 ]; do
+    if curl -sf -o /dev/null --max-time 2 "$URL"; then break; fi
+    sleep 1
+    waited=$((waited + 1))
+done
+if [ "$waited" -ge 30 ]; then
+    echo "lode-kiosk: the installer server never answered on $URL" >&2
+    exit 1
+fi
+
+# Wait for a display. On a machine whose GPU driver is slow to bind, cog started too
+# early fails outright instead of retrying.
+waited=0
+while [ "$waited" -lt 20 ]; do
+    if [ -e /dev/dri/card0 ] || [ -e /dev/dri/card1 ]; then break; fi
+    sleep 1
+    waited=$((waited + 1))
+done
+if [ ! -e /dev/dri/card0 ] && [ ! -e /dev/dri/card1 ]; then
+    echo "lode-kiosk: no DRM device appeared; this machine's GPU has no kernel driver" >&2
+    exit 1
+fi
+
+# WebKit's accelerated compositing wants a GL context per layer, which llvmpipe makes
+# slow and some drivers refuse outright. The installer is text, forms and a log, so
+# nothing is lost by turning it off and it starts reliably everywhere.
+export WEBKIT_DISABLE_COMPOSITING_MODE=1
+export COG_PLATFORM_DRM_CURSOR=1
+# Keep WebKit's caches on the tmpfs rather than attempting to write to the read-only
+# squashfs, which it reports as an unhelpful startup failure.
+export XDG_CACHE_HOME=/run/lode-kiosk/cache
+export XDG_RUNTIME_DIR=/run/lode-kiosk
+mkdir -p "$XDG_CACHE_HOME"
+
+exec cog --platform=drm "$URL"

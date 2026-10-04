@@ -1,0 +1,203 @@
+# Installing
+
+Two ways to make a stick: the graphical installer, which is a small bootable image you
+run on any machine, or the `lodestone` command-line tool on a Linux system you already
+have.
+
+Both do the same thing and share the same code. The installer exists because the
+command-line tool needs about a dozen Linux-only tools present and working, and the
+image is a guaranteed place where they all are.
+
+## Before anything else
+
+**Read [THREAT-MODEL.md](THREAT-MODEL.md).** It says what this protects against and
+what it does not, and several of the limits come from how USB flash storage works
+rather than from any choice made here. If you intend to rely on the duress passphrase,
+[DURESS.md](DURESS.md) is not optional reading either: in some jurisdictions triggering
+it is itself an offence.
+
+**You need two sticks.** One to run the installer from, one to install onto. The
+installer refuses to target the disk it booted from, so trying to use a single stick
+just produces a list with nothing selectable in it.
+
+## The graphical installer
+
+### 1. Build the image
+
+No prebuilt image is published yet, so build it. You need a Linux machine with about
+9 GiB free:
+
+```sh
+sudo apt-get install mmdebstrap squashfs-tools xorriso grub-common \
+                     grub-efi-amd64-bin dosfstools mtools gpg curl
+git clone https://github.com/triplepdude/multi-boot
+cd multi-boot
+sudo ./image/build.sh
+```
+
+That produces `out/lodestone-installer.iso`, around a gigabyte, alongside a
+`.packages` file listing every package in it and a `.sha256`. The build prints the
+non-free firmware it included — see [the image's own README](../image/README.md) for
+why there is any, and how to leave it out.
+
+### 2. Write it to a stick
+
+```sh
+sudo dd if=out/lodestone-installer.iso of=/dev/sdX bs=4M status=progress conv=fsync
+```
+
+Or open the `.iso` with [balenaEtcher](https://etcher.balena.io/), which is friendlier
+about picking the wrong device.
+
+Check `lsblk` first. `dd` will write to whatever you name without asking.
+
+### 3. Boot it
+
+Plug it in, and pick it from the firmware's boot menu — usually F12, F11, Esc or F2 at
+power-on, varying by manufacturer.
+
+**Secure Boot has to be off.** The bootloader in this image is unsigned, and the
+project will not ship the kind of signed shim that makes an unsigned loader boot
+anyway; the reasoning is in [BOOT-CHAIN.md](BOOT-CHAIN.md#secure-boot-what-we-will-not-do).
+Turn it off in firmware setup, or sign the image with your own key.
+
+The menu offers four entries:
+
+| entry | when to use it |
+|---|---|
+| **Install with lodestone** | normally |
+| **copy to RAM first** | to free the USB port; needs as much RAM as the image is large |
+| **no graphics** | the screen stayed black, or the machine's GPU has no driver |
+| **Boot from the first hard disk** | you got here by accident |
+
+### 4. Use it
+
+The installer appears on its own. It goes through six steps — disk, systems,
+encryption, passphrases, review, install — and nothing is written until you type the
+device path into the confirmation box on the review step.
+
+**On networking.** The sidebar says whether the machine has a route. If it does not,
+and you need one, press Alt+F2 for a root shell and use `nmtui` to join a WiFi
+network, then switch back with Alt+F1. A missing network is not a dead end: the
+"use an image you already have" box takes a path to an ISO on any disk the machine can
+read, which is also how you install something not in the catalogue.
+
+**On the catalogue.** The images on offer are pinned to exact versions, each with the
+SHA-256 its publisher recorded. That means the list goes stale: when a distribution
+makes a point release, the URL starts returning a different file and the download is
+rejected. That is the intended behaviour, not a bug — the digest is the only thing
+standing between a hostile mirror and a booted image. Use your own ISO, or pass a
+newer catalogue with `lode-installer --catalogue mine.toml`.
+
+**On passphrases.** One per container, and they must all differ. Unlocking tries every
+vault slot and takes the first that opens, so two containers sharing a passphrase
+means one silently opens the other's volume — which would make a duress passphrase
+open the real data. The installer refuses it, and so does the command-line tool.
+
+**Write down the vault salt.** It is printed in the log during the install. It is not
+secret, but it is required: without it the vault cannot be probed at all, and the
+stick is unopenable.
+
+### If the interface does not appear
+
+The console prints what to do, including the `journalctl` line for the actual error.
+The usual cause is a GPU with no kernel driver; boot the "no graphics" entry, which
+leaves the installer running and reachable over an SSH port-forward, or provision from
+the command line as below.
+
+## The command-line tool
+
+For a Linux machine that already has the tooling. Nothing here needs a USB stick to try
+— the whole thing works against a file.
+
+```sh
+cargo build --release
+L=./target/release/lodestone
+```
+
+You need, on `PATH`: `cryptsetup`, `sgdisk`, `losetup`, `mkfs.vfat`, `mkfs.exfat`,
+`blkid`, `partprobe`, `udevadm`, `grub-mkimage`, `mmd` and `mcopy`. On Debian or
+Ubuntu:
+
+```sh
+sudo apt-get install cryptsetup-bin gdisk dosfstools exfatprogs mtools \
+                     grub-common grub-efi-amd64-bin util-linux
+```
+
+### Look before you write
+
+```sh
+# A starter recipe. It is PRIVATE: it records which slot holds which container and
+# what each passphrase is for, which is exactly what the vault hides.
+$L init --device-bytes $((64 * 1024 ** 3)) --name mine > mine.toml
+
+# What it would do, without touching anything.
+$L plan --recipe mine.toml
+
+# Probe an image: family, volume id, whether it ships its own loopback.cfg, SHA-256.
+$L catalog-add --recipe mine.toml --iso ~/Downloads/fedora.iso
+
+# The boot menu that produces.
+$L boot-menu --recipe mine.toml --payload-uuid 1A2B-3C4D
+```
+
+### Write it
+
+```sh
+# --dry-run prints the exact commands the live path would run. Same code, side
+# effects off.
+sudo $L provision --recipe mine.toml --device /dev/sdX --dry-run
+
+# For real. --yes is required; without it this refuses rather than prompting,
+# because a prompt in a script is a prompt someone pipes `yes` into.
+sudo $L provision --recipe mine.toml --device /dev/sdX --yes
+```
+
+Provisioning asks for one passphrase per container, in recipe order. To script it, put
+them in a file one per line and pass `--passphrase-file`; it requires exactly as many
+lines as there are containers and refuses duplicates.
+
+Copying images onto the payload partition is still a manual step here — mount the exFAT
+partition and copy them into `/isos/` — because the command-line tool writes the stick
+without mounting anything. The graphical installer does it for you.
+
+### Open it again
+
+```sh
+# What is on a stick, from the stick itself.
+sudo $L status --device /dev/sdX
+
+# Unlock. Prints the same thing whatever role the passphrase has, deliberately: see
+# DURESS.md.
+sudo $L unlock --device /dev/sdX
+```
+
+## Booting the finished stick
+
+Same as above: firmware boot menu, Secure Boot off. The generated menu lists each
+image, and an entry for unlocking persistence.
+
+Which images boot and by what mechanism is in [BOOT-CHAIN.md](BOOT-CHAIN.md). In
+short, four initramfs families work without any modification to the image:
+
+| family | distributions |
+|---|---|
+| dracut | Fedora, RHEL, openSUSE and relatives |
+| casper | Ubuntu and derivatives |
+| live-boot | Debian |
+| archiso | Arch |
+
+An image from outside those is still copied onto the stick and still listed, but
+labelled as unrecognised rather than guessed at.
+
+## Checking what you have
+
+```sh
+cargo test --workspace                                  # the whole suite
+sudo ./tests/duress_e2e.sh                              # the duress chain, real device
+sudo ./tests/qemu_boot.sh                               # boots a stick under UEFI firmware
+sudo ./tests/image_boot.sh                              # boots the installer image
+```
+
+The tests that need root use loop devices, not your disks. [OPENNESS.md](OPENNESS.md)
+describes what is checked mechanically and what is still only written down.

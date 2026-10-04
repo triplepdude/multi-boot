@@ -1,0 +1,409 @@
+//! Finding the stick and talking to the kernel, from inside an initramfs.
+//!
+//! The awkward part is locating the persistence partition. It has no filesystem, so it
+//! has no UUID and nothing to search for. What it does have is a fixed position on the
+//! same disk as the payload partition, which *does* have a UUID — so the route is:
+//! resolve `/dev/disk/by-uuid/<payload>`, walk up to the whole disk, then take the
+//! persistence partition by number.
+//!
+//! That indirection is what makes the stick portable. A recorded device path would be
+//! `/dev/sdb3` on one machine and `/dev/sdd3` on the next.
+
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use lode_vault::DataExtent;
+
+/// Things that can go wrong down here.
+#[derive(Debug)]
+pub enum DeviceError {
+    /// The payload partition was not found by UUID.
+    PayloadNotFound(String),
+    /// The whole disk could not be derived from a partition path.
+    NoParentDisk(String),
+    /// The derived persistence partition does not exist.
+    PersistenceNotFound(PathBuf),
+    /// An IO error.
+    Io {
+        /// What we were doing.
+        what: String,
+        /// The error.
+        source: std::io::Error,
+    },
+    /// `cryptsetup` is not available in this initramfs.
+    NoCryptsetup,
+    /// An external command failed.
+    Command {
+        /// Program name.
+        program: String,
+        /// Captured stderr.
+        stderr: String,
+    },
+}
+
+impl std::fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeviceError::PayloadNotFound(u) => write!(
+                f,
+                "no payload partition with filesystem UUID {u}. The stick may not be \
+                 plugged in, or its filesystem may be damaged."
+            ),
+            DeviceError::NoParentDisk(p) => {
+                write!(f, "could not work out which disk {p} belongs to")
+            }
+            DeviceError::PersistenceNotFound(p) => {
+                write!(
+                    f,
+                    "the persistence partition {} does not exist",
+                    p.display()
+                )
+            }
+            DeviceError::Io { what, source } => write!(f, "{what}: {source}"),
+            DeviceError::NoCryptsetup => write!(
+                f,
+                "cryptsetup is not available in this initramfs, so the container cannot \
+                 be mapped here. Probing the vault and the duress action do not need \
+                 it; mapping does, because it means talking to dm-crypt."
+            ),
+            DeviceError::Command { program, stderr } => {
+                write!(f, "{program} failed: {}", stderr.trim())
+            }
+        }
+    }
+}
+
+/// Strip a partition suffix to get the whole disk.
+///
+/// `/dev/sdb3` → `/dev/sdb`, `/dev/nvme0n1p3` → `/dev/nvme0n1`, `/dev/mmcblk0p3` →
+/// `/dev/mmcblk0`. The rule is the kernel's: a `p` separates the partition number when
+/// the device name already ends in a digit.
+pub fn parent_disk(partition: &Path) -> Option<PathBuf> {
+    let s = partition.to_str()?;
+    let trimmed = s.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed == s {
+        // No trailing digits: not a partition path.
+        return None;
+    }
+    let base = trimmed.strip_suffix('p').filter(|b| {
+        // Only treat `p` as a separator when what precedes it ends in a digit, so
+        // /dev/sdp3 is not mangled into /dev/sd.
+        b.chars().last().is_some_and(|c| c.is_ascii_digit())
+    });
+    Some(PathBuf::from(base.unwrap_or(trimmed)))
+}
+
+/// Build the device path of partition `number` on `disk`.
+pub fn partition_path(disk: &Path, number: u32) -> PathBuf {
+    let s = disk.to_string_lossy();
+    if s.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+        PathBuf::from(format!("{s}p{number}"))
+    } else {
+        PathBuf::from(format!("{s}{number}"))
+    }
+}
+
+/// Locate the persistence partition via the payload partition's filesystem UUID.
+pub fn find_persistence(
+    payload_uuid: &str,
+    persistence_partition: u32,
+) -> Result<PathBuf, DeviceError> {
+    let by_uuid = PathBuf::from(format!("/dev/disk/by-uuid/{payload_uuid}"));
+    let payload = std::fs::canonicalize(&by_uuid)
+        .map_err(|_| DeviceError::PayloadNotFound(payload_uuid.to_string()))?;
+    let disk = parent_disk(&payload)
+        .ok_or_else(|| DeviceError::NoParentDisk(payload.display().to_string()))?;
+    let persistence = partition_path(&disk, persistence_partition);
+    if !persistence.exists() {
+        return Err(DeviceError::PersistenceNotFound(persistence));
+    }
+    Ok(persistence)
+}
+
+/// Read `len` bytes from `offset`.
+pub fn read_at(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, DeviceError> {
+    let mut f = std::fs::File::open(path).map_err(|source| DeviceError::Io {
+        what: format!("opening {}", path.display()),
+        source,
+    })?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|source| DeviceError::Io {
+            what: format!("seeking in {}", path.display()),
+            source,
+        })?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).map_err(|source| DeviceError::Io {
+        what: format!("reading {} bytes from {}", len, path.display()),
+        source,
+    })?;
+    Ok(buf)
+}
+
+/// Write `data` at `offset` and flush it to the device.
+pub fn write_at(path: &Path, offset: u64, data: &[u8]) -> Result<(), DeviceError> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|source| DeviceError::Io {
+            what: format!("opening {} for writing", path.display()),
+            source,
+        })?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|source| DeviceError::Io {
+            what: format!("seeking in {}", path.display()),
+            source,
+        })?;
+    f.write_all(data).map_err(|source| DeviceError::Io {
+        what: format!("writing to {}", path.display()),
+        source,
+    })?;
+    f.sync_all().map_err(|source| DeviceError::Io {
+        what: format!("flushing {}", path.display()),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Find a program on `PATH`, plus the directories an initramfs actually uses.
+fn which(program: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    // An initramfs often has a minimal or absent PATH.
+    for extra in ["/sbin", "/usr/sbin", "/bin", "/usr/bin"] {
+        dirs.push(PathBuf::from(extra));
+    }
+    dirs.into_iter()
+        .map(|d| d.join(program))
+        .find(|c| c.is_file())
+}
+
+/// Map the container at `extent` using the recovered `header`.
+///
+/// The header has to exist as a file because `cryptsetup --header` takes a path, so it
+/// is written to a RAM-backed directory, 0600, and removed afterwards. The container is
+/// bounded by a loop device rather than by `cryptsetup`, because `luksFormat` accepts
+/// neither `--size` nor `--device-size`, so a detached header's data segment is always
+/// "whole device" and an unbounded mapping would reach into the next container.
+pub fn open_container(
+    persistence: &Path,
+    extent: &DataExtent,
+    header: &[u8],
+    mapper: &str,
+    passphrase: &[u8],
+    read_only: bool,
+) -> Result<(), DeviceError> {
+    let cryptsetup = which("cryptsetup").ok_or(DeviceError::NoCryptsetup)?;
+    let losetup = which("losetup").ok_or(DeviceError::Command {
+        program: "losetup".into(),
+        stderr: "not found in this initramfs".into(),
+    })?;
+
+    // Somewhere RAM-backed for the header. /run exists in every initramfs that has
+    // got as far as asking for a passphrase.
+    let dir = ["/run", "/dev/shm", "/tmp"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|d| d.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let header_path = dir.join(format!(".lode-{mapper}.hdr"));
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&header_path).map_err(|source| DeviceError::Io {
+            what: format!("creating {}", header_path.display()),
+            source,
+        })?;
+        f.write_all(header).map_err(|source| DeviceError::Io {
+            what: "writing the recovered header".into(),
+            source,
+        })?;
+        f.sync_all().map_err(|source| DeviceError::Io {
+            what: "flushing the recovered header".into(),
+            source,
+        })?;
+    }
+
+    // Scrub and remove the header file whatever happens next.
+    let cleanup = |path: &Path, len: usize| {
+        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+            let _ = f.write_all(&vec![0u8; len]);
+            let _ = f.sync_all();
+        }
+        let _ = std::fs::remove_file(path);
+    };
+
+    let mut loop_cmd = std::process::Command::new(&losetup);
+    loop_cmd
+        .args(["--find", "--show", "--offset"])
+        .arg(extent.offset.to_string())
+        .arg("--sizelimit")
+        .arg(extent.length.to_string());
+    if read_only {
+        loop_cmd.arg("--read-only");
+    }
+    let loop_out = loop_cmd
+        .arg(persistence)
+        .output()
+        .map_err(|source| DeviceError::Io {
+            what: "running losetup".into(),
+            source,
+        })?;
+    if !loop_out.status.success() {
+        cleanup(&header_path, header.len());
+        return Err(DeviceError::Command {
+            program: "losetup".into(),
+            stderr: String::from_utf8_lossy(&loop_out.stderr).into_owned(),
+        });
+    }
+    let loop_dev = String::from_utf8_lossy(&loop_out.stdout).trim().to_string();
+
+    let mut cs = std::process::Command::new(&cryptsetup);
+    cs.arg("open")
+        .arg("--header")
+        .arg(&header_path)
+        .arg(&loop_dev)
+        .arg(mapper);
+    if read_only {
+        cs.arg("--read-only");
+    }
+    cs.arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+
+    let mut child = cs.spawn().map_err(|source| DeviceError::Io {
+        what: "running cryptsetup".into(),
+        source,
+    })?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        // On stdin, never argv.
+        let _ = stdin.write_all(passphrase);
+    }
+    let out = child.wait_with_output().map_err(|source| DeviceError::Io {
+        what: "waiting for cryptsetup".into(),
+        source,
+    })?;
+
+    cleanup(&header_path, header.len());
+
+    if !out.status.success() {
+        let _ = std::process::Command::new(&losetup)
+            .arg("--detach")
+            .arg(&loop_dev)
+            .status();
+        return Err(DeviceError::Command {
+            program: "cryptsetup".into(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_disk_follows_the_kernel_convention() {
+        assert_eq!(
+            parent_disk(Path::new("/dev/sdb3")),
+            Some(PathBuf::from("/dev/sdb"))
+        );
+        assert_eq!(
+            parent_disk(Path::new("/dev/sdb12")),
+            Some(PathBuf::from("/dev/sdb"))
+        );
+        assert_eq!(
+            parent_disk(Path::new("/dev/nvme0n1p3")),
+            Some(PathBuf::from("/dev/nvme0n1"))
+        );
+        assert_eq!(
+            parent_disk(Path::new("/dev/mmcblk0p1")),
+            Some(PathBuf::from("/dev/mmcblk0"))
+        );
+        assert_eq!(
+            parent_disk(Path::new("/dev/loop0p2")),
+            Some(PathBuf::from("/dev/loop0"))
+        );
+        // Not a partition.
+        assert_eq!(parent_disk(Path::new("/dev/sdb")), None);
+    }
+
+    #[test]
+    fn a_disk_whose_name_ends_in_p_is_not_mangled() {
+        // /dev/sdp3 must become /dev/sdp, not /dev/sd. Stripping a trailing `p`
+        // unconditionally would corrupt it.
+        assert_eq!(
+            parent_disk(Path::new("/dev/sdp3")),
+            Some(PathBuf::from("/dev/sdp"))
+        );
+    }
+
+    #[test]
+    fn partition_path_is_the_inverse_of_parent_disk() {
+        for (disk, number, expected) in [
+            ("/dev/sdb", 3u32, "/dev/sdb3"),
+            ("/dev/nvme0n1", 3, "/dev/nvme0n1p3"),
+            ("/dev/mmcblk0", 1, "/dev/mmcblk0p1"),
+            ("/dev/loop0", 2, "/dev/loop0p2"),
+        ] {
+            let p = partition_path(Path::new(disk), number);
+            assert_eq!(p, PathBuf::from(expected));
+            assert_eq!(
+                parent_disk(&p),
+                Some(PathBuf::from(disk)),
+                "round trip failed for {disk}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_payload_uuid_says_the_stick_may_not_be_plugged_in() {
+        let err = find_persistence("NOPE-NOPE", 3).expect_err("should fail");
+        assert!(matches!(err, DeviceError::PayloadNotFound(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("NOPE-NOPE"), "{msg}");
+        assert!(
+            msg.contains("plugged in"),
+            "the message should be actionable: {msg}"
+        );
+    }
+
+    #[test]
+    fn the_no_cryptsetup_message_explains_what_still_works() {
+        // This is the case on Fedora's live initrd, so the message has to be useful
+        // rather than just an error.
+        let msg = DeviceError::NoCryptsetup.to_string();
+        assert!(msg.contains("duress"), "{msg}");
+        assert!(msg.contains("dm-crypt"), "{msg}");
+    }
+
+    #[test]
+    fn read_and_write_round_trip_on_a_file() {
+        let p = std::env::temp_dir().join("lode-unlock-device-test");
+        let f = std::fs::File::create(&p).expect("create");
+        f.set_len(8192).expect("size");
+        drop(f);
+        write_at(&p, 1024, b"sealed").expect("write");
+        assert_eq!(read_at(&p, 1024, 6).expect("read"), b"sealed");
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn which_finds_a_program_that_exists() {
+        assert!(which("sh").is_some(), "sh should be findable");
+        assert!(which("definitely-not-a-real-program-xyz").is_none());
+    }
+}

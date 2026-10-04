@@ -1,0 +1,50 @@
+# cargo-deny: the mechanical half of the dependency policy.
+#
+# docs/OPENNESS.md explains the reasoning. The controls that carry the most weight are
+# here: a small dependency count, a locked Cargo.lock, no prebuilt binaries in the
+# tree, and permissive licences only.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+
+[licenses]
+version = 2
+# Permissive only. Anything copyleft in a tool that must be redistributable on a USB
+# stick alongside other people's images is a question we would rather not have to
+# answer, and every dependency here is already Apache-2.0 or MIT.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+# Keep licences in the allow-list that nothing currently uses: they are the ones we
+# would accept, and a future dependency should not have to amend policy to be added.
+unused-allowed-license = "allow"
+
+[bans]
+# More than one version of a crate in the graph usually means a dependency is stale.
+# For a security-relevant tool it also means two copies of code to audit.
+multiple-versions = "warn"
+wildcards = "deny"
+# Nothing may pull in a crate that compiles or links a prebuilt blob.
+deny = [
+    { crate = "openssl-sys", reason = "links the system OpenSSL; this project uses RustCrypto so a dependency on it means something unintended crept in" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# crates.io only. A git dependency is not reproducible without pinning and is not
+# auditable by version, so neither is allowed.
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

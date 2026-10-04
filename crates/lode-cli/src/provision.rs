@@ -1,0 +1,946 @@
+//! Provisioning a stick from a recipe.
+//!
+//! The order of operations here is load-bearing, so it is written down once:
+//!
+//! 1. Plan and validate. Nothing is touched until the whole plan is known good.
+//! 2. Write the partition table and create the ESP and payload filesystems.
+//! 3. Fill the **entire** persistence partition with CSPRNG output. This is the slow
+//!    step and it is not optional — see `lode_layout`'s module docs.
+//! 4. For each container: attach a bounded loop device over its extent, format a LUKS2
+//!    container with a detached header into RAM, then seal that header into its vault
+//!    slot together with its role and extent.
+//! 5. Write the vault over the start of the persistence partition.
+//! 6. Write the public manifest.
+//!
+//! Step 3 must precede step 5 or the fill would erase the vault. Step 3 must also
+//! precede step 4 in the sense that matters: a LUKS2 container with a detached header
+//! writes *nothing* to its data device at format time, so the container's ciphertext
+//! region stays exactly as the fill left it — uniformly random, and indistinguishable
+//! from the slack around it. That is the property the whole design depends on, and it
+//! comes for free only if the fill happens first.
+
+use std::path::{Path, PathBuf};
+
+use lode_layout::{Filesystem, Layout};
+use lode_manifest::{Recipe, RoleSpec};
+use lode_sys::{Runner, Sys};
+use lode_vault::{DataExtent, Keying, Role, Unlocker};
+use zeroize::Zeroizing;
+
+/// Why provisioning stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum ProvisionError {
+    /// The recipe was rejected.
+    #[error("recipe: {0}")]
+    Manifest(#[from] lode_manifest::ManifestError),
+    /// The layout could not be planned.
+    #[error("layout: {0}")]
+    Layout(#[from] lode_layout::LayoutError),
+    /// A command failed.
+    #[error(transparent)]
+    Sys(#[from] lode_sys::SysError),
+    /// A vault operation failed.
+    #[error("vault: {0}")]
+    Vault(#[from] lode_vault::VaultError),
+    /// Raw device access failed.
+    #[error(transparent)]
+    Device(#[from] crate::device::DeviceError),
+    /// Scratch space for a transient header was unavailable.
+    #[error("could not prepare scratch space for a header: {0}")]
+    Scratch(std::io::Error),
+    /// The device is smaller than the recipe assumes.
+    #[error("recipe is for a {recipe}-byte device but {path} is {actual} bytes")]
+    DeviceSizeMismatch {
+        /// Size the recipe was written for.
+        recipe: u64,
+        /// Actual device size.
+        actual: u64,
+        /// Device path.
+        path: String,
+    },
+    /// A container in the recipe has no passphrase supplied.
+    #[error("no passphrase supplied for container '{0}'")]
+    MissingPassphrase(String),
+    /// Installing the boot chain failed.
+    #[error("boot chain: {0}")]
+    Boot(String),
+    /// The partition device nodes never appeared.
+    #[error(
+        "the partition table was written to {device} but {missing:?} did not appear within \
+         {seconds}s.\n  \
+         Try `partprobe {device}`, or unplug and replug the device."
+    )]
+    PartitionNodesMissing {
+        /// Device path.
+        device: String,
+        /// Nodes still absent.
+        missing: Vec<String>,
+        /// How long we waited.
+        seconds: u64,
+    },
+}
+
+/// A passphrase for one container, supplied by the caller.
+pub struct ContainerSecret {
+    /// Which container, by name.
+    pub name: String,
+    /// Its passphrase. Used for both the vault wrapping layer and the LUKS2 keyslot.
+    ///
+    /// One passphrase, two independent KDFs over different salts. Reusing it is safe
+    /// and is what makes a single prompt unlock a container; deriving the LUKS2
+    /// passphrase from the vault key instead would mean losing the vault locks you out
+    /// even when you know the passphrase.
+    pub passphrase: Zeroizing<Vec<u8>>,
+}
+
+/// Argon2id cost for the LUKS2 keyslots themselves.
+///
+/// Distinct from the vault's wrapping KDF: this one is evaluated once, after a slot has
+/// been identified, and is the parameter that actually resists offline brute force on
+/// the volume key. It can therefore be far more expensive than the vault's.
+///
+/// The ceiling is not taste, it is a hard failure mode. Argon2's memory cost is stored
+/// per keyslot and is **required** at unlock time: if the opening machine cannot
+/// allocate it, `cryptsetup` does not fall back or run slower, it refuses outright with
+///
+/// ```text
+/// Not enough available memory to open a keyslot.
+/// ```
+///
+/// That was confirmed by formatting a keyslot at 2 GiB and then opening it under
+/// `ulimit -v 524288`: the unlock failed rather than merely taking longer. For a stick
+/// whose entire purpose is to boot on whatever machine is in front of you — including a
+/// 2 GiB netbook running a live ISO, where the squashfs and tmpfs have already taken
+/// their share — a high memory cost is a stick that will not open when you need it.
+///
+/// 256 MiB and 4 iterations is the deliberate middle: comfortably above cryptsetup's
+/// 32 KiB floor, far enough below a plausible worst-case machine to open there, and
+/// roughly 2^31 times the work of a single hash guess. `cryptsetup`'s own default is
+/// 1 GiB, chosen for a fixed internal disk, which is not this situation.
+///
+/// Parallelism is set explicitly rather than left to cryptsetup's benchmark. It is
+/// baked into the keyslot and reused at unlock regardless of the opening machine's core
+/// count, so pinning it keeps provisioning reproducible.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyslotCost {
+    /// Memory cost in KiB. See the type docs before raising this.
+    pub memory_kib: u32,
+    /// Iterations. cryptsetup enforces a minimum of 4 for argon2id.
+    pub iterations: u32,
+    /// Lanes, baked into the keyslot.
+    pub parallel: u32,
+}
+
+impl Default for KeyslotCost {
+    fn default() -> Self {
+        Self {
+            memory_kib: 256 * 1024,
+            iterations: 4,
+            parallel: 4,
+        }
+    }
+}
+
+impl KeyslotCost {
+    /// Peak memory an unlock will need, in bytes.
+    pub fn unlock_memory_bytes(&self) -> u64 {
+        u64::from(self.memory_kib) * 1024
+    }
+
+    /// Whether this cost is likely to open on a machine with `available_bytes` of
+    /// usable memory, leaving headroom for the rest of early boot.
+    ///
+    /// Deliberately conservative: the figure that matters is memory *available* to a
+    /// live environment, not memory installed.
+    pub fn plausible_on(&self, available_bytes: u64) -> bool {
+        self.unlock_memory_bytes().saturating_mul(2) <= available_bytes
+    }
+}
+
+/// Everything provisioning needs beyond the recipe.
+pub struct Options<'a> {
+    /// The whole-device path, e.g. `/dev/sdb`.
+    pub device: PathBuf,
+    /// Per-container passphrases.
+    pub secrets: Vec<ContainerSecret>,
+    /// LUKS2 keyslot cost.
+    pub keyslot_cost: KeyslotCost,
+    /// Where transient headers may live.
+    pub scratch: &'a crate::scratch::Scratch,
+    /// Called with a line of human-readable progress.
+    ///
+    /// Some lines also carry a machine-readable form, so a graphical caller can draw
+    /// a progress bar for the operations slow enough to need one. See
+    /// [`parse_progress`], which is the only place that format is defined.
+    pub progress: &'a mut dyn FnMut(&str),
+    /// Skip the random fill. Dishonest unless the caller explains itself; see
+    /// [`Options::fill_persistence`].
+    pub fill_persistence: bool,
+}
+
+/// Marks a progress line as machine-readable. See [`parse_progress`].
+pub const PROGRESS_PREFIX: &str = "\u{1}lode-progress ";
+
+/// Read a machine-readable progress line, if that is what this is.
+///
+/// Returns `(what, done, total)`. Anything else returns `None` and should be shown to
+/// the user as ordinary text.
+///
+/// # Why a line format rather than a second callback
+///
+/// A separate `FnMut(u64, u64)` in [`Options`] would be better typed, and would also
+/// mean every caller — the command-line tool, the installer, and six test harnesses —
+/// had to supply one in order for one of them to draw a bar. This keeps the single
+/// progress channel and gives the format one definition, in the same way `boot.conf`
+/// has exactly one definition in `lode_unlock::config` rather than one per reader.
+///
+/// The prefix is `U+0001`, which cannot appear in any message meant for a person, so
+/// a human-readable line can never be mistaken for a machine-readable one.
+pub fn parse_progress(line: &str) -> Option<(&str, u64, u64)> {
+    let rest = line.strip_prefix(PROGRESS_PREFIX)?;
+    let mut parts = rest.split(' ');
+    let what = parts.next()?;
+    let done = parts.next()?.parse().ok()?;
+    let total = parts.next()?.parse().ok()?;
+    // A trailing field would mean the format changed under a reader that does not
+    // know about it, which is worth refusing rather than half-interpreting.
+    if parts.next().is_some() || what.is_empty() {
+        return None;
+    }
+    Some((what, done, total))
+}
+
+/// Derive the device path of partition `number` on `device`.
+///
+/// `/dev/sdb` → `/dev/sdb1`, but `/dev/nvme0n1` → `/dev/nvme0n1p1` and `/dev/loop0`
+/// → `/dev/loop0p1`. The rule is the kernel's: insert `p` when the device name already
+/// ends in a digit, or the partition number would run into it.
+pub fn partition_path(device: &Path, number: u32) -> PathBuf {
+    let s = device.as_os_str().to_string_lossy();
+    let ends_in_digit = s.chars().last().is_some_and(|c| c.is_ascii_digit());
+    if ends_in_digit {
+        PathBuf::from(format!("{s}p{number}"))
+    } else {
+        PathBuf::from(format!("{s}{number}"))
+    }
+}
+
+/// Wait for the partition device nodes to appear.
+///
+/// `partprobe` and `udevadm settle` are advisory and the nodes can lag behind them,
+/// so poll rather than sleep-and-hope. A timeout here reports which node is missing,
+/// because "mkfs: No such file or directory" three lines later does not.
+pub fn wait_for_partition_nodes(
+    device: &Path,
+    numbers: &[u32],
+    timeout: std::time::Duration,
+) -> Result<(), ProvisionError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let missing: Vec<PathBuf> = numbers
+            .iter()
+            .map(|n| partition_path(device, *n))
+            .filter(|p| !p.exists())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(ProvisionError::PartitionNodesMissing {
+                device: device.display().to_string(),
+                missing: missing.iter().map(|p| p.display().to_string()).collect(),
+                seconds: timeout.as_secs(),
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Directory on the payload partition that holds the images.
+pub const DEFAULT_ISO_DIR: &str = "/isos";
+
+/// What provisioning produced.
+#[derive(Debug)]
+pub struct Provisioned {
+    /// The layout that was written.
+    pub layout: Layout,
+    /// The public manifest, ready to be written to the payload partition.
+    pub public_manifest: String,
+    /// The vault bytes, as written.
+    pub vault: Vec<u8>,
+    /// Filesystem UUID of the payload partition, which the boot menu searches for.
+    pub payload_uuid: String,
+    /// The generated `grub.cfg`, as installed.
+    pub grub_cfg: String,
+}
+
+/// Provision a stick.
+///
+/// `recipe` must already carry a vault salt; the caller generates one if absent so
+/// that it can be recorded before anything destructive happens.
+pub fn run<R: Runner>(
+    sys: &mut Sys<R>,
+    recipe: &Recipe,
+    opts: &mut Options<'_>,
+) -> Result<Provisioned, ProvisionError> {
+    recipe.validate()?;
+    let layout = lode_layout::plan(&recipe.layout_request())?;
+    let salt = {
+        let hex = recipe
+            .vault_salt
+            .as_deref()
+            .ok_or(lode_manifest::ManifestError::MissingVaultSalt)?;
+        lode_manifest::parse_vault_salt(hex)?
+    };
+    let keying = Keying::new(&salt, recipe.kdf.into())?;
+
+    // Every container must have a passphrase before we touch the device.
+    for c in &recipe.containers {
+        if !opts.secrets.iter().any(|s| s.name == c.name) {
+            return Err(ProvisionError::MissingPassphrase(c.name.clone()));
+        }
+    }
+
+    // Refuse to proceed if the device is not the size the recipe was planned for.
+    // Partitioning a smaller device from a larger plan would silently truncate.
+    if sys.runner().is_live() {
+        let actual = crate::device::size_of(&opts.device)?;
+        if actual < recipe.layout.device_bytes {
+            return Err(ProvisionError::DeviceSizeMismatch {
+                recipe: recipe.layout.device_bytes,
+                actual,
+                path: opts.device.display().to_string(),
+            });
+        }
+    }
+
+    // sgdisk speaks in sectors, so find out how big one is on this device rather
+    // than assuming 512.
+    let sector_size = if sys.runner().is_live() {
+        crate::device::logical_sector_size(&opts.device)
+    } else {
+        512
+    };
+
+    (opts.progress)("writing a fresh GPT");
+    sys.wipe_partition_table(&opts.device)?;
+    for part in &layout.partitions {
+        (opts.progress)(&format!(
+            "creating partition {} ({})",
+            part.number, part.name
+        ));
+        sys.create_partition(&opts.device, part, sector_size)?;
+    }
+
+    // The kernel will not show /dev/sdb1 until it re-reads the table.
+    (opts.progress)("asking the kernel to re-read the partition table");
+    sys.reread_partition_table(&opts.device)?;
+    if sys.runner().is_live() {
+        let numbers: Vec<u32> = layout.partitions.iter().map(|p| p.number).collect();
+        wait_for_partition_nodes(&opts.device, &numbers, std::time::Duration::from_secs(10))?;
+    }
+
+    for part in &layout.partitions {
+        if part.filesystem == Filesystem::None {
+            continue;
+        }
+        let dev = partition_path(&opts.device, part.number);
+        let label = match part.filesystem {
+            Filesystem::Fat32 => "LODE-ESP",
+            Filesystem::ExFat => "LODE-DATA",
+            Filesystem::None => unreachable!("skipped above"),
+        };
+        (opts.progress)(&format!(
+            "creating {:?} on {}",
+            part.filesystem,
+            dev.display()
+        ));
+        sys.make_filesystem(&dev, part.filesystem, label)?;
+    }
+
+    let persistence = layout.persistence();
+    let persistence_dev = partition_path(&opts.device, persistence.number);
+
+    if opts.fill_persistence {
+        (opts.progress)(&format!(
+            "filling {} with random bytes ({:.1} GiB) -- this is the slow part",
+            persistence_dev.display(),
+            persistence.bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        ));
+        if sys.runner().is_live() {
+            // Two cadences. The human line is every 10% because a console log of 100
+            // near-identical lines is worse than one of 10; the machine line is every
+            // 1% because a progress bar that moves in tenths does not look like
+            // progress on an operation that takes most of an hour.
+            let mut last_pct = u64::MAX;
+            crate::device::random_fill(&persistence_dev, 0, persistence.bytes, |done, total| {
+                let pct = done * 100 / total.max(1);
+                if pct == last_pct {
+                    return;
+                }
+                last_pct = pct;
+                (opts.progress)(&format!("{PROGRESS_PREFIX}random-fill {done} {total}"));
+                if pct % 10 == 0 {
+                    (opts.progress)(&format!("  random fill {pct}%"));
+                }
+            })?;
+        }
+    } else {
+        (opts.progress)(
+            "SKIPPING the random fill. Unused regions will not look like ciphertext, \
+             so the number of real containers is observable. The vault's \
+             count-deniability does not hold on this stick.",
+        );
+    }
+
+    // Build the vault in memory, then write it once.
+    let mut vault = lode_vault::create_vault(recipe.vault_slots)?;
+
+    for spec in &recipe.containers {
+        let planned = layout
+            .container(&spec.name)
+            .unwrap_or_else(|| unreachable!("planner emits every recipe container"));
+        let secret = opts
+            .secrets
+            .iter()
+            .find(|s| s.name == spec.name)
+            .unwrap_or_else(|| unreachable!("checked above"));
+
+        (opts.progress)(&format!(
+            "creating container '{}' ({:.1} GiB at offset {})",
+            spec.name,
+            planned.extent.length as f64 / (1024.0 * 1024.0 * 1024.0),
+            planned.extent.offset
+        ));
+
+        // Bound the container with a loop device, so LUKS2's "whole device" data
+        // segment is exactly this extent and cannot reach the next container.
+        let loop_dev = sys.loop_attach(
+            &persistence_dev,
+            planned.extent.offset,
+            planned.extent.length,
+            false,
+        )?;
+
+        let header_file = opts.scratch.reserve(&format!("{}.hdr", spec.name), 0);
+        let format_result = sys.luks_format(
+            header_file.path(),
+            &loop_dev,
+            &secret.passphrase,
+            opts.keyslot_cost.memory_kib,
+            opts.keyslot_cost.iterations,
+            opts.keyslot_cost.parallel,
+        );
+
+        // Detach before propagating, or a failure leaks a loop device.
+        let detach = sys.loop_detach(&loop_dev);
+        format_result?;
+        detach?;
+
+        let header = if sys.runner().is_live() {
+            header_file.read().map_err(ProvisionError::Scratch)?
+        } else {
+            // Nothing created the file; synthesise something of the right shape so
+            // that a dry run still exercises sealing and the slot arithmetic.
+            vec![0x5a; lode_vault::LUKS2_HEADER_SIZE]
+        };
+
+        let role: Role = spec.role.into();
+        // One Argon2id evaluation per container, not per slot.
+        let unlocker = Unlocker::derive(&secret.passphrase, keying)?;
+        lode_vault::seal_slot(
+            &mut vault,
+            spec.slot,
+            &unlocker,
+            role,
+            &header,
+            DataExtent::new(planned.extent.offset, planned.extent.length)?,
+        )?;
+        (opts.progress)(&format!(
+            "  sealed into vault slot {} as {}",
+            spec.slot,
+            role_name(spec.role)
+        ));
+    }
+
+    // The vault goes down after the fill, never before.
+    (opts.progress)("writing the vault");
+    if sys.runner().is_live() {
+        crate::device::write_at(&persistence_dev, layout.vault_offset, &vault)?;
+    }
+
+    // A sanity check worth paying for: the thing we just wrote must not announce
+    // itself. If this ever trips, the deniability claim is false on this stick and the
+    // user needs to know immediately, not from a later audit.
+    let magic = lode_vault::find_luks_magic(&vault);
+    assert!(
+        magic.is_empty(),
+        "internal error: the vault we just built contains LUKS magic at {magic:?}"
+    );
+
+    let public = recipe.public_manifest()?;
+    let public_toml = public.to_toml()?;
+
+    // The boot chain. It needs the payload filesystem's UUID, which mkfs generated, so
+    // it has to be read back rather than chosen: the whole menu locates the payload by
+    // UUID because the stick is a different device number on every machine.
+    let esp_dev = partition_path(&opts.device, layout.esp().number);
+    let payload_dev = partition_path(&opts.device, layout.payload().number);
+    let payload_uuid = sys.fs_uuid(&payload_dev)?;
+    (opts.progress)(&format!("payload filesystem UUID is {payload_uuid}"));
+
+    let grub_cfg = crate::boot::install(
+        sys,
+        &esp_dev,
+        &public,
+        &payload_uuid,
+        DEFAULT_ISO_DIR,
+        layout.persistence().number,
+        opts.scratch,
+        opts.progress,
+    )
+    .map_err(|e| ProvisionError::Boot(e.to_string()))?;
+
+    sys.sync()?;
+    Ok(Provisioned {
+        layout,
+        public_manifest: public_toml,
+        vault,
+        payload_uuid,
+        grub_cfg,
+    })
+}
+
+fn role_name(r: RoleSpec) -> &'static str {
+    match r {
+        RoleSpec::Normal => "the real volume",
+        RoleSpec::Decoy => "a decoy",
+        RoleSpec::Duress => "a duress passphrase",
+        RoleSpec::ReadOnly => "a read-only unlock",
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "assertions are the point in tests"
+)]
+mod tests {
+    use super::*;
+    use lode_manifest::ContainerSpec;
+    use lode_sys::DryRun;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const SALT: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn recipe() -> Recipe {
+        let mut r = Recipe::new("test", 64 * GIB);
+        r.vault_salt = Some(SALT.into());
+        r.kdf = lode_vault::KdfParams {
+            m_cost_kib: 32,
+            t_cost: 1,
+            p_cost: 1,
+        }
+        .into();
+        r.containers = vec![
+            ContainerSpec {
+                name: "real".into(),
+                bytes: 8 * GIB,
+                slot: 4,
+                role: RoleSpec::Normal,
+            },
+            ContainerSpec {
+                name: "cover".into(),
+                bytes: 2 * GIB,
+                slot: 1,
+                role: RoleSpec::Decoy,
+            },
+        ];
+        r
+    }
+
+    fn secrets() -> Vec<ContainerSecret> {
+        vec![
+            ContainerSecret {
+                name: "real".into(),
+                passphrase: Zeroizing::new(b"real-pass".to_vec()),
+            },
+            ContainerSecret {
+                name: "cover".into(),
+                passphrase: Zeroizing::new(b"cover-pass".to_vec()),
+            },
+        ]
+    }
+
+    fn dry_run(r: &Recipe, fill: bool) -> (Vec<String>, Provisioned) {
+        let dir = std::env::temp_dir().join("lode-provision-test");
+        let scratch = crate::scratch::Scratch::at(dir, false).expect("scratch");
+        let mut noise = |_: &str| {};
+        let mut opts = Options {
+            device: PathBuf::from("/dev/sdx"),
+            secrets: secrets(),
+            keyslot_cost: KeyslotCost {
+                memory_kib: 32768,
+                iterations: 4,
+                parallel: 1,
+            },
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: fill,
+        };
+        let mut sys = Sys::new(DryRun::default());
+        let out = run(&mut sys, r, &mut opts).expect("dry run should succeed");
+        (sys.into_runner().lines(), out)
+    }
+
+    #[test]
+    fn the_boot_chain_is_installed_after_the_filesystems_exist() {
+        // grub-mkimage and the mtools copies must come after mkfs, or there is no
+        // filesystem to write into.
+        let (lines, _) = dry_run(&recipe(), true);
+        let last_mkfs = lines
+            .iter()
+            .rposition(|l| l.starts_with("mkfs."))
+            .expect("mkfs");
+        let mkimage = lines
+            .iter()
+            .position(|l| l.starts_with("grub-mkimage"))
+            .expect("grub-mkimage");
+        let first_copy = lines
+            .iter()
+            .position(|l| l.starts_with("mcopy"))
+            .expect("mcopy");
+        assert!(
+            last_mkfs < mkimage,
+            "built the bootloader before formatting: {lines:?}"
+        );
+        assert!(
+            last_mkfs < first_copy,
+            "copied onto an unformatted ESP: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn provisioning_produces_a_boot_menu() {
+        let (_, out) = dry_run(&recipe(), true);
+        assert!(
+            out.grub_cfg.contains("menuentry "),
+            "no menu entries generated"
+        );
+        assert!(
+            out.grub_cfg
+                .contains(&format!("--set=payload {}", out.payload_uuid)),
+            "the menu must search for the payload UUID it was given"
+        );
+    }
+
+    #[test]
+    fn the_partition_table_is_written_before_anything_else() {
+        let (lines, _) = dry_run(&recipe(), true);
+        assert!(lines[0].starts_with("sgdisk --zap-all"), "{:?}", lines[0]);
+        let first_mkfs = lines
+            .iter()
+            .position(|l| l.starts_with("mkfs."))
+            .expect("mkfs");
+        let last_newpart = lines
+            .iter()
+            .rposition(|l| l.contains("--new="))
+            .expect("new");
+        assert!(
+            last_newpart < first_mkfs,
+            "formatted a partition before creating all of them"
+        );
+    }
+
+    #[test]
+    fn every_container_is_attached_with_an_explicit_size_limit() {
+        // Without --sizelimit, container 'real' would reach into 'cover'.
+        let (lines, out) = dry_run(&recipe(), true);
+        let attaches: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("losetup") && l.contains("--sizelimit"))
+            .collect();
+        assert_eq!(
+            attaches.len(),
+            2,
+            "expected one bounded attach per container: {lines:?}"
+        );
+        for c in &out.layout.containers {
+            assert!(
+                attaches
+                    .iter()
+                    .any(|l| l.contains(&format!("--offset {}", c.extent.offset))
+                        && l.contains(&format!("--sizelimit {}", c.extent.length))),
+                "no bounded attach for container {}: {attaches:?}",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_attached_loop_device_is_detached() {
+        let (lines, _) = dry_run(&recipe(), true);
+        let attach = lines
+            .iter()
+            .filter(|l| l.contains("losetup --find"))
+            .count();
+        let detach = lines
+            .iter()
+            .filter(|l| l.contains("losetup --detach"))
+            .count();
+        assert_eq!(attach, detach, "leaked a loop device: {lines:?}");
+    }
+
+    #[test]
+    fn no_passphrase_appears_in_any_command_line() {
+        let (lines, _) = dry_run(&recipe(), true);
+        for l in &lines {
+            assert!(!l.contains("real-pass"), "passphrase leaked: {l}");
+            assert!(!l.contains("cover-pass"), "passphrase leaked: {l}");
+        }
+    }
+
+    #[test]
+    fn the_vault_is_built_and_each_role_is_sealed_into_its_slot() {
+        let (_, out) = dry_run(&recipe(), true);
+        let salt = lode_manifest::parse_vault_salt(SALT).expect("salt");
+        let keying = Keying::new(
+            &salt,
+            lode_vault::KdfParams {
+                m_cost_kib: 32,
+                t_cost: 1,
+                p_cost: 1,
+            },
+        )
+        .expect("keying");
+
+        let real = lode_vault::probe(
+            &out.vault,
+            &Unlocker::derive(b"real-pass", keying).expect("derive"),
+        )
+        .expect("probe")
+        .expect("real passphrase should open a slot");
+        assert_eq!(real.slot, 4);
+        assert_eq!(real.role, Role::Normal);
+        assert_eq!(
+            real.extent,
+            out.layout.container("real").expect("real").extent
+        );
+
+        let cover = lode_vault::probe(
+            &out.vault,
+            &Unlocker::derive(b"cover-pass", keying).expect("derive"),
+        )
+        .expect("probe")
+        .expect("cover passphrase should open a slot");
+        assert_eq!(cover.slot, 1);
+        assert_eq!(cover.role, Role::Decoy);
+        assert_eq!(
+            cover.extent,
+            out.layout.container("cover").expect("cover").extent
+        );
+
+        // An unrelated passphrase opens nothing.
+        assert!(lode_vault::probe(
+            &out.vault,
+            &Unlocker::derive(b"not-a-passphrase", keying).expect("derive")
+        )
+        .expect("probe")
+        .is_none());
+    }
+
+    #[test]
+    fn the_finished_vault_never_contains_luks_magic() {
+        let (_, out) = dry_run(&recipe(), true);
+        assert_eq!(lode_vault::find_luks_magic(&out.vault), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn the_public_manifest_is_produced_and_says_nothing_about_containers() {
+        let (_, out) = dry_run(&recipe(), true);
+        assert!(out.public_manifest.contains(SALT));
+        for needle in ["real", "cover", "slot ="] {
+            // "real" would also match prose, so check the data section only.
+            let data = out
+                .public_manifest
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !data.contains(needle),
+                "public manifest leaked {needle:?}:\n{data}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_machine_readable_progress_line_round_trips() {
+        let line = format!("{PROGRESS_PREFIX}random-fill 1024 4096");
+        assert_eq!(parse_progress(&line), Some(("random-fill", 1024, 4096)));
+    }
+
+    #[test]
+    fn an_ordinary_message_is_not_mistaken_for_progress() {
+        // Every message a person is meant to read must come back as None, or the
+        // installer would silently swallow it instead of showing it.
+        for line in [
+            "writing a fresh GPT",
+            "  random fill 40%",
+            "creating partition 2 (payload)",
+            "SKIPPING the random fill. Unused regions will not look like ciphertext.",
+            "lode-progress random-fill 1 2",
+            "",
+        ] {
+            assert_eq!(parse_progress(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_progress_line_is_refused_rather_than_half_read() {
+        for bad in [
+            "random-fill 1",
+            "random-fill 1 2 3",
+            "random-fill notanumber 2",
+            " 1 2",
+            "random-fill",
+        ] {
+            let line = format!("{PROGRESS_PREFIX}{bad}");
+            assert_eq!(parse_progress(&line), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn skipping_the_fill_is_announced_in_plain_language() {
+        let mut said = Vec::new();
+        {
+            let dir = std::env::temp_dir().join("lode-provision-nofill");
+            let scratch = crate::scratch::Scratch::at(dir, false).expect("scratch");
+            let mut capture = |s: &str| said.push(s.to_string());
+            let mut opts = Options {
+                device: PathBuf::from("/dev/sdx"),
+                secrets: secrets(),
+                keyslot_cost: KeyslotCost {
+                    memory_kib: 32768,
+                    iterations: 4,
+                    parallel: 1,
+                },
+                scratch: &scratch,
+                progress: &mut capture,
+                fill_persistence: false,
+            };
+            let mut sys = Sys::new(DryRun::default());
+            run(&mut sys, &recipe(), &mut opts).expect("dry run");
+        }
+        let joined = said.join("\n");
+        assert!(joined.contains("SKIPPING"), "{joined}");
+        assert!(
+            joined.contains("count-deniability does not hold"),
+            "the warning must say what is lost, not just that something was skipped:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn a_missing_passphrase_is_caught_before_the_device_is_touched() {
+        let dir = std::env::temp_dir().join("lode-provision-missing");
+        let scratch = crate::scratch::Scratch::at(dir, false).expect("scratch");
+        let mut noise = |_: &str| {};
+        let mut opts = Options {
+            device: PathBuf::from("/dev/sdx"),
+            secrets: vec![ContainerSecret {
+                name: "real".into(),
+                passphrase: Zeroizing::new(b"p".to_vec()),
+            }],
+            keyslot_cost: KeyslotCost::default(),
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: true,
+        };
+        let mut sys = Sys::new(DryRun::default());
+        let err = run(&mut sys, &recipe(), &mut opts).expect_err("should refuse");
+        assert!(
+            matches!(err, ProvisionError::MissingPassphrase(ref n) if n == "cover"),
+            "{err:?}"
+        );
+        assert!(
+            sys.into_runner().recorded.is_empty(),
+            "ran a command before noticing a missing passphrase"
+        );
+    }
+
+    #[test]
+    fn the_default_keyslot_cost_opens_on_a_weak_machine() {
+        // The failure mode this guards is not "slow", it is "Not enough available
+        // memory to open a keyslot" and no unlock at all. A stick whose whole point is
+        // booting on an unknown machine must open on a small one.
+        let d = KeyslotCost::default();
+        assert_eq!(d.unlock_memory_bytes(), 256 * 1024 * 1024);
+        // A 2 GiB machine running a live ISO: assume roughly half is already gone to
+        // squashfs and tmpfs.
+        assert!(
+            d.plausible_on(1024 * 1024 * 1024),
+            "default should open on a 2 GiB machine"
+        );
+        // cryptsetup's own 1 GiB default would not.
+        let upstream = KeyslotCost {
+            memory_kib: 1024 * 1024,
+            iterations: 4,
+            parallel: 4,
+        };
+        assert!(
+            !upstream.plausible_on(1024 * 1024 * 1024),
+            "cryptsetup's default is exactly what this guard exists to flag"
+        );
+    }
+
+    #[test]
+    fn keyslot_cost_respects_cryptsetup_minimums() {
+        // argon2id in cryptsetup 2.7 rejects fewer than 4 iterations and less than
+        // 32 KiB of memory.
+        let d = KeyslotCost::default();
+        assert!(d.iterations >= 4, "argon2id requires at least 4 iterations");
+        assert!(d.memory_kib >= 32, "argon2id requires at least 32 KiB");
+        assert!(
+            d.memory_kib <= 4 * 1024 * 1024,
+            "argon2id caps memory at 4 GiB"
+        );
+        assert!(d.parallel >= 1);
+    }
+
+    #[test]
+    fn the_parallel_lane_count_reaches_cryptsetup() {
+        // Baked into the keyslot and reused at unlock, so it must be pinned rather
+        // than left to cryptsetup's benchmark.
+        let (lines, _) = dry_run(&recipe(), true);
+        let fmt = lines
+            .iter()
+            .find(|l| l.contains("luksFormat"))
+            .expect("a luksFormat command");
+        assert!(fmt.contains("--pbkdf-parallel 1"), "{fmt}");
+    }
+
+    #[test]
+    fn partition_paths_follow_the_kernel_convention() {
+        assert_eq!(
+            partition_path(Path::new("/dev/sdb"), 1),
+            PathBuf::from("/dev/sdb1")
+        );
+        assert_eq!(
+            partition_path(Path::new("/dev/sdb"), 12),
+            PathBuf::from("/dev/sdb12")
+        );
+        assert_eq!(
+            partition_path(Path::new("/dev/nvme0n1"), 3),
+            PathBuf::from("/dev/nvme0n1p3")
+        );
+        assert_eq!(
+            partition_path(Path::new("/dev/loop0"), 2),
+            PathBuf::from("/dev/loop0p2")
+        );
+        assert_eq!(
+            partition_path(Path::new("/dev/mmcblk0"), 1),
+            PathBuf::from("/dev/mmcblk0p1")
+        );
+    }
+}

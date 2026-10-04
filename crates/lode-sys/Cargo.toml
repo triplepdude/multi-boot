@@ -1,0 +1,17 @@
+[package]
+name = "lode-sys"
+description = "Typed, recordable wrappers around the external tools provisioning needs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+lode-vault = { path = "../lode-vault", version = "0.1.0" }
+lode-layout = { path = "../lode-layout", version = "0.1.0" }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
