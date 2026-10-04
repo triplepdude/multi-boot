@@ -14,6 +14,32 @@ import sys
 
 LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 EXTERNAL = ("http://", "https://", "#", "mailto:")
+INLINE_CODE = re.compile(r"`[^`]*`")
+
+
+def strip_code(text: str) -> str:
+    """Blank out fenced code blocks and inline code spans.
+
+    Code is not Markdown, and reading it as Markdown produces false positives that
+    are impossible to fix in the document: a PowerShell hash literal such as
+    ``@{n='GB';e={[int]($_.Size/1GB)}}`` contains ``[int]($_.Size/1GB)``, which is a
+    link by the regex and nonsense by any other reading.
+
+    Lines are replaced rather than removed so that nothing downstream has to care
+    about line numbers shifting.
+    """
+    out = []
+    in_fence = False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            out.append("")
+            continue
+        if in_fence:
+            out.append("")
+            continue
+        out.append(INLINE_CODE.sub("", line))
+    return "\n".join(out)
 
 
 def main() -> int:
@@ -26,7 +52,7 @@ def main() -> int:
         # whole bootstrapped Debian root while an image is being built.
         if {"target", "out"} & set(path.parts):
             continue
-        for match in LINK.finditer(path.read_text(encoding="utf-8")):
+        for match in LINK.finditer(strip_code(path.read_text(encoding="utf-8"))):
             target = match.group(2)
             if target.startswith(EXTERNAL):
                 continue

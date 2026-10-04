@@ -42,14 +42,84 @@ why there is any, and how to leave it out.
 
 ### 2. Write it to a stick
 
+The image is a hybrid ISO with a real EFI system partition in its GPT, so it boots
+whether it is written as a disk image or burned to a disc. Writing it to a USB stick
+is the normal case, and every tool below does the same thing: copy the bytes to the
+raw device.
+
+**Whichever you use, identify the target disk before you write.** All of these will
+overwrite whatever you point them at, and the mistake is unrecoverable.
+
+#### Windows
+
+The easiest route is [Rufus](https://rufus.ie/), which is a single small executable
+and needs no installation:
+
+1. Plug in the stick. Run Rufus.
+2. Pick it under **Device**. Rufus only lists removable drives, which is most of why
+   it is the safe choice here — it will not offer you your system disk.
+3. **Select** the `.iso`.
+4. If Rufus offers an **Image option** menu, set it to **DD Image** rather than
+   *ISO Image*. This image already carries its own partition table and bootloader;
+   ISO mode would rebuild both and replace them with Rufus's.
+5. Press **Start** and accept the warning that the drive will be erased.
+
+[balenaEtcher](https://etcher.balena.io/) also works and is simpler still — select
+image, select drive, flash — at the cost of being a much larger download.
+
+Two Windows tools to avoid for this image. **The built-in "Burn disc image"** writes
+an optical disc, not a stick. And **UNetbootin** and similar "make it bootable"
+helpers copy the files out of the image and install a bootloader of their own, which
+replaces the one in here and produces a stick that does not boot.
+
+To check which disk is which before writing, open PowerShell and run:
+
+```powershell
+Get-Disk | Format-Table Number, FriendlyName, @{n='GB';e={[int]($_.Size/1GB)}}, BusType
+```
+
+The stick is the one whose `BusType` is `USB`.
+
+#### Linux
+
 ```sh
+# Identify the target. The stick is the one that appeared when you plugged it in.
+lsblk -o NAME,SIZE,MODEL,TRAN,MOUNTPOINTS
+
 sudo dd if=out/oubliette-installer.iso of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
-Or open the `.iso` with [balenaEtcher](https://etcher.balena.io/), which is friendlier
-about picking the wrong device.
+`dd` writes to whatever you name without asking, so read that `lsblk` output rather
+than assuming. `conv=fsync` matters: without it `dd` can return before the data has
+left the kernel's cache, and a stick pulled immediately afterwards is incomplete.
 
-Check `lsblk` first. `dd` will write to whatever you name without asking.
+[balenaEtcher](https://etcher.balena.io/) and GNOME Disks ("Restore Disk Image…")
+both work if you would rather not use `dd`.
+
+#### macOS
+
+```sh
+diskutil list                       # find the stick; note its disk number
+diskutil unmountDisk /dev/diskN     # unmount, but do not eject
+sudo dd if=out/oubliette-installer.iso of=/dev/rdiskN bs=4m
+```
+
+`rdiskN` rather than `diskN` is the raw device and is several times faster. Run
+`diskutil eject /dev/diskN` when it finishes.
+
+#### Verifying what you wrote
+
+The build wrote a `.sha256` beside the image. Checking the file before writing it
+catches a truncated or corrupted build:
+
+```sh
+sha256sum -c out/oubliette-installer.iso.sha256     # Linux
+shasum -a 256 -c out/oubliette-installer.iso.sha256 # macOS
+```
+
+```powershell
+Get-FileHash .\oubliette-installer.iso -Algorithm SHA256   # Windows
+```
 
 ### 3. Boot it
 
