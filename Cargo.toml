@@ -31,6 +31,12 @@ sha2 = { version = "0.10", default-features = false }
 subtle = { version = "2", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
+# Catalog signing. BSD-3-Clause, from the same dalek-cryptography group whose curve
+# work the rest of the ecosystem rests on. Chosen over a hand-rolled scheme for the
+# obvious reason, and over a PGP implementation because this needs exactly one
+# operation -- verify a detached signature over a file -- and PGP would bring a
+# keyring format, a web of trust and a parser for both.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "rand_core", "zeroize"] }
 
 # --- plumbing ---
 thiserror = "2"

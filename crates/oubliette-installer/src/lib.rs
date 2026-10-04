@@ -23,12 +23,51 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub use oubliette_catalog::signing;
+
 pub mod api;
 pub mod assets;
 pub mod disks;
 pub mod http;
 pub mod job;
 pub mod progress;
+
+/// Public keys this build will accept a signed catalog from.
+///
+/// # Empty, and what that means
+///
+/// No catalog signing key has been published for this project yet, so the list is
+/// empty and `--catalog` therefore refuses every file unless the user overrides it.
+/// That is the correct failing state: an empty trust list must never be read as
+/// "trust anything", and [`oubliette_catalog::signing::verify`] has a test asserting
+/// it is not.
+///
+/// Populating it is a release step rather than a code change waiting to happen:
+/// generate a key pair with `oubliette catalog-keygen`, keep the secret off the
+/// release machine, and add the public key here. Until then the mechanism exists, is
+/// tested, and fails closed — which is a different and much better position than
+/// having no mechanism at all.
+///
+/// The built-in catalog is not covered by this. It needs no signature because it is
+/// already inside the binary: anyone who can alter it can alter the verification code
+/// beside it, so a signature over it would be checking the attacker's work against
+/// the attacker's key.
+pub const TRUSTED_CATALOG_KEYS: &[&str] = &[];
+
+/// Parse the trusted keys, failing loudly if one of them is malformed.
+///
+/// A typo in a compiled-in key would otherwise surface much later as a signature
+/// failure on a perfectly good catalog, which points the reader at entirely the wrong
+/// thing.
+pub fn trusted_catalog_keys() -> Result<Vec<signing::TrustedKey>, String> {
+    TRUSTED_CATALOG_KEYS
+        .iter()
+        .map(|hex| {
+            signing::TrustedKey::from_hex(hex)
+                .map_err(|e| format!("TRUSTED_CATALOG_KEYS entry {hex:?} is not usable: {e}"))
+        })
+        .collect()
+}
 
 /// The default catalog, shipped with the installer.
 ///

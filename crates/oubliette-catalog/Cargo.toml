@@ -12,6 +12,11 @@ authors.workspace = true
 oubliette-manifest = { path = "../oubliette-manifest", version = "0.1.0" }
 oubliette-layout = { path = "../oubliette-layout", version = "0.1.0" }
 serde = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand_core = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+zeroize = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 

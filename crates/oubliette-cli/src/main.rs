@@ -111,6 +111,39 @@ enum Command {
         #[arg(long)]
         dir: PathBuf,
     },
+    /// Generate a key pair for signing catalogs.
+    ///
+    /// Writes <out>.secret and <out>.pub. The secret is what lets anyone publish a
+    /// catalog this build's users will accept, so it belongs somewhere offline.
+    CatalogKeygen {
+        /// Base path for the two files to write.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Sign a catalog, producing a detached signature beside it.
+    CatalogSign {
+        /// The catalog to sign.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// The secret key, as written by catalog-keygen.
+        #[arg(long)]
+        key: PathBuf,
+        /// Where to write the signature. Defaults to <catalog>.sig.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Check a catalog against a detached signature and a public key.
+    CatalogVerifySignature {
+        /// The catalog to check.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// The signature. Defaults to <catalog>.sig.
+        #[arg(long)]
+        signature: Option<PathBuf>,
+        /// Public key to trust, as 64 hex characters or a path to a .pub file.
+        #[arg(long)]
+        key: String,
+    },
     /// Print the boot menu a recipe would produce, without writing anything.
     BootMenu {
         /// Path to the private recipe.
@@ -191,6 +224,18 @@ enum CliError {
     Vault(#[from] oubliette_vault::VaultError),
     #[error("catalog: {0}")]
     Catalog(#[from] catalog::CatalogError),
+    #[error("could not write {path}: {source}")]
+    Write {
+        path: String,
+        source: std::io::Error,
+    },
+    /// A catalog signing or verification step failed.
+    ///
+    /// Rendered bare because the inner message already names what went wrong -- the
+    /// signature, the key, or the file -- and a second "catalog signing:" in front of
+    /// "catalog signature: ..." reads like a bug in the error handling.
+    #[error("{0}")]
+    CatalogSigning(String),
     #[error("boot menu: {0}")]
     BootMenu(#[from] oubliette_boot::BootError),
     #[error("boot chain: {0}")]
@@ -267,6 +312,13 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             force,
         } => cmd_catalog_add(&recipe, &iso, name, force),
         Command::CatalogVerify { recipe, dir } => cmd_catalog_verify(&recipe, &dir),
+        Command::CatalogKeygen { out } => cmd_catalog_keygen(&out),
+        Command::CatalogSign { catalog, key, out } => cmd_catalog_sign(&catalog, &key, out),
+        Command::CatalogVerifySignature {
+            catalog,
+            signature,
+            key,
+        } => cmd_catalog_verify_signature(&catalog, signature, &key),
         Command::BootMenu {
             recipe,
             payload_uuid,
@@ -328,6 +380,151 @@ fn cmd_catalog_add(
         provision::DEFAULT_ISO_DIR
     );
     Ok(())
+}
+
+/// Read a public key given either inline as hex or as a path to a `.pub` file.
+///
+/// Both are accepted because both are natural: a key pinned in a script is hex, and a
+/// key just produced by `catalog-keygen` is a file.
+fn read_public_key(given: &str) -> Result<oubliette_catalog::signing::TrustedKey, CliError> {
+    use oubliette_catalog::signing::TrustedKey;
+    if let Ok(key) = TrustedKey::from_hex(given) {
+        return Ok(key);
+    }
+    let text = std::fs::read_to_string(given).map_err(|source| CliError::Read {
+        path: given.to_string(),
+        source,
+    })?;
+    TrustedKey::from_hex(text.trim()).map_err(|e| CliError::CatalogSigning(e.to_string()))
+}
+
+fn cmd_catalog_keygen(out: &Path) -> Result<(), CliError> {
+    use oubliette_catalog::signing::CatalogSigner;
+
+    let signer = CatalogSigner::generate();
+    let secret_path = out.with_extension("secret");
+    let public_path = out.with_extension("pub");
+
+    // Written 0600 before anything goes in it, so the secret is never briefly
+    // world-readable between creation and chmod.
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&secret_path)
+            .map_err(|source| CliError::Write {
+                path: secret_path.display().to_string(),
+                source,
+            })?;
+        writeln!(f, "{}", *signer.secret_hex()).map_err(|source| CliError::Write {
+            path: secret_path.display().to_string(),
+            source,
+        })?;
+    }
+    std::fs::write(&public_path, format!("{}\n", signer.public().to_hex())).map_err(|source| {
+        CliError::Write {
+            path: public_path.display().to_string(),
+            source,
+        }
+    })?;
+
+    println!("secret key  {}  (mode 0600)", secret_path.display());
+    println!("public key  {}", public_path.display());
+    println!();
+    println!("public key  {}", signer.public().to_hex());
+    println!("key id      {}", signer.public().id_hex());
+    println!();
+    println!(
+        "The secret key is what lets anyone publish a catalog that this project's \
+         users will accept. Keep it off the machine that builds releases if you can."
+    );
+    println!();
+    println!("To have this build trust it, add the public key to TRUSTED_CATALOG_KEYS");
+    println!("in crates/oubliette-installer/src/lib.rs.");
+    Ok(())
+}
+
+fn cmd_catalog_sign(catalog: &Path, key: &Path, out: Option<PathBuf>) -> Result<(), CliError> {
+    use oubliette_catalog::signing::CatalogSigner;
+
+    let secret = std::fs::read_to_string(key).map_err(|source| CliError::Read {
+        path: key.display().to_string(),
+        source,
+    })?;
+    let signer =
+        CatalogSigner::from_hex(&secret).map_err(|e| CliError::CatalogSigning(e.to_string()))?;
+
+    // The signature covers the file's bytes exactly as they are on disk. Reading them
+    // as bytes rather than as a string is deliberate: a string read would be the
+    // place a stray re-encoding could creep in between signing and verifying.
+    let bytes = std::fs::read(catalog).map_err(|source| CliError::Read {
+        path: catalog.display().to_string(),
+        source,
+    })?;
+
+    // Refuse to sign something that is not a usable catalog. A signature over a
+    // broken file is worse than no signature: it certifies the breakage.
+    let text = std::str::from_utf8(&bytes).map_err(|e| {
+        CliError::CatalogSigning(format!("{} is not UTF-8: {e}", catalog.display()))
+    })?;
+    let parsed = oubliette_catalog::Catalog::from_toml(text)
+        .map_err(|e| CliError::CatalogSigning(e.to_string()))?;
+
+    let sig_path = out.unwrap_or_else(|| sig_path_for(catalog));
+    std::fs::write(&sig_path, signer.sign(&bytes).render()).map_err(|source| CliError::Write {
+        path: sig_path.display().to_string(),
+        source,
+    })?;
+
+    println!(
+        "signed {} ({} operating systems, {} bytes)",
+        catalog.display(),
+        parsed.entries.len(),
+        bytes.len()
+    );
+    println!("  signature {}", sig_path.display());
+    println!("  key id    {}", signer.public().id_hex());
+    Ok(())
+}
+
+fn cmd_catalog_verify_signature(
+    catalog: &Path,
+    signature: Option<PathBuf>,
+    key: &str,
+) -> Result<(), CliError> {
+    let trusted = read_public_key(key)?;
+    let sig_path = signature.unwrap_or_else(|| sig_path_for(catalog));
+
+    let bytes = std::fs::read(catalog).map_err(|source| CliError::Read {
+        path: catalog.display().to_string(),
+        source,
+    })?;
+    let sig = std::fs::read_to_string(&sig_path).map_err(|source| CliError::Read {
+        path: sig_path.display().to_string(),
+        source,
+    })?;
+
+    let (parsed, used) = oubliette_catalog::Catalog::from_signed_toml(&bytes, &sig, &[trusted])
+        .map_err(|e| CliError::CatalogSigning(e.to_string()))?;
+
+    println!("{}: signature is good", catalog.display());
+    println!("  signed by key id {}", used.id_hex());
+    println!("  {} operating systems", parsed.entries.len());
+    Ok(())
+}
+
+/// The conventional signature path for a catalog: the same name with `.sig` appended.
+///
+/// Appended rather than substituted, so `catalog.toml` becomes `catalog.toml.sig` and
+/// not `catalog.sig` — which would collide with a second catalog named `catalog.sig`
+/// and loses which file was signed.
+fn sig_path_for(catalog: &Path) -> PathBuf {
+    let mut name = catalog.as_os_str().to_os_string();
+    name.push(".sig");
+    PathBuf::from(name)
 }
 
 fn cmd_catalog_verify(recipe_path: &PathBuf, dir: &Path) -> Result<(), CliError> {

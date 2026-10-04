@@ -19,11 +19,16 @@
 //! bytes, not that they are the bytes the distribution published. [`Download::verify`]
 //! is the gate.
 //!
-//! Catalog *authenticity* is a separate question and is not solved yet — see
-//! [`Catalog::signature`], whose doc comment states the gap.
+//! Catalog *authenticity* is the other half, and it is a different problem: a
+//! per-entry digest stops a tampered image, but not a tampered catalog that points at
+//! the attacker's image and records the attacker's digest for it. Both halves then
+//! agree. [`signing`] closes that, and [`Catalog::from_signed_toml`] is the loading
+//! path that will not parse a catalog it has not verified first.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+pub mod signing;
 
 use oubliette_layout::MIN_CONTAINER_BYTES;
 use oubliette_manifest::{BootRecipe, ContainerSpec, IsoEntry, Recipe, RoleSpec};
@@ -74,16 +79,15 @@ pub struct Catalog {
     /// When this revision was published.
     #[serde(default)]
     pub updated: String,
-    /// Detached signature over the serialized entries, if the publisher signed it.
+    /// Where to find the detached signature, if the publisher recorded it.
     ///
-    /// Not yet verified by anything. It is declared because the shape of the problem
-    /// is clear and leaving it out would invite bolting it on wrongly later: per-entry
-    /// SHA-256 stops a tampered *image*, but only a signature stops a tampered
-    /// *catalog* that points at an attacker's image with a matching hash. Until this
-    /// is implemented, a catalog is only as trustworthy as where it came from, and
-    /// `docs/INSTALLING.md` says so where a user will read it.
+    /// Advisory only, and deliberately so: nothing trusts this field. The signature
+    /// is a separate file verified by [`signing::verify`] before the catalog is
+    /// parsed, because a verifier that learns where to look from the document it is
+    /// verifying is not verifying anything. This exists so a publisher can tell a
+    /// human where the signature lives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
+    pub signature_url: Option<String>,
     /// The operating systems on offer.
     #[serde(default, rename = "os")]
     pub entries: Vec<OsEntry>,
@@ -288,6 +292,12 @@ pub enum PlanError {
     /// The resulting recipe was rejected.
     #[error("recipe: {0}")]
     Recipe(String),
+    /// The catalog's signature was missing, malformed, untrusted or wrong.
+    ///
+    /// Carried as a string rather than wrapping `signing::SigError` so that this enum
+    /// stays `PartialEq` for tests and callers keep one error type to render.
+    #[error("catalog signature: {0}")]
+    Signature(String),
 }
 
 /// Options for the whole install.
@@ -322,6 +332,32 @@ impl Default for InstallOptions {
 
 impl Catalog {
     /// Parse a catalog, validating it.
+    /// Parse a catalog only after its detached signature checks out.
+    ///
+    /// This is the loading path for any catalog that did not come from inside this
+    /// binary. The order is the point: `signing::verify` runs on the raw bytes, and
+    /// the TOML parser is not reached unless it succeeds. A parser is a far larger
+    /// attack surface than a signature check, so running it on unverified input first
+    /// would throw away most of what the signature buys.
+    ///
+    /// Fails closed. An empty `trusted` list rejects everything rather than accepting
+    /// anything.
+    pub fn from_signed_toml(
+        bytes: &[u8],
+        signature_file: &str,
+        trusted: &[signing::TrustedKey],
+    ) -> Result<(Self, signing::TrustedKey), PlanError> {
+        let key = signing::verify(bytes, signature_file, trusted)
+            .map_err(|e| PlanError::Signature(e.to_string()))?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| PlanError::Signature(format!("the catalog is not valid UTF-8: {e}")))?;
+        Ok((Self::from_toml(text)?, key))
+    }
+
+    /// Parse a catalog, validating it.
+    ///
+    /// Does no authenticity check. Use [`Catalog::from_signed_toml`] for anything
+    /// that did not come from inside this binary.
     pub fn from_toml(text: &str) -> Result<Self, PlanError> {
         let c: Catalog = toml::from_str(text).map_err(|e| PlanError::Recipe(e.to_string()))?;
         if c.format_version != CATALOG_FORMAT_VERSION {
@@ -598,7 +634,7 @@ mod tests {
         Catalog {
             format_version: CATALOG_FORMAT_VERSION,
             updated: "2026-10-04".into(),
-            signature: None,
+            signature_url: None,
             entries: vec![
                 entry("fedora-43", BootRecipe::Dracut, 3 * GIB),
                 entry("ubuntu-24-04", BootRecipe::Casper, 6 * GIB),
@@ -942,5 +978,117 @@ mod tests {
         p.recipe.validate().expect("valid recipe");
         oubliette_layout::plan(&p.recipe.layout_request()).expect("valid layout");
         assert!(p.required_bytes() < 256 * GIB);
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod signed_loading_tests {
+    use super::*;
+    use signing::{CatalogSigner, TrustedKey};
+
+    fn catalog_toml() -> String {
+        format!(
+            "format_version = {CATALOG_FORMAT_VERSION}\n\
+             updated = \"2026-10-04\"\n\n\
+             [[os]]\n\
+             id = \"real\"\n\
+             name = \"Real\"\n\
+             description = \"d\"\n\
+             recipe = \"dracut\"\n\
+             url = \"https://example.invalid/real.iso\"\n\
+             bytes = 1024\n\
+             sha256 = \"{}\"\n",
+            "a".repeat(64)
+        )
+    }
+
+    #[test]
+    fn a_signed_catalog_loads_and_names_the_key_that_signed_it() {
+        let signer = CatalogSigner::generate();
+        let text = catalog_toml();
+        let sig = signer.sign(text.as_bytes()).render();
+        let (cat, key) =
+            Catalog::from_signed_toml(text.as_bytes(), &sig, &[signer.public()]).unwrap();
+        assert_eq!(cat.entries.len(), 1);
+        assert_eq!(key, signer.public());
+    }
+
+    #[test]
+    fn swapping_an_entrys_url_and_digest_together_is_caught() {
+        // This is the attack the signature exists for, and the one a per-entry digest
+        // cannot see: the catalog points at the attacker's image and records the
+        // attacker's digest for it, so the download verifies against the catalog and
+        // the catalog is a lie.
+        let signer = CatalogSigner::generate();
+        let real = catalog_toml();
+        let sig = signer.sign(real.as_bytes()).render();
+
+        let forged = real
+            .replace(
+                "https://example.invalid/real.iso",
+                "https://evil.invalid/x.iso",
+            )
+            .replace(&"a".repeat(64), &"b".repeat(64));
+        assert_ne!(forged, real);
+
+        // The forged catalog parses perfectly well on its own...
+        assert!(Catalog::from_toml(&forged).is_ok());
+        // ...and is refused by the signed path.
+        let err =
+            Catalog::from_signed_toml(forged.as_bytes(), &sig, &[signer.public()]).unwrap_err();
+        assert!(matches!(err, PlanError::Signature(_)), "{err:?}");
+    }
+
+    #[test]
+    fn an_unsigned_catalog_cannot_be_loaded_by_the_signed_path() {
+        let signer = CatalogSigner::generate();
+        let text = catalog_toml();
+        let err = Catalog::from_signed_toml(text.as_bytes(), "", &[signer.public()]).unwrap_err();
+        assert!(matches!(err, PlanError::Signature(_)), "{err:?}");
+    }
+
+    #[test]
+    fn an_empty_trust_list_rejects_even_a_correctly_signed_catalog() {
+        let signer = CatalogSigner::generate();
+        let text = catalog_toml();
+        let sig = signer.sign(text.as_bytes()).render();
+        let err = Catalog::from_signed_toml(text.as_bytes(), &sig, &[]).unwrap_err();
+        assert!(err.to_string().contains("no catalog signing keys"), "{err}");
+    }
+
+    #[test]
+    fn a_verified_catalog_is_still_validated() {
+        // A signature says who wrote it, not that it is well-formed. A catalog signed
+        // by the right key with a truncated digest must still be refused.
+        let signer = CatalogSigner::generate();
+        let bad = catalog_toml().replace(&"a".repeat(64), "abc");
+        let sig = signer.sign(bad.as_bytes()).render();
+        let err = Catalog::from_signed_toml(bad.as_bytes(), &sig, &[signer.public()]).unwrap_err();
+        assert!(matches!(err, PlanError::BadDigest { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn non_utf8_bytes_are_reported_rather_than_panicking() {
+        let signer = CatalogSigner::generate();
+        let bytes = [0xff, 0xfe, 0x00];
+        let sig = signer.sign(&bytes).render();
+        let err = Catalog::from_signed_toml(&bytes, &sig, &[signer.public()]).unwrap_err();
+        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn a_pinned_key_given_as_hex_verifies_a_real_signature() {
+        // The path a user takes with --trust-catalog-key.
+        let signer = CatalogSigner::generate();
+        let text = catalog_toml();
+        let sig = signer.sign(text.as_bytes()).render();
+        let pinned = TrustedKey::from_hex(&signer.public().to_hex()).unwrap();
+        assert!(Catalog::from_signed_toml(text.as_bytes(), &sig, &[pinned]).is_ok());
     }
 }

@@ -20,6 +20,7 @@ oubliette-sys = { path = "../oubliette-sys", version = "0.1.0" }
 oubliette-boot = { path = "../oubliette-boot", version = "0.1.0" }
 oubliette-iso = { path = "../oubliette-iso", version = "0.1.0" }
 oubliette-unlock = { path = "../oubliette-unlock", version = "0.1.0" }
+oubliette-catalog = { path = "../oubliette-catalog", version = "0.1.0" }
 clap = { workspace = true }
 thiserror = { workspace = true }
 hex = { workspace = true }

@@ -556,7 +556,7 @@ mod tests {
         Catalog {
             format_version: oubliette_catalog::CATALOG_FORMAT_VERSION,
             updated: "2026-10-04".into(),
-            signature: None,
+            signature_url: None,
             entries: vec![oubliette_catalog::OsEntry {
                 id: "fedora".into(),
                 name: "Fedora Workstation".into(),
