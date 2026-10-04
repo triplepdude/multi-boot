@@ -346,6 +346,8 @@ systemctl enable lode-kiosk.service >/dev/null
 systemctl enable NetworkManager.service >/dev/null
 systemctl enable systemd-resolved.service >/dev/null
 systemctl enable getty@tty2.service >/dev/null
+# Inert unless `lode.selftest` is on the kernel command line.
+systemctl enable lode-selftest.service >/dev/null
 
 # systemd-resolved owns resolv.conf; on a read-only root the symlink has to exist
 # before boot or name resolution silently does not work.

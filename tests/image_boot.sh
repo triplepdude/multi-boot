@@ -14,15 +14,16 @@
 # the image and an extra kernel argument added:
 #   4. the installer's server answers on loopback
 #   5. the API serves the catalogue
-#   6. a request without the per-run token is refused
+#   6. a request without the per-run token, and one from a foreign origin, are refused
 #   7. disk enumeration blocks the live medium and offers the blank disk
 #   8. device firmware is present, NetworkManager is up, a DRM device exists
 #
-# The split is because GRUB owns the kernel command line in run 1, so there is nowhere
-# to put a probe; and adding a test entry to the shipped menu would mean the image
-# under test was not the image that ships. Run 2 therefore gives up testing GRUB in
-# exchange for being able to ask the running system questions. Neither run modifies
-# the image.
+# The split is because GRUB owns the kernel command line in run 1, so there is no way
+# to ask for the self-test; and adding a test entry to the shipped menu would mean the
+# image under test was not the image that ships. Run 2 therefore gives up testing GRUB
+# in exchange for being able to ask the running system questions -- using the command
+# line out of the image's own menu, so what it boots is still what ships. Neither run
+# modifies the image.
 #
 # Needs root, qemu-system-x86_64, OVMF and a built image. Skips otherwise unless
 # LODE_REQUIRE_IMAGE=1.
@@ -122,6 +123,14 @@ run_qemu() {
 # =============================================================== run 1: the boot chain
 
 echo "run 1: booting $ISO ($(du -m "$ISO" | cut -f1) MiB) through the firmware"
+
+# The image is read again at the start of run 2. If something rebuilds it in between
+# -- which is easy to do by accident while iterating -- run 2 extracts a kernel and an
+# initramfs from a half-written file and fails in a way that looks like a bug in
+# live-boot: BOOT falls back to `local` and the boot ends at an initramfs prompt
+# saying "No root device specified". That cost an hour once, so it is checked.
+ISO_BEFORE=$(sha256sum "$ISO" | cut -d' ' -f1)
+
 run_qemu "$BOOT_TIMEOUT"
 
 saw "GNU GRUB" || fail "the firmware never loaded BOOTX64.EFI from the appended ESP"
@@ -139,6 +148,17 @@ if console | grep -qE "error:|Press any key to continue|grub rescue|grub>"; then
 fi
 ok "GRUB executed the entry without dropping to a prompt"
 
+# systemd reports a setting it does not understand and then carries on without it, so
+# a misplaced key in one of our units is silently inert. That is how StartLimitBurst
+# in [Service] went unnoticed: the restart limit it was meant to impose simply did not
+# exist. Any such warning naming a file of ours fails the run.
+if console | grep -E "Unknown key|Unknown lvalue|Failed to parse" | grep -q "lode-"; then
+    echo "FAIL: systemd rejected part of one of our unit files:" >&2
+    console | grep -E "Unknown key|Unknown lvalue|Failed to parse" | grep "lode-" >&2
+    exit 1
+fi
+ok "systemd accepted every setting in our unit files"
+
 if console | grep -qE "Linux version [0-9]"; then
     ok "the kernel started: $(console | grep -oE "Linux version [0-9][^ ]*" | head -1)"
 fi
@@ -149,6 +169,12 @@ fi
 # the built artefact rather than a separately assembled one.
 echo
 echo "run 2: asking the booted system questions"
+if [ "$(sha256sum "$ISO" | cut -d' ' -f1)" != "$ISO_BEFORE" ]; then
+    fail "$ISO changed while this test was running.
+Something rebuilt it between run 1 and run 2, so the two runs would be testing
+different images. Re-run this once the build has finished."
+fi
+ok "the image is the same one run 1 booted"
 xorriso -osirrox on -indev "$ISO" -extract /live/vmlinuz "$WORK/vmlinuz" \
     -extract /live/initrd.img "$WORK/initrd.img" >/dev/null 2>&1 ||
     fail "could not extract the kernel and initramfs from the image"
@@ -157,46 +183,10 @@ if [ ! -s "$WORK/vmlinuz" ] || [ ! -s "$WORK/initrd.img" ]; then
 fi
 ok "took the kernel and initramfs out of the image under test"
 
-# The probe goes on its own small FAT disk rather than into the kernel command line.
-# The command line has a 2 KiB limit and would need several layers of quoting; a
-# labelled filesystem needs neither.
-cat > "$WORK/probe.sh" <<'PROBE'
-#!/bin/sh
-# Runs inside the booted image. Reports over the serial console.
-say() { echo "LODE-TEST $1: $2"; }
-
-URL=http://127.0.0.1:7865
-i=0
-while [ "$i" -lt 90 ]; do
-    curl -sf -o /dev/null --max-time 2 "$URL/" && break
-    sleep 2
-    i=$((i + 1))
-done
-
-say server "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$URL/")"
-TOKEN=$(curl -s --max-time 10 "$URL/" | sed -n 's/.*data-token="\([a-f0-9]*\)".*/\1/p')
-say token-length "${#TOKEN}"
-say untokened "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$URL/api/disks")"
-say foreign-origin "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-    -H "X-Lode-Token: $TOKEN" -H 'Origin: http://evil.example' "$URL/api/disks")"
-say catalogue "$(curl -s --max-time 10 -H "X-Lode-Token: $TOKEN" "$URL/api/catalogue" |
-    grep -o '"id":' | wc -l)"
-say disks "$(curl -s --max-time 10 -H "X-Lode-Token: $TOKEN" "$URL/api/disks")"
-say firmware "$(ls /lib/firmware 2>/dev/null | wc -l)"
-say nm "$(systemctl is-active NetworkManager.service)"
-say drm "$(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
-say kiosk "$(systemctl is-active lode-kiosk.service)"
-say lodestone "$(lodestone --version 2>&1 | head -1)"
-say DONE ok
-PROBE
-
-mkfs.vfat -C -F 32 -n LODEPROBE "$WORK/probe.img" 49152 >/dev/null
-mcopy -o -i "$WORK/probe.img" "$WORK/probe.sh" ::/probe.sh
-
 # The command line comes out of the image's own grub.cfg rather than being written
 # here. That is the point: run 1 proves GRUB loads the menu, and this proves the
-# command line in that menu actually boots into a working installer. A line invented
-# by the test would prove neither.
+# command line in that menu boots into a working installer. A line invented by the
+# test would prove neither.
 xorriso -osirrox on -indev "$ISO" -extract /EFI/BOOT/grub.cfg "$WORK/grub.cfg" \
     >/dev/null 2>&1 || fail "could not extract grub.cfg from the image"
 SHIPPED=$(sed -n 's|^[[:space:]]*linux[[:space:]]\+/live/vmlinuz[[:space:]]\+||p' \
@@ -204,39 +194,37 @@ SHIPPED=$(sed -n 's|^[[:space:]]*linux[[:space:]]\+/live/vmlinuz[[:space:]]\+||p
 [ -n "$SHIPPED" ] || fail "no 'linux /live/vmlinuz' line found in the image's grub.cfg"
 ok "using the image's own command line: $SHIPPED"
 
-# `quiet` is dropped so a failure in run 2 is diagnosable, and systemd.run= is added
-# to carry the probe. systemd.run comes from systemd-run-generator, which is already
-# in the image; nothing is installed for the test.
+# The checks that have to run inside the image are a unit in the image:
+# lode-selftest.service, gated on `lode.selftest` on the kernel command line and
+# inert without it. That is a feature rather than a test hook -- someone whose screen
+# stayed black can boot with it and get the facts that decide why -- and it avoids
+# three failure modes that `systemd.run=` has, each of which cost a run here:
 #
-# The probe is detached with setsid and `&`, which is not a style choice.
-# systemd.run= builds a Type=oneshot unit that the boot waits for, so a probe that
-# blocks in the foreground waiting for the installer's server deadlocks against it:
-# the server is wanted by multi-user.target, which cannot be reached until the
-# oneshot finishes. Observed as a boot that goes silent at
-# "Starting kernel-command-line.service" and never returns. Detaching lets the boot
-# carry on and the probe watch it from the side.
+#   - systemd.run= builds a Type=oneshot unit, and when its main process exits
+#     systemd kills the rest of the unit's cgroup. A probe backgrounded with
+#     `setsid ... &` returns immediately and is then killed, so nothing is reported.
+#   - Its success action defaults to `exit`, which in PID 1 means poweroff: the
+#     machine shut down at 45 seconds.
+#   - Run in the foreground instead, it blocks the unit the boot is waiting on.
+#
+# `plymouth.enable=0` keeps the splash from taking the console, and the extra
+# `console=ttyS0` is last so it becomes /dev/console and the unit's output lands on
+# the serial port this script reads. The shipped line names tty0 last, which is right
+# for a screen.
 APPEND="$(printf '%s' "$SHIPPED" | sed 's/\bquiet\b//; s/\bsplash\b//')"
-#
-# systemd.run_success_action=none is required, not tidiness. The generator defaults it
-# to `exit`, which in PID 1 means poweroff: the detached probe returns immediately,
-# the unit succeeds, and the machine shuts down at about 45 seconds with the probe
-# killed before it could report anything. Observed exactly that.
-APPEND="$APPEND systemd.run_success_action=none systemd.run_failure_action=none"
-APPEND="$APPEND systemd.run=\"sh -c 'mkdir -p /mnt/probe; mount -L LODEPROBE /mnt/probe; setsid sh /mnt/probe/probe.sh > /dev/ttyS0 2>&1 &'\""
+APPEND="$APPEND lode.selftest=1 plymouth.enable=0 console=ttyS0,115200"
 
 run_qemu "$PROBE_TIMEOUT" \
-    -drive file="$WORK/probe.img",format=raw,if=none,id=probe \
-    -device virtio-blk-pci,drive=probe \
     -kernel "$WORK/vmlinuz" \
     -initrd "$WORK/initrd.img" \
     -append "$APPEND"
 
-saw "LODE-TEST" || fail "the in-image probe never ran"
+saw "lode-selftest" || fail "lode-selftest.service never ran"
 
-exp() { console | sed -n "s/^.*LODE-TEST $1: \\(.*\\)\$/\\1/p" | tail -1; }
+exp() { console | sed -n "s/^.*lode-selftest $1: \\(.*\\)\$/\\1/p" | tail -1; }
 
-saw "LODE-TEST DONE" || fail "the probe started but did not finish"
-ok "the probe ran to completion inside the booted image"
+saw "lode-selftest done: ok" || fail "the self-test started but did not finish"
+ok "lode-selftest.service ran to completion inside the booted image"
 
 [ "$(exp server)" = "200" ] || fail "the installer server answered '$(exp server)', not 200"
 ok "the installer's server answers on loopback"
@@ -273,7 +261,7 @@ fw=$(exp firmware)
 [ "${fw:-0}" -ge 10 ] || fail "only '$fw' firmware directories are present"
 ok "device firmware is present ($fw entries under /lib/firmware)"
 
-[ "$(exp nm)" = "active" ] || fail "NetworkManager is '$(exp nm)'"
+[ "$(exp network-manager)" = "active" ] || fail "NetworkManager is '$(exp network-manager)'"
 ok "NetworkManager is running"
 
 case "$(exp lodestone)" in

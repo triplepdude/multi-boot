@@ -1,0 +1,24 @@
+# Report whether this machine can run the installer.
+#
+# Gated on `lode.selftest` on the kernel command line, so it is inert on an ordinary
+# boot. Enabled rather than conditional-by-installation because the people who need it
+# are the ones whose screen stayed black, and telling them to enable a unit first is
+# not a diagnostic.
+[Unit]
+Description=lodestone installer self-test
+ConditionKernelCommandLine=lode.selftest
+After=lode-installer.service NetworkManager.service systemd-udev-settle.service
+Wants=lode-installer.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/lode-selftest
+# journal+console so it lands on whatever the system console is -- a screen, or a
+# serial port on a machine being diagnosed remotely.
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

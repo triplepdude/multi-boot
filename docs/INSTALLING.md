@@ -105,6 +105,25 @@ The usual cause is a GPU with no kernel driver; boot the "no graphics" entry, wh
 leaves the installer running and reachable over an SSH port-forward, or provision from
 the command line as below.
 
+To get the facts that decide it without needing a working browser, add
+`lode.selftest=1` to the kernel command line — press `e` on the menu entry in GRUB,
+append it to the `linux` line, then F10. The image prints a short report to the
+screen:
+
+```
+lode-selftest server: 200
+lode-selftest firmware: 142
+lode-selftest network-manager: active
+lode-selftest interfaces: enp0s3 wlp2s0
+lode-selftest drm: card0 renderD128
+lode-selftest kiosk: failed
+```
+
+That is usually enough to tell which of the four things went wrong: the server did not
+start, the firmware is missing, there is no network interface, or there is no DRM
+device for the interface to draw on. Adding `console=ttyS0,115200` as well sends the
+same report to a serial port, which is how to capture it from another machine.
+
 ## The command-line tool
 
 For a Linux machine that already has the tooling. Nothing here needs a USB stick to try
