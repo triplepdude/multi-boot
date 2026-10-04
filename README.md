@@ -183,7 +183,7 @@ still missing — reproducible builds above all.
 | `lode-cli` | the `lodestone` binary |
 | `lode-iso` | ISO9660 probing and boot-recipe detection, written as an untrusted-input parser |
 | `lode-boot` | generates the GRUB menu; every config validated by `grub-script-check` |
-| `lode-unlock` | the static helper that runs inside a distro's initramfs, 516 KiB |
+| `lode-unlock` | the static helper that runs inside a distro's initramfs, 505 KiB |
 | `lode-catalog` | the installer's planner: OS catalogue, per-OS encryption, space arithmetic |
 | `lode-installer` | the graphical installer: a loopback web UI over the planner and provisioner |
 

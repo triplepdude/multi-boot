@@ -269,6 +269,14 @@ case "$(exp lodestone)" in
     *)           fail "lodestone did not run: $(exp lodestone)" ;;
 esac
 
+# A login prompt on the serial port would be a passwordless root shell reachable
+# through a BMC on server hardware, which is not the same bargain as the deliberate
+# one on Alt+F2.
+case "$(exp serial-getty)" in
+    masked) ok "the serial port is output only: serial-getty is masked" ;;
+    *)      fail "serial-getty@ttyS0 is '$(exp serial-getty)', not masked" ;;
+esac
+
 case "$(exp drm)" in
     *card*) ok "a DRM device is present for the kiosk to draw on ($(exp drm))" ;;
     *)      fail "no DRM device appeared, so the graphical interface cannot start" ;;

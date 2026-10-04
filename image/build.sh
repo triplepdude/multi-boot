@@ -357,6 +357,20 @@ ln -sf ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 systemctl mask apt-daily.timer apt-daily-upgrade.timer \
     systemd-timesyncd.service >/dev/null 2>&1 || true
 
+# No login prompt on the serial port.
+#
+# The kernel command line names console=ttyS0 so that a machine where the installer
+# does not come up can be diagnosed from outside it. systemd's getty generator reads
+# that and helpfully offers a login there too -- and since root has no password, that
+# is a root shell over the serial port.
+#
+# A passwordless shell on Alt+F2 is deliberate and documented: anyone who can press it
+# is already holding the machine. A serial port is not the same bargain. On server
+# hardware it is commonly wired to a BMC, which is reachable over the network by
+# whoever administers the lights-out controller. Output goes out; nothing comes in.
+systemctl mask serial-getty@ttyS0.service serial-getty@ttyS1.service \
+    >/dev/null 2>&1 || true
+
 if command -v plymouth-set-default-theme >/dev/null; then
     plymouth-set-default-theme spinner >/dev/null 2>&1 || true
 fi
@@ -480,6 +494,9 @@ cp "$LODE_OUT/$LODE_NAME.packages" "$STAGE/packages.txt"
 # captured from outside it, and on hardware with no serial port the parameter is
 # simply inert. The order matters: the last `console=` becomes /dev/console, so tty0
 # is named last to keep the screen as the system console on real hardware.
+#
+# This is output only: the customise hook masks serial-getty, because systemd would
+# otherwise read console=ttyS0 and offer a login there, and root has no password.
 CMDLINE="boot=live components quiet splash console=ttyS0,115200 console=tty0"
 
 say "generating the boot menu"
