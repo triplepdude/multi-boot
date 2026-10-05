@@ -60,7 +60,13 @@
     <p>Pick as many as fit. Each is downloaded and checked against a recorded
        SHA-256 before anything is written.</p>
   </header>
-  <div class="grid" id="catalog"></div>
+  <div class="row filter">
+    <input type="search" id="catalog-filter" spellcheck="false"
+           placeholder="Filter by name, desktop or family&#8230;"
+           aria-label="Filter the list of operating systems">
+    <span class="note" id="catalog-count" aria-live="polite"></span>
+  </div>
+  <div id="catalog"></div>
 
   <div class="own">
     <h2>Or use an image you already have</h2>

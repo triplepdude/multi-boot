@@ -59,6 +59,13 @@ pub struct OsSummary {
     pub released: Option<String>,
     /// The project's own page, if recorded.
     pub website: Option<String>,
+    /// Why this entry's digest did not come from its publisher's own SHA-256 file,
+    /// when it did not.
+    ///
+    /// Carried through to the page rather than dropped, because the one thing a
+    /// person choosing an image cannot find out for themselves is how hard the
+    /// check on it actually is.
+    pub digest_note: Option<String>,
 }
 
 /// What `/api/catalog` returns.
@@ -485,6 +492,7 @@ pub fn route(app: &Arc<App>, req: &Request) -> Response {
                     bytes: e.bytes,
                     released: e.released.clone(),
                     website: e.website.clone(),
+                    digest_note: e.digest_note.clone(),
                 })
                 .collect(),
         }),
@@ -569,6 +577,7 @@ mod tests {
                 has_loopback_cfg: false,
                 website: None,
                 released: None,
+                digest_note: None,
             }],
         }
     }

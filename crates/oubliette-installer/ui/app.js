@@ -176,40 +176,122 @@ async function loadCatalog() {
   renderCatalog();
 }
 
-function renderCatalog() {
-  const grid = $("#catalog");
-  grid.replaceChildren();
+/* The families, in the order they are shown, with the name a person would use for
+ * the group rather than the initramfs generator's. The grouping is not decoration:
+ * which family an image belongs to is the thing that decides whether it can be booted
+ * from a file at all, so it is the honest way to divide a list this long. */
+const FAMILIES = [
+  ["casper", "Ubuntu family"],
+  ["live-boot", "Debian family"],
+  ["dracut", "Fedora family"],
+  ["archiso", "Arch family"],
+  ["efi-chainload", "Chainloaded"],
+  ["unknown", "Not recognized"],
+];
 
-  for (const os of state.catalog) {
-    const key = `cat:${os.id}`;
-    const on = state.picked.has(key);
-    grid.append(el("button", {
-      type: "button",
-      class: "os",
-      "aria-pressed": on ? "true" : "false",
-      onclick: () => toggle(key, { source: { catalog: os.id }, label: os.name }),
-    },
-      el("div", { class: "name", text: os.name }),
-      el("div", { class: "desc", text: os.description }),
-      el("div", { class: "meta", text: `${bytes(os.bytes)}${os.released ? " · " + os.released : ""}` })));
+function familyLabel(recipe) {
+  const hit = FAMILIES.find(([r]) => r === recipe);
+  return hit ? hit[1] : recipe;
+}
+
+/* Matching is on the words a person would type, which includes the family name they
+ * can see on the heading above the card. */
+function matchesFilter(os, needle) {
+  if (!needle) return true;
+  const haystack = [os.name, os.description, familyLabel(os.recipe), os.recipe]
+    .join(" ")
+    .toLowerCase();
+  return needle.split(/\s+/).every((word) => haystack.includes(word));
+}
+
+function osCard(key, name, desc, meta, note, onclick) {
+  const on = state.picked.has(key);
+  return el("button", {
+    type: "button",
+    class: "os",
+    "aria-pressed": on ? "true" : "false",
+    onclick,
+  },
+    el("div", { class: "name", text: name }),
+    el("div", { class: "desc", text: desc }),
+    el("div", { class: "meta", text: meta }),
+    /* Shown rather than kept in a comment in the catalog file: how hard the check on
+     * an image is cannot be worked out by the person choosing it. */
+    note ? el("div", { class: "caution", text: note }) : null);
+}
+
+function renderCatalog() {
+  const host = $("#catalog");
+  host.replaceChildren();
+
+  const needle = ($("#catalog-filter")?.value || "").trim().toLowerCase();
+  let shown = 0;
+  let kept = 0;
+
+  for (const [recipe, label] of FAMILIES) {
+    /* A selection stays on screen even when the filter would hide it. Losing sight
+     * of something already chosen, with no way to tell it is still chosen, is worse
+     * than a slightly longer list. */
+    const group = state.catalog.filter(
+      (os) => os.recipe === recipe
+        && (matchesFilter(os, needle) || state.picked.has(`cat:${os.id}`)),
+    );
+    if (group.length === 0) continue;
+
+    const grid = el("div", { class: "grid" });
+    for (const os of group) {
+      const key = `cat:${os.id}`;
+      grid.append(osCard(
+        key,
+        os.name,
+        os.description,
+        `${bytes(os.bytes)}${os.released ? " · " + os.released : ""}`,
+        os.digestNote,
+        () => toggle(key, { source: { catalog: os.id }, label: os.name }),
+      ));
+    }
+    host.append(el("h2", { class: "family", text: label }), grid);
+    const matched = group.filter((os) => matchesFilter(os, needle)).length;
+    shown += matched;
+    kept += group.length - matched;
   }
 
-  for (const [path, probed] of state.local) {
-    const key = `local:${path}`;
-    const on = state.picked.has(key);
-    grid.append(el("button", {
-      type: "button",
-      class: "os",
-      "aria-pressed": on ? "true" : "false",
-      onclick: () => toggle(key, { source: { local: path }, label: probed.name }),
-    },
-      el("div", { class: "name", text: probed.name }),
-      el("div", { class: "desc", text: `your own image · ${probed.recipe}` }),
-      el("div", { class: "meta", text: bytes(probed.bytes) })));
+  if (state.local.size > 0) {
+    const grid = el("div", { class: "grid" });
+    for (const [path, probed] of state.local) {
+      const key = `local:${path}`;
+      grid.append(osCard(
+        key,
+        probed.name,
+        `your own image · ${probed.recipe}`,
+        bytes(probed.bytes),
+        null,
+        () => toggle(key, { source: { local: path }, label: probed.name }),
+      ));
+    }
+    host.append(el("h2", { class: "family", text: "Your own images" }), grid);
+  }
+
+  const count = $("#catalog-count");
+  if (count) {
+    const total = state.catalog.length;
+    count.textContent = needle
+      ? `${shown} of ${total} match`
+      : `${total} available`;
+  }
+  if (needle && shown === 0) {
+    host.append(el("p", {
+      class: "note",
+      text: kept > 0
+        ? "Nothing matches that. What is left above is what you have already picked."
+        : "Nothing matches that.",
+    }));
   }
 
   nextButton("systems").disabled = state.picked.size === 0;
 }
+
+$("#catalog-filter").addEventListener("input", renderCatalog);
 
 function toggle(key, entry) {
   if (state.picked.has(key)) {

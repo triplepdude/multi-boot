@@ -447,6 +447,31 @@ output {
   color: var(--text-faint);
 }
 
+/* The digest note. Amber rather than red: it is a weaker check, not a broken one. */
+.os .caution {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e8c37a;
+}
+
+/* Family headings. The list is long enough that it needs dividing, and the family is
+   what decides whether an image boots from a file at all. */
+h2.family {
+  margin: 22px 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+}
+
+h2.family:first-child { margin-top: 4px; }
+
+.filter { margin-bottom: 4px; align-items: center; }
+.filter input { flex: 1; }
+.filter .note { white-space: nowrap; }
+
 .own {
   margin-top: 12px;
   padding-top: 20px;

@@ -69,6 +69,21 @@ pub struct OsEntry {
     /// Release date as published, free-form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released: Option<String>,
+    /// Why this entry's digest did not come from a SHA-256 file its publisher
+    /// published, when it did not.
+    ///
+    /// The rule for the shipped catalog is that every `sha256` is copied from the
+    /// publisher's own checksum file, because a digest we computed ourselves is only
+    /// as trustworthy as whatever we checked it against. One distribution publishes no
+    /// SHA-256 at all, and leaving it out entirely is its own kind of answer, so the
+    /// exception is allowed and carries its explanation here rather than in a comment
+    /// nobody downstream can read. `None` means the rule held.
+    ///
+    /// This is shown in the interface beside the entry. It is deliberately a sentence
+    /// rather than a flag: a reader deciding whether to trust a digest needs to know
+    /// what was checked, not that something was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_note: Option<String>,
 }
 
 /// A published list of installable operating systems.
@@ -627,6 +642,7 @@ mod tests {
             has_loopback_cfg: false,
             website: None,
             released: None,
+            digest_note: None,
         }
     }
 

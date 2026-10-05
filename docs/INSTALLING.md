@@ -152,12 +152,31 @@ network, then switch back with Alt+F1. A missing network is not a dead end: the
 "use an image you already have" box takes a path to an ISO on any disk the machine can
 read, which is also how you install something not in the catalog.
 
-**On the catalog.** The images on offer are pinned to exact versions, each with the
-SHA-256 its publisher recorded. That means the list goes stale: when a distribution
-makes a point release, the URL starts returning a different file and the download is
-rejected. That is the intended behavior, not a bug — the digest is the only thing
-standing between a hostile mirror and a booted image. Use your own ISO, or pass a
-newer catalog with `oubliette-installer --catalog mine.toml`.
+**On the catalog.** Thirty-eight systems are on offer, grouped by initramfs family —
+the Ubuntu family (Ubuntu and its flavors, Linux Mint), the Debian family (Debian's
+seven desktops, Kali, Parrot OS, LMDE, Devuan), the Fedora family (Workstation and ten
+spins) and Arch. The filter box above the list matches on name, desktop and family, so
+typing `kde` or `debian family` narrows it. Everything that boots from an ISO file at
+all belongs to one of those four families; see [the boot chain](BOOT-CHAIN.md) for why.
+
+Each is pinned to an exact version with the SHA-256 its publisher recorded. That means
+the list goes stale: when a distribution makes a point release, the URL starts
+returning a different file and the download is rejected. That is the intended behavior,
+not a bug — the digest is the only thing standing between a hostile mirror and a booted
+image. Use your own ISO, or pass a newer catalog with
+`oubliette-installer --catalog mine.toml`.
+
+Two entries are worth knowing about before you pick them:
+
+- **Parrot OS** publishes no SHA-256 for its images, only MD5. Those two entries carry
+  a note saying so, shown on the card: the digest was computed from a download whose
+  MD5 matched Parrot's own `signed-hashes.txt`. That is a weaker check than every other
+  entry here and a stronger one than Parrot's instructions give you.
+- **Kali Linux** is pinned to 2025.3, which is the last release Kali published over
+  HTTPS — newer ones are distributed by BitTorrent only, and nothing here downloads
+  torrents. It is a live system with `apt`, so it updates itself once booted. If you
+  want the current release, fetch the torrent yourself and use the "image you already
+  have" box.
 
 **On passphrases.** One per container, and they must all differ. Unlocking tries every
 vault slot and takes the first that opens, so two containers sharing a passphrase
