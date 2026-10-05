@@ -86,6 +86,7 @@ on laptops. Three things keep it from being quiet about it:
 | `OUBLIETTE_SKIP_GROUPS` | *(none)* | comma-separated groups from `packages.list` to leave out |
 | `OUBLIETTE_COMPRESSION` | `zstd` | squashfs compressor |
 | `OUBLIETTE_KEEP_WORK` | `0` | keep the chroot and staging tree for inspection |
+| `OUBLIETTE_REUSE_ROOT` | `0` | rebuild from the previous root filesystem — see below |
 | `SOURCE_DATE_EPOCH` | last commit | every date recorded in the image: squashfs, ISO, ESP |
 
 ### Archive keys
@@ -100,6 +101,25 @@ When that happens the script fetches Debian's archive keys from
 whatever that host served, whereas the fingerprints are in the repository where a
 change to them is a reviewable diff. A key that is not on the list is fatal, not a
 warning. Pass `OUBLIETTE_KEYRING=/path/to/keyring.gpg` to supply your own instead.
+
+## Rebuilding without bootstrapping again
+
+Bootstrapping Debian is most of the build. `OUBLIETTE_REUSE_ROOT=1` reuses the root
+filesystem left behind by a previous `OUBLIETTE_KEEP_WORK=1` build, which turns a
+ten-minute rebuild into roughly the time it takes to compress the result.
+
+It reuses Debian's work, not ours. The overlay, the three binaries and the customize
+step are all re-applied, so an edited unit file or a rebuilt binary does reach the
+image. That is worth stating because it was not always true: those steps used to run
+only as part of the bootstrap, so a reused root silently kept the previous build's
+copies, and an image was built, booted and measured whose units still had their
+pre-rename names.
+
+The one thing it cannot do is notice a file the overlay has stopped providing —
+copying files in cannot remove one, and a rename leaves the old unit behind along
+with its enable symlink. So the overlay's file list is recorded with each build, and
+a build that finds the list has changed stops and tells you to run a full one once.
+Expect that after adding, removing or renaming anything under `image/overlay/`.
 
 ## Reproducibility
 

@@ -291,6 +291,7 @@ if [ "$OUBLIETTE_REUSE_ROOT" = "1" ]; then
 Run a full build first."
     OUBLIETTE_KEEP_WORK=1
 else
+    unmount_under_work
     rm -rf "$OUBLIETTE_WORK"
 fi
 mkdir -p "$OUBLIETTE_WORK" "$OUBLIETTE_OUT"
@@ -384,7 +385,15 @@ fi
 
 # The initramfs must be rebuilt after live-boot is installed, or it has no hook for
 # finding the squashfs and the kernel panics on a root that does not exist.
-update-initramfs -u -k all
+#
+# OUBLIETTE_INITRAMFS_IS_CURRENT is set only by the OUBLIETTE_REUSE_ROOT path, where
+# live-boot is already in the initramfs and nothing being re-applied reaches it. See
+# the comment there for why skipping it is what keeps that path out of /proc.
+if [ "${OUBLIETTE_INITRAMFS_IS_CURRENT:-0}" = 1 ]; then
+    echo "keeping the existing initramfs"
+else
+    update-initramfs -u -k all
+fi
 
 # Build the linker cache now, and record that /etc is current.
 #
@@ -395,6 +404,20 @@ update-initramfs -u -k all
 ldconfig
 touch /etc/.updated /var/.updated
 
+# ldconfig's auxiliary cache is removed, not kept. It records a (device, inode, size,
+# ctime) tuple per library so that a later ldconfig can skip files that have not
+# changed -- an optimization for a system that runs ldconfig repeatedly, which a
+# read-only live image never does. The linker reads /etc/ld.so.cache, which is kept
+# and which is byte-identical between builds.
+#
+# It also has to go for the image to be reproducible at all: those tuples differ
+# between two builds of the same tree, and this file was the single remaining
+# difference between them once the overlay was being re-applied properly -- 3235 of
+# its 28228 bytes, which the compressor then spread over 1.7 MB of the image. The
+# older build hid it by never re-running ldconfig on a reused root, so the file was
+# inherited unchanged rather than being right.
+rm -rf /var/cache/ldconfig
+
 # Shrink what is about to be squashed. apt lists and docs are of no use on a live
 # system and are a surprising fraction of the total.
 apt-get clean
@@ -403,9 +426,98 @@ rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man \
 HOOK
 chmod +x "$CUSTOMIZE"
 
+# Everything below needs the work tree to be safe to delete. A bind mount left inside
+# it would make `rm -rf` descend into the host's own /dev, so nothing removes the work
+# tree without calling this first, and the chroot mounts are torn down by a trap as
+# well. Lazy unmount, because a leaked mount is already an abnormal state and the aim
+# here is to make deletion safe rather than to diagnose it.
+unmount_under_work() {
+    [ -r /proc/self/mounts ] || return 0
+    awk -v d="$OUBLIETTE_WORK/" 'index($2, d) == 1 {print $2}' /proc/self/mounts \
+        | sort -r | while IFS= read -r mp; do umount -l "$mp" 2>/dev/null || true; done
+}
+
+# /proc and /sys for a bare chroot. mmdebstrap provides these for its own hooks; the
+# OUBLIETTE_REUSE_ROOT path has to, because systemctl refuses to work out whether it is
+# looking at a running system or a tree without them and says so on every call
+# ("Your mileage may vary") before guessing.
+chroot_fs_up() {
+    mount -t proc proc "$ROOT/proc"
+    mount -t sysfs sysfs "$ROOT/sys"
+}
+chroot_fs_down() {
+    umount "$ROOT/sys" 2>/dev/null || true
+    umount "$ROOT/proc" 2>/dev/null || true
+}
+
+# The list of files the overlay installs, relative to the root. Kept in the work tree
+# rather than inside the root, so it never ships in the image; a reused build needs the
+# same work tree anyway, since that is where the root it is reusing lives.
+OVERLAY_MANIFEST="$OUBLIETTE_WORK/overlay.manifest"
+overlay_files() {
+    ( cd "$HERE/overlay" && find . \( -type f -o -type l \) | sed 's|^\./||' | sort )
+}
+
 if [ "$OUBLIETTE_REUSE_ROOT" = "1" ]; then
 
 say "reusing the existing root filesystem (OUBLIETTE_REUSE_ROOT=1)"
+
+# Reuse exists to skip Debian's bootstrap, which is the slow part. It must not also
+# freeze the files this repository owns, which is what it used to do: the overlay, the
+# binaries and the customize step all ran as mmdebstrap hooks, so a reused root kept
+# whatever the first build had put there. Editing a unit file and rebuilding then
+# produced an image that still ran the old one, with nothing saying so.
+#
+# That is not hypothetical. It is how an image whose units were still named lode-*
+# came to be built, booted and measured after the project had been renamed to
+# oubliette. The image boot test is what caught it: oubliette-selftest.service never
+# ran, because in that root it was still called lode-selftest.service.
+#
+# So the overlay and the binaries are re-applied below. What copying cannot do is
+# notice a file the overlay has stopped providing: a rename leaves the old unit behind
+# and its enable symlink with it. Rather than guess at cleaning that up, a changed file
+# set is refused outright. One full build is cheap and certain; an image that boots the
+# wrong unit is neither.
+if [ ! -f "$OVERLAY_MANIFEST" ]; then
+    die "no overlay manifest in $OUBLIETTE_WORK, so there is no way to tell which of
+this root's files the overlay no longer provides.
+Build once without OUBLIETTE_REUSE_ROOT."
+fi
+overlay_files > "$OUBLIETTE_WORK/overlay.now"
+if ! cmp -s "$OVERLAY_MANIFEST" "$OUBLIETTE_WORK/overlay.now"; then
+    diff "$OVERLAY_MANIFEST" "$OUBLIETTE_WORK/overlay.now" \
+        | sed -n 's/^< /         gone: /p; s/^> /         new:  /p' >&2
+    die "the overlay's file list has changed since this root was built (above).
+A reused root cannot be corrected for added or removed files.
+Build once without OUBLIETTE_REUSE_ROOT."
+fi
+rm -f "$OUBLIETTE_WORK/overlay.now"
+
+say "re-applying the overlay and the binaries"
+cp -a "$HERE/overlay/." "$ROOT/"
+install -D -m 0755 "$BIN_DIR/oubliette" "$ROOT/usr/bin/oubliette"
+install -D -m 0755 "$BIN_DIR/oubliette-installer" "$ROOT/usr/bin/oubliette-installer"
+install -D -m 0755 "$UNLOCK_BIN" "$ROOT/usr/lib/oubliette/oubliette-unlock"
+install -D -m 0755 "$REPO/boot/initramfs/oubliette-askpass" \
+    "$ROOT/usr/lib/oubliette/oubliette-askpass"
+
+# The customize step again, so an edited unit is actually enabled and the hostname,
+# the masks and the locale follow the tree.
+#
+# One difference from the bootstrap path: the initramfs is left alone. The rebuild
+# there exists to pick up live-boot, and a reused root already has it in the
+# initramfs; nothing the overlay installs reaches one. Rebuilding it anyway would be
+# the one step in this path whose output is not known to be reproducible, since
+# initramfs-tools stamps what it generates, so a second build could differ from the
+# first for no reason anybody asked for.
+say "re-running the customize step"
+cp "$CUSTOMIZE" "$ROOT/tmp/customize.sh"
+trap 'chroot_fs_down' EXIT
+chroot_fs_up
+chroot "$ROOT" env OUBLIETTE_INITRAMFS_IS_CURRENT=1 /tmp/customize.sh
+chroot_fs_down
+trap - EXIT
+rm -f "$ROOT/tmp/customize.sh"
 
 else
 
@@ -445,6 +557,10 @@ mmdebstrap \
     "$OUBLIETTE_SUITE" "$ROOT" "$OUBLIETTE_MIRROR"
 
 fi
+
+# Record which files the overlay owns, for the benefit of a later reused build. After
+# both paths, so a root built today can be checked against the overlay tomorrow.
+overlay_files > "$OVERLAY_MANIFEST"
 
 # What went in, recorded next to the image. Someone auditing a built image should not
 # have to unpack it to find out.
@@ -637,6 +753,7 @@ sha256sum "$ISO" | tee "$ISO.sha256"
 
 if [ "$OUBLIETTE_KEEP_WORK" != "1" ]; then
     say "cleaning up the build tree (OUBLIETTE_KEEP_WORK=1 to keep it)"
+    unmount_under_work
     rm -rf "$OUBLIETTE_WORK"
 fi
 
