@@ -178,6 +178,19 @@ pub enum BootError {
     /// An image's path contained something that cannot be quoted safely.
     #[error("image path {0:?} contains a single quote, which cannot be quoted for GRUB")]
     UnquotablePath(String),
+    /// An image's path cannot survive a kernel command line.
+    #[error(
+        "image path {path:?} contains {what}, which cannot survive the kernel command \
+         line: every family here is told where its ISO is through a parameter such as \
+         iso-scan/filename=, and the kernel splits that line on whitespace.\n  \
+         Give it a name without it, with `oubliette catalog-add --name <name>`."
+    )]
+    UnusablePath {
+        /// The offending path.
+        path: String,
+        /// What is wrong with it, named so the message is actionable.
+        what: &'static str,
+    },
     /// A dracut image had no volume identifier recorded.
     #[error(
         "image {0:?} needs a volume identifier for root=live:CDLABEL=, but none was \
@@ -196,6 +209,38 @@ fn grub_single_quote(s: &str) -> Result<String, BootError> {
         return Err(BootError::UnquotablePath(s.to_string()));
     }
     Ok(format!("'{s}'"))
+}
+
+/// Reject an image path that cannot be carried on a kernel command line.
+///
+/// Quoting it inside `grub.cfg` is not enough and was the bug here. `set iso_path=` was
+/// correctly single-quoted, but the same path also goes into a kernel parameter --
+/// `iso-scan/filename=`, `findiso=`, `img_loop=` -- and those are handed to the kernel
+/// as one flat line that it splits on whitespace. An image called
+/// `Windows 11 Pro.iso` produced a menu entry that passed `grub-script-check`, looked
+/// right, and asked casper to find `/isos/Windows`.
+///
+/// So this refuses rather than mangles. The alternative, supporting spaces, means
+/// getting quoting right through GRUB's parser, the kernel's own command-line parser,
+/// and then the shell in each of five families' initramfs scripts; none of that is
+/// verifiable from here, and a stick that fails to boot on another machine is the
+/// expensive way to find out. The name on the stick is chosen by this tool, so there
+/// is always a safe one available.
+/// Takes either the on-stick name or the full payload path: the test is on characters,
+/// so both answer the same question. The command-line tool calls it when a name is
+/// chosen, so the refusal arrives at `catalog-add` rather than at `boot-install`.
+pub fn check_path_usable(path: &str) -> Result<(), BootError> {
+    let what = if path.contains(|c: char| c.is_whitespace()) {
+        "whitespace"
+    } else if path.contains(|c: char| c.is_control()) {
+        "a control character"
+    } else {
+        return Ok(());
+    };
+    Err(BootError::UnusablePath {
+        path: path.to_string(),
+        what,
+    })
 }
 
 /// A menu entry title, with characters GRUB would mis-parse replaced.
@@ -231,6 +276,9 @@ fn candidates_for(recipe: BootRecipe) -> Option<&'static KernelCandidates> {
 /// Build the family's kernel command line, excluding the kernel path itself.
 fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String, BootError> {
     let iso_path = opts.payload.iso_path(&iso.path);
+    // Checked here, where the path becomes a kernel parameter rather than a quoted
+    // GRUB string. Every recipe below that boots a kernel puts it on that line.
+    check_path_usable(&iso_path)?;
     let mut args: Vec<String> = Vec::new();
 
     match iso.recipe {
@@ -356,17 +404,32 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
     let args = cmdline(iso, opts, persistent)?;
 
     // Probe for the kernel at boot rather than recording a path that will rot.
+    //
+    // Both halves of the pair are tested, not just the kernel. Testing only the kernel
+    // made every pair after the first with the same kernel path unreachable: CASPER
+    // lists /casper/vmlinuz three times, against initrd, initrd.lz and initrd.gz, and
+    // the first branch always won. An Ubuntu-family image shipping vmlinuz with
+    // initrd.lz -- which is what older releases and several derivatives ship -- got
+    // `initrd (loop)/casper/initrd`, a file that is not there, so the entry failed at
+    // boot on someone else's machine while looking correct here. The pairs were written
+    // to cover exactly that case and could not.
     for (i, (kernel, initrd)) in cands.pairs.iter().enumerate() {
         let keyword = if i == 0 { "if" } else { "elif" };
-        out.push_str(&format!("    {keyword} [ -f (loop){kernel} ]; then\n"));
+        out.push_str(&format!(
+            "    {keyword} [ -f (loop){kernel} -a -f (loop){initrd} ]; then\n"
+        ));
         out.push_str(&format!("        linux (loop){kernel} {args}\n"));
         out.push_str(&format!("        initrd (loop){initrd}\n"));
     }
     out.push_str("    else\n");
     out.push_str("        echo 'No kernel found at any known path for this family.'\n");
     out.push_str("        echo 'Tried:'\n");
-    for (kernel, _) in cands.pairs {
-        out.push_str(&format!("        echo '  (loop){kernel}'\n"));
+    for (kernel, initrd) in cands.pairs {
+        // Both, because both are now required for a branch to be taken; listing only
+        // the kernel would send someone looking for a kernel that is present.
+        out.push_str(&format!(
+            "        echo '  (loop){kernel} + (loop){initrd}'\n"
+        ));
     }
     out.push_str("        read\n");
     out.push_str("    fi\n}\n");
@@ -694,17 +757,83 @@ mod tests {
             &opts(),
         )
         .expect("generate");
-        assert!(
-            cfg.contains("if [ -f (loop)/boot/x86_64/loader/linux ]"),
-            "{cfg}"
+        // Both halves of each pair are tested. Testing only the kernel is what made
+        // the duplicate-kernel pairs unreachable; see the test below.
+        let want = format!(
+            "if [ -f (loop){} -a -f (loop){} ]",
+            "/boot/x86_64/loader/linux", "/boot/x86_64/loader/initrd"
         );
+        assert!(cfg.contains(&want), "{cfg}");
         assert!(
-            cfg.contains("elif [ -f (loop)/isolinux/vmlinuz0 ]"),
+            cfg.contains("elif [ -f (loop)/isolinux/vmlinuz0 -a -f (loop)/isolinux/initrd0.img ]"),
             "{cfg}"
         );
         // And a failure says what it tried, instead of dropping to a bare prompt.
         assert!(cfg.contains("No kernel found at any known path"), "{cfg}");
-        assert!(cfg.contains("echo '  (loop)/isolinux/vmlinuz0'"), "{cfg}");
+        assert!(
+            cfg.contains("echo '  (loop)/isolinux/vmlinuz0 + (loop)/isolinux/initrd0.img'"),
+            "{cfg}"
+        );
+    }
+
+    #[test]
+    fn every_candidate_pair_is_reachable() {
+        // The bug this guards: the probe tested only the kernel, so a pair whose kernel
+        // path equals an earlier pair's could never be selected. CASPER lists
+        // /casper/vmlinuz three times -- against initrd, initrd.lz and initrd.gz -- so
+        // an Ubuntu-family image shipping vmlinuz with initrd.lz was handed
+        // `initrd (loop)/casper/initrd`, which is not there, and the entry failed at
+        // boot while looking right here.
+        //
+        // Asserted structurally rather than by matching text, so it keeps holding if
+        // another family is added with overlapping kernel paths.
+        for recipe in [
+            BootRecipe::Casper,
+            BootRecipe::Dracut,
+            BootRecipe::LiveBoot,
+            BootRecipe::Archiso,
+        ] {
+            let cands = candidates_for(recipe).expect("a kernel-booting recipe");
+            let cfg = generate(&manifest(vec![iso("x.iso", recipe)]), &opts()).expect("generate");
+            for (kernel, initrd) in cands.pairs {
+                // Each pair must appear as its own condition naming both halves,
+                // which is the only way a later pair can be distinguished from an
+                // earlier one with the same kernel.
+                let cond = format!("[ -f (loop){kernel} -a -f (loop){initrd} ]");
+                assert!(
+                    cfg.contains(&cond),
+                    "{recipe:?}: no branch tests {cond}, so this pair is unreachable\n{cfg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_cannot_survive_the_kernel_command_line_is_refused() {
+        // The path is correctly single-quoted for `set iso_path=`, which is what made
+        // this hard to see: the same path also goes into iso-scan/filename= on a line
+        // the kernel splits on whitespace, so `Windows 11 Pro.iso` asked casper to
+        // find `/isos/Windows`. The generated file passed grub-script-check.
+        for bad in [
+            "Windows 11 Pro.iso",
+            "tabbed\tname.iso",
+            "newline\nname.iso",
+        ] {
+            let err = generate(&manifest(vec![iso(bad, BootRecipe::Casper)]), &opts())
+                .expect_err("a path the kernel line cannot carry must be refused");
+            assert!(
+                matches!(err, BootError::UnusablePath { .. }),
+                "{bad:?} gave {err:?}"
+            );
+            // The message has to say what to do about it.
+            assert!(err.to_string().contains("--name"), "{err}");
+        }
+        // A name without whitespace is still fine.
+        generate(
+            &manifest(vec![iso("Windows-11-Pro.iso", BootRecipe::Casper)]),
+            &opts(),
+        )
+        .expect("a safe name must still work");
     }
 
     #[test]

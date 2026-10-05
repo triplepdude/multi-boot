@@ -257,6 +257,22 @@ pub enum LayoutError {
         /// Minimum required.
         needed: u64,
     },
+    /// So many vault slots that their total size is not representable.
+    ///
+    /// Not a realistic request, but [`plan`] multiplies the count by
+    /// [`SLOT_SIZE`] and the count comes out of a recipe a person can edit. In a
+    /// release build that multiplication wraps instead of panicking, which would
+    /// hand the rest of the planner a vault far smaller than its own slot count
+    /// and let a container be placed on top of it.
+    #[error(
+        "{slots} vault slots of {SLOT_SIZE} bytes each is {}, which does not fit in a \
+         64-bit byte count",
+        "more than 16 exabytes"
+    )]
+    TooManyVaultSlots {
+        /// The requested slot count.
+        slots: usize,
+    },
     /// The requested ESP is below [`MIN_ESP_BYTES`].
     #[error("ESP of {0} bytes is below the {MIN_ESP_BYTES}-byte minimum for dependable FAT32")]
     EspTooSmall(u64),
@@ -316,6 +332,20 @@ fn align_up(value: u64, align: u64) -> u64 {
     }
 }
 
+/// [`align_up`] for a value that has not already been bounded by a device size.
+///
+/// Rounding up near the top of the range overflows, so the callers that work with
+/// numbers straight out of a recipe use this and report the error rather than wrapping.
+fn align_up_checked(value: u64, align: u64) -> Option<u64> {
+    debug_assert!(align.is_power_of_two());
+    let rem = value % align;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(align - rem)
+    }
+}
+
 /// Round `value` down to a multiple of `align`.
 fn align_down(value: u64, align: u64) -> u64 {
     debug_assert!(align.is_power_of_two());
@@ -363,7 +393,18 @@ pub fn plan(request: &LayoutRequest) -> Result<Layout, LayoutError> {
     }
 
     // Vault, then each container, each aligned.
-    let vault_bytes = align_up((request.vault_slots as u64) * SLOT_SIZE as u64, align);
+    //
+    // Checked, not plain: the loop below already uses checked_add, and this
+    // multiplication was the one piece of the same arithmetic left unguarded. Debug
+    // builds panicked on it; release builds wrapped, which is worse, because a wrapped
+    // vault_bytes is a vault region smaller than the slots it is supposed to hold and
+    // every container offset is then computed from it.
+    let vault_bytes = (request.vault_slots as u64)
+        .checked_mul(SLOT_SIZE as u64)
+        .and_then(|b| align_up_checked(b, align))
+        .ok_or(LayoutError::TooManyVaultSlots {
+            slots: request.vault_slots,
+        })?;
     let mut persistence_needed = vault_bytes;
     for c in &request.containers {
         persistence_needed = persistence_needed
@@ -603,7 +644,9 @@ impl Layout {
         }
         let persistence = self.persistence();
         assert!(
-            self.vault_bytes >= (self.vault_slots as u64) * SLOT_SIZE as u64,
+            // Saturating, so that a wrapped product cannot make this invariant pass by
+            // being small. The whole point of the check is to catch that case.
+            self.vault_bytes >= (self.vault_slots as u64).saturating_mul(SLOT_SIZE as u64),
             "vault region is smaller than its slots"
         );
         for (i, c) in self.containers.iter().enumerate() {
@@ -788,6 +831,46 @@ mod tests {
                 LayoutError::DeviceTooSmall { .. } | LayoutError::PayloadTooSmall(_)
             ),
             "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_slot_count_whose_total_size_overflows_is_an_error_not_a_wrap() {
+        // SLOT_SIZE is 2 MiB, so the product leaves u64 somewhere above 8.7e12 slots.
+        // The count comes from a recipe, which is a TOML file a person edits, and the
+        // only checks on it were "not zero" and "at least as many as there are
+        // containers". A debug build panicked here with "attempt to multiply with
+        // overflow"; a release build wrapped, producing a vault_bytes smaller than the
+        // slots it claims to hold, and every container offset is derived from that.
+        let mut req = LayoutRequest::new(256 * GIB);
+        req.vault_slots = usize::MAX;
+        let err = plan(&req).expect_err("an unrepresentable vault must be refused");
+        assert!(
+            matches!(err, LayoutError::TooManyVaultSlots { .. }),
+            "{err:?}"
+        );
+
+        // The smallest count that still overflows, to show the boundary is the
+        // arithmetic and not an arbitrary cap.
+        let just_over = (u64::MAX / SLOT_SIZE as u64) as usize + 1;
+        req.vault_slots = just_over;
+        assert!(
+            matches!(
+                plan(&req).expect_err("still unrepresentable"),
+                LayoutError::TooManyVaultSlots { .. }
+            ),
+            "{just_over} slots should overflow"
+        );
+
+        // And a count that is merely far too big for the device is still reported as a
+        // device-size problem, not as an overflow -- the two failures are different and
+        // the messages should say so.
+        // 2 TiB of vault on a 256 GiB device: representable, just far too big.
+        req.vault_slots = 1_000_000;
+        let err = plan(&req).expect_err("a 2 TiB vault does not fit a 256 GiB device");
+        assert!(
+            !matches!(err, LayoutError::TooManyVaultSlots { .. }),
+            "a representable but oversized vault should not be reported as an overflow: {err:?}"
         );
     }
 

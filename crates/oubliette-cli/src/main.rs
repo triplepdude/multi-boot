@@ -369,6 +369,14 @@ fn cmd_catalog_add(
             .unwrap_or_else(|| "image.iso".into())
     });
 
+    // Checked before anything is printed or recorded. The default name is the source
+    // file's own basename, so an image called "Fedora Workstation 43.iso" lands here
+    // with spaces in it; the same string later goes onto a kernel command line that is
+    // split on whitespace, which no amount of quoting in grub.cfg survives. Refusing
+    // now costs a retry with --name; the alternative is a stick that looks catalogued
+    // and will not boot.
+    oubliette_boot::check_path_usable(&name)?;
+
     let found = catalog::describe(iso, &name)?;
     println!("{}", iso.display());
     println!("  name on stick:  {}", found.entry.path);

@@ -36,20 +36,36 @@ done
 # Renaming the on-disk slot magic produced exactly that -- provisioning wrote the new
 # magic, a helper built before the rename looked for the old one, and the test reported
 # "work passphrase did not report 'normal'", which reads like broken crypto.
-stale_against_sources() {
-    [ -x "$1" ] || return 1
-    [ -n "$(find "$ROOT/crates" -name '*.rs' -newer "$1" -print -quit 2>/dev/null)" ]
+#
+# cargo decides, not a timestamp comparison. The first version of this check compared
+# the binary's mtime against every .rs under crates/, which fires whenever any
+# unrelated crate is touched -- editing oubliette-boot made it declare the
+# oubliette-unlock helper stale, which it was not, because cargo knows the helper does
+# not depend on it. Asking cargo to build is idempotent, costs nothing when the binary
+# is current, and uses the real dependency graph instead of guessing at one.
+# $1 is the binary; everything after it is the cargo invocation that produces it.
+ensure_current() {
+    binary="$1"
+    shift
+    if command -v cargo >/dev/null 2>&1; then
+        # Idempotent: no output and no work when the binary is already current. A
+        # failure here (no musl target, say) is not fatal on its own -- the test only
+        # needs the binary to exist, and the check below says so if it does not.
+        cargo "$@" >/dev/null 2>&1 || true
+    fi
+    [ -x "$binary" ]
 }
 
-# Reported directly rather than through fail(), which is defined further down and
-# tears down a loop device and a work tree that do not exist yet.
-if stale_against_sources "$OUBLIETTE"; then
-    echo "FAIL: $OUBLIETTE is older than the sources it was built from." >&2
+# Reported directly rather than through fail(), which is defined further down and tears
+# down a loop device and a work tree that do not exist yet.
+if ! ensure_current "$OUBLIETTE" build -p oubliette-cli; then
+    echo "FAIL: $OUBLIETTE is missing or could not be rebuilt." >&2
     echo "      Run: cargo build -p oubliette-cli" >&2
     exit 1
 fi
-if stale_against_sources "$UNLOCK"; then
-    echo "FAIL: $UNLOCK is older than the sources it was built from." >&2
+if ! ensure_current "$UNLOCK" build -p oubliette-unlock --profile initramfs \
+    --target x86_64-unknown-linux-musl; then
+    echo "FAIL: $UNLOCK is missing or could not be rebuilt." >&2
     echo "      Run: cargo build -p oubliette-unlock --profile initramfs \\" >&2
     echo "             --target x86_64-unknown-linux-musl" >&2
     exit 1

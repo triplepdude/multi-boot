@@ -199,11 +199,25 @@ fn a_hostile_label_produces_valid_grub_script() {
 
 /// Paths with spaces are legal on exFAT and must survive quoting.
 #[test]
-fn a_path_with_spaces_produces_valid_grub_script() {
-    if skip() {
-        return;
-    }
-    let cfg = generate(
+fn a_path_with_spaces_is_refused_rather_than_quoted() {
+    // This test used to assert the opposite: that a spaced path produced valid GRUB
+    // script with `set iso_path='/isos/Fedora Workstation 43.iso'`. Both of those
+    // things were true, and the entry still could not boot.
+    //
+    // `set iso_path=` was quoted correctly. The same path also goes onto the kernel
+    // command line -- findiso=, iso-scan/filename=, img_loop= depending on family --
+    // and that line is one flat string the kernel splits on whitespace, so dracut was
+    // asked to find `/isos/Fedora`. grub-script-check was happy, because the file was
+    // syntactically perfect. The test checked the parser and the quoted assignment,
+    // which is a narrower thing than its name claimed.
+    //
+    // Making spaces genuinely work means getting quoting right through GRUB's parser,
+    // the kernel's own command-line parser, and then the shell in each of five
+    // families' initramfs scripts. None of that is verifiable without booting all five,
+    // so the path is refused at generation instead, with a message naming --name. A
+    // refusal here is a sentence on a terminal; the alternative is a stick that drops
+    // to a rescue prompt on someone else's machine.
+    let err = generate(
         &manifest(vec![iso(
             "Fedora Workstation 43.iso",
             BootRecipe::Dracut,
@@ -211,10 +225,23 @@ fn a_path_with_spaces_produces_valid_grub_script() {
         )]),
         &opts(false),
     )
+    .expect_err("a spaced path must be refused");
+    assert!(err.to_string().contains("--name"), "{err}");
+
+    // The same image under a name the kernel line can carry still works, and still
+    // parses.
+    let cfg = generate(
+        &manifest(vec![iso(
+            "Fedora-Workstation-43.iso",
+            BootRecipe::Dracut,
+            false,
+        )]),
+        &opts(false),
+    )
     .expect("generate");
-    assert_parses("spaced-path", &cfg);
+    assert_parses("safe-path", &cfg);
     assert!(
-        cfg.contains("set iso_path='/isos/Fedora Workstation 43.iso'"),
+        cfg.contains("set iso_path='/isos/Fedora-Workstation-43.iso'"),
         "{cfg}"
     );
 }
