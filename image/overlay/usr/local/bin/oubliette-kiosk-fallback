@@ -12,11 +12,12 @@ cat <<'MSG'
 
       journalctl -u oubliette-kiosk -u oubliette-installer --no-pager
 
-  The most common cause is a GPU with no kernel driver. To use the web interface
-  from another machine on the same network, forward the port over ssh rather than
-  exposing it -- the installer listens on loopback only, deliberately:
+  The most common cause is a GPU with no kernel driver.
 
-      ssh -L 7865:127.0.0.1:7865 root@this-machine
+  The web interface cannot be reached from another machine. The installer listens on
+  loopback only and this image ships no ssh server, both deliberately: it formats
+  disks, and root has no password, so a network login service would hand the machine
+  to anyone who could reach it.
 
   To provision a stick from here instead:
 

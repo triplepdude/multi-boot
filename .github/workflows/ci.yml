@@ -93,9 +93,10 @@ jobs:
         run: sudo -E env "PATH=$PATH" ./tests/duress_e2e.sh
       - name: copy images onto a stick and read them back
         # The command-line path's last mile, and the one part of it that mounts
-        # anything. The hosted runners have the exFAT module, so the require flag
-        # above turns a skip into a failure rather than letting this quietly stop
-        # being tested.
+        # anything. The runners have no exFAT kernel module -- which is what the
+        # "how exFAT will be mounted" step above establishes, and why exfat-fuse is
+        # installed. The require flag turns a skip into a failure, which is how the
+        # fact that this test had never once executed came to light.
         run: sudo -E env "PATH=$PATH" ./tests/payload_e2e.sh
       - name: boot a provisioned stick under UEFI firmware
         # The only check that answers "does a machine boot it".
@@ -165,12 +166,16 @@ jobs:
           if-no-files-found: warn
 
   docs:
-    name: documentation links
+    name: documentation checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: relative links resolve
         run: python3 scripts/check-doc-links.py
+      - name: counted claims in the docs match the repository
+        # The dependency count has gone stale three times, each time found by a human
+        # reading rather than by anything checking. A number in a document is a claim.
+        run: python3 scripts/check-doc-facts.py
       - name: shell functions are defined before they are called
         # bash resolves function names at call time, so a helper defined below its
         # first call site is "command not found" when that line runs -- and invisible

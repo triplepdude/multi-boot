@@ -857,10 +857,23 @@ fn cmd_provision(
 
     // Mint a salt if the recipe has none, and tell the user to save it: without the
     // salt the vault cannot be probed, so losing it loses the stick.
+    //
+    // Printed here, before anything touches the device, and not on the success path.
+    // provision::run's own documentation says the caller mints it "so that it can be
+    // recorded before anything destructive happens", and the installer's job.rs does
+    // exactly that; this did not. The vault is written to the stick before
+    // boot::install runs, and boot::install fails on a host with no grub-mkimage, so
+    // an error there used to return through `?` with the salt existing nowhere but in
+    // a process that had just exited -- leaving a stick whose slots are sealed under a
+    // salt nobody has, recoverable only by provisioning again from scratch.
     let minted = if recipe.vault_salt.is_none() {
         let salt = oubliette_vault::generate_vault_salt();
         let hex = hex::encode(salt);
         recipe.vault_salt = Some(hex.clone());
+        println!("A vault salt was generated for this stick:");
+        println!("  {hex}");
+        println!("It is public, but it is also required to unlock. Save it in your recipe.");
+        println!();
         Some(hex)
     } else {
         None
@@ -975,9 +988,11 @@ fn cmd_provision(
     );
     println!();
     if let Some(hex) = minted {
-        println!("A vault salt was generated for this stick:");
+        // Said twice deliberately. The copy above is the one that matters, because it
+        // is printed before the stick is touched; this one is here because a long
+        // provisioning run will have scrolled that off the screen.
+        println!("Save the vault salt for this stick, if you have not already:");
         println!("  {hex}");
-        println!("It is public, but it is also required to unlock. Save it in your recipe.");
         println!();
     }
     println!(

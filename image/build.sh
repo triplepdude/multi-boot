@@ -593,13 +593,30 @@ STAGE="$OUBLIETTE_WORK/stage"
 mkdir -p "$STAGE/live" "$STAGE/EFI/BOOT"
 
 say "compressing the root filesystem ($OUBLIETTE_COMPRESSION -$OUBLIETTE_COMPRESSION_LEVEL)"
-# /boot is excluded: the kernel and initramfs are copied out alongside the squashfs
-# because the bootloader has to read them before any of this is mounted, so a copy
-# inside it would be dead weight.
+# The kernel and initramfs are left out: both are copied alongside the squashfs just
+# below, because the bootloader has to read them before any of this is mounted, so a
+# second copy inside it is dead weight. /boot's other two files, config-* and
+# System.map-*, stay; they come to 277 KiB and excluding them would be churn.
+#
+# -wildcards is load-bearing and its absence is silent. Without it mksquashfs treats
+# `boot/vmlinuz-*` as a literal pathname, matches nothing, excludes nothing, and says
+# nothing -- which is how this build shipped the kernel and the initramfs twice for as
+# long as it has existed: 96.5 MB of the 690 MB image, and the initramfs does not
+# compress, so nearly all of it was real. The assertion below is there because the
+# failure is invisible: the image still boots, it is just 14% larger than it says.
 mksquashfs "$ROOT" "$STAGE/live/filesystem.squashfs" \
     -comp "$OUBLIETTE_COMPRESSION" -Xcompression-level "$OUBLIETTE_COMPRESSION_LEVEL" \
     -b 1M -no-recovery -noappend -quiet \
-    -e boot/vmlinuz-\* boot/initrd.img-\*
+    -wildcards -e boot/vmlinuz-\* boot/initrd.img-\*
+
+# Measured, not assumed. unsquashfs ships with mksquashfs, so this costs a metadata
+# read and nothing else.
+if unsquashfs -l "$STAGE/live/filesystem.squashfs" 2>/dev/null \
+        | grep -qE 'boot/(vmlinuz|initrd\.img)-'; then
+    die "the squashfs still contains the kernel or the initramfs, so the exclusion
+above is not working and the image would carry both twice. Check that -wildcards
+precedes -e."
+fi
 
 cp "$ROOT/boot/$KERNEL" "$STAGE/live/vmlinuz"
 cp "$ROOT/boot/$INITRD" "$STAGE/live/initrd.img"

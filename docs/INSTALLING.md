@@ -171,9 +171,12 @@ stick is unopenable.
 ### If the interface does not appear
 
 The console prints what to do, including the `journalctl` line for the actual error.
-The usual cause is a GPU with no kernel driver; boot the "no graphics" entry, which
-leaves the installer running and reachable over an SSH port-forward, or provision from
-the command line as below.
+The usual cause is a GPU with no kernel driver; boot the "no graphics" entry and
+provision from the command line as below, or press Alt+F2 for a shell.
+
+The web interface is not reachable from another machine. It binds loopback, and the
+image ships no ssh server — a passwordless-root system whose job is formatting disks
+has no business running a network login service. There is no port to forward.
 
 To get the facts that decide it without needing a working browser, add
 `oubliette.selftest=1` to the kernel command line — press `e` on the menu entry in GRUB,

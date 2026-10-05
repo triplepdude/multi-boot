@@ -205,10 +205,21 @@ pub fn unlock<R: Runner>(
             found.extent.length,
             action.read_only,
         )?;
-        let header = opts
+        // Detach on failure, as the luks_open arm below does. Returning straight
+        // through here left the loop device attached over the container with nothing
+        // said about it, so the partition stayed held open: a later `provision` on the
+        // same stick fails at `sgdisk --zap-all` with a busy device, and every retry
+        // of `unlock` burns another loop device because loop_attach uses --find.
+        let header = match opts
             .scratch
             .put(&format!("{}.hdr", opts.mapper_name), &found.header)
-            .map_err(UnlockError::Scratch)?;
+        {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = sys.loop_detach(&loop_dev);
+                return Err(UnlockError::Scratch(e));
+            }
+        };
         if !opts.scratch.ram_backed() {
             (opts.progress)(
                 "warning: no RAM-backed filesystem was available, so the decrypted \
@@ -250,6 +261,7 @@ pub fn unlock<R: Runner>(
 )]
 mod tests {
     use super::*;
+    use oubliette_sys::DryRun;
     use oubliette_vault::DataExtent;
 
     fn unsealed(slot: usize, role: Role) -> Unsealed {
@@ -259,6 +271,95 @@ mod tests {
             header: Zeroizing::new(vec![0u8; 16]),
             extent: DataExtent::new(1024, 2048).expect("extent"),
         }
+    }
+
+    /// The loop device is attached before the recovered header is written to scratch,
+    /// and that write can fail: a full or read-only directory, which is reachable
+    /// because Scratch falls back to the temp dir when neither /run nor /dev/shm is
+    /// usable. Nothing else detaches it, so without cleanup the container stays held
+    /// open -- a later `provision` on the same stick then fails at `sgdisk --zap-all`
+    /// with a busy device, and each retry of `unlock` consumes another loop device
+    /// because loop_attach uses --find.
+    ///
+    /// The failure is provoked with a mapper name containing a path separator, so that
+    /// `put` targets a directory that does not exist. That trigger is artificial; the
+    /// error path it reaches is the one a full disk reaches.
+    #[test]
+    fn a_failed_scratch_write_still_detaches_the_loop_device() {
+        let kdf = oubliette_manifest::KdfSpec {
+            m_cost_kib: 32,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let salt_hex = "ab".repeat(32);
+        let salt = oubliette_manifest::parse_vault_salt(&salt_hex).expect("salt");
+        let keying = Keying::new(&salt, kdf.into()).expect("keying");
+
+        let mut vault = oubliette_vault::create_vault(8).expect("vault");
+        oubliette_vault::seal_slot(
+            &mut vault,
+            1,
+            &Unlocker::derive(b"open-me", keying).expect("derive"),
+            Role::Normal,
+            &vec![0x22u8; 4096],
+            DataExtent::new(16 * 1024 * 1024, 4096).expect("extent"),
+        )
+        .expect("seal");
+
+        let work = std::env::temp_dir().join(format!("oubliette-leak-{}", std::process::id()));
+        std::fs::create_dir_all(&work).expect("work dir");
+        let device = work.join("persistence.img");
+        std::fs::write(&device, &vault).expect("write vault");
+
+        let manifest = PublicManifest {
+            format_version: 1,
+            name: "leak".into(),
+            layout: oubliette_manifest::LayoutSpec::for_device(64 * 1024 * 1024 * 1024),
+            vault_slots: 8,
+            kdf,
+            vault_salt: salt_hex,
+            isos: vec![],
+        };
+
+        let scratch = crate::scratch::Scratch::at(work.join("scratch"), true).expect("scratch");
+        let mut noted = |_: &str| {};
+        let mut opts = Options {
+            // The separator is what makes scratch.put fail.
+            mapper_name: "nested/name".into(),
+            force_read_only: false,
+            scratch: &scratch,
+            progress: &mut noted,
+        };
+
+        let mut sys = Sys::new(DryRun::default());
+        let err = unlock(
+            &mut sys,
+            &manifest,
+            &Zeroizing::new(b"open-me".to_vec()),
+            &device,
+            &mut opts,
+        )
+        .expect_err("the scratch write must fail for this test to mean anything");
+        assert!(
+            matches!(err, UnlockError::Scratch(_)),
+            "expected the scratch write to be what failed, got {err:?}"
+        );
+
+        let lines: Vec<String> = sys.runner().recorded.iter().map(|i| i.redacted()).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("losetup") && l.contains("--find")),
+            "the test never got as far as attaching a loop device: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("losetup") && l.contains("--detach")),
+            "the loop device was left attached after the scratch write failed: {lines:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

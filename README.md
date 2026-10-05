@@ -163,7 +163,7 @@ compiled by `grub-mkimage` during the install from the modules on the machine do
 it. Test fixtures needing binary input are generated at test time rather than
 committed.
 
-The dependency graph is deliberately small enough to read — 66 third-party crates,
+The dependency graph is deliberately small enough to read — 78 third-party crates,
 with the cryptography from RustCrypto and no C dependencies at all. The installer's
 interface is HTML and CSS rendered by the image's own browser, and its HTTP server is
 about 500 lines written here rather than taken from a crate, which is what keeps a

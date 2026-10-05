@@ -118,9 +118,15 @@ impl PayloadMount {
 
     /// Unmount now, reporting any failure, rather than ignoring it at drop.
     pub fn release(mut self) -> Result<(), PayloadError> {
-        self.released = true;
         let mut sys = Sys::new(Live);
         sys.unmount(&self.mountpoint)?;
+        // Only now. Setting it before the unmount made the flag mean "we tried"
+        // rather than "it is unmounted", which turned off the drop handler in the one
+        // case it exists for: a umount that fails because something else holds a file
+        // under the mountpoint. The caller does see the error, but the recovery line
+        // telling them to run `sync; umount ...` lives only in drop, so it was the
+        // failure path that lost its instructions.
+        self.released = true;
         Ok(())
     }
 }

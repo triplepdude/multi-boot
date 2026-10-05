@@ -33,7 +33,7 @@ is source, the whole tree can be read. Test fixtures that need binary input — 
 images, LUKS headers, disk images — are **generated at test time** by `xorriso`,
 `cryptsetup` and `/dev/urandom`, never committed.
 
-**A small dependency graph.** 66 third-party crates, 76 entries in `Cargo.lock`
+**A small dependency graph.** 78 third-party crates, 88 entries in `Cargo.lock`
 including our own ten. Small enough that a reviewer could read all of it. Every addition
 is a decision rather than a convenience: `oubliette-layout` and `oubliette-sys` each depend on
 `thiserror` and nothing else.
@@ -58,13 +58,17 @@ not auditable by version.
 
 **A committed `Cargo.lock`,** so builds resolve to the same versions.
 
-**No primitive implemented here.** All cryptography comes from RustCrypto (`argon2`,
-`chacha20`, `hkdf`, `sha2`) plus `subtle`. The project's own crypto code is a thin,
-documented wrapper, and the reasoning for every part of it — including why there is no
-MAC — is in `crates/oubliette-vault/src/lib.rs`.
+**No primitive implemented here.** The vault's cryptography comes from RustCrypto
+(`argon2`, `chacha20`, `hkdf`, `sha2`) plus `subtle`. Catalog signatures come from
+`ed25519-dalek`, which is dalek-cryptography rather than RustCrypto — the distinction is
+worth keeping straight, since it is a different set of maintainers and it brings
+`curve25519-dalek`, `signature` and `fiat-crypto` with it. That chain is most of the
+twelve crates the graph grew by when signing was added. The project's own crypto code is
+a thin, documented wrapper, and the reasoning for every part of it — including why there
+is no MAC — is in `crates/oubliette-vault/src/lib.rs`.
 
-**`openssl-sys` is banned outright.** Everything here is RustCrypto, so a dependency on
-the system OpenSSL means something unintended crept in. Better to fail the build than to
+**`openssl-sys` is banned outright.** Every primitive here comes from a pure-Rust crate,
+so a dependency on the system OpenSSL means something unintended crept in. Better to fail the build than to
 find out later.
 
 **Advisories and yanked crates fail the build**, via `cargo-deny` with `yanked = "deny"`.

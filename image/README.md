@@ -49,15 +49,21 @@ a package rather than three hundred crates in `Cargo.lock`.
 
 ## Size
 
-Around a gigabyte, and most of it is firmware. Two ways to make it smaller:
+About 570 MiB, and most of it is device firmware. The figure moves with Debian's
+package versions, so treat it as the order of magnitude rather than a constant — it was
+567 MiB when this was last measured, down from 658 MiB once the kernel and initramfs
+stopped being included in the squashfs as well as beside it.
+
+Two ways to make it smaller:
 
 ```sh
 # No non-free firmware. Expect no WiFi and no display on most GPUs made after
 # about 2015 -- which is to say, expect it not to work on a laptop.
 sudo OUBLIETTE_FREE_FIRMWARE_ONLY=1 ./build.sh
 
-# No graphical stack. The server still runs; reach it over an SSH port-forward,
-# or use the command-line tool. About 400 MB smaller.
+# No graphical stack. The server still runs, on loopback, so use the command-line
+# tool from the console -- there is no ssh server to forward a port over. About
+# 400 MB smaller.
 sudo OUBLIETTE_SKIP_GROUPS=ui ./build.sh
 ```
 
