@@ -83,7 +83,7 @@ slot i on disk (2 MiB, uniformly random to an observer)
 
 sealed plaintext (recoverable only with this slot's passphrase)
 ┌──────────┬───┬────┬────┬────────┬──────────┬──────────┬─────────────┬──────────┐
-│"LODESLOT"│ v │role│rsvd│ len u32│ offset u64│ length u64│ LUKS2 header│ random   │
+│"OUBLSLOT"│ v │role│rsvd│ len u32│ offset u64│ length u64│ LUKS2 header│ random   │
 │   8 B    │1 B│1 B │2 B │  4 B   │   8 B    │   8 B    │  len bytes  │ padding  │
 └──────────┴───┴────┴────┴────────┴──────────┴──────────┴─────────────┴──────────┘
 ```
@@ -125,7 +125,7 @@ metadata at all — no salt table, no occupancy map, nothing whose size would be
 many slots are in use. The salt has to be public: probing needs it before any secret is
 known.
 
-Unlocking probes every slot and looks for the `LODESLOT` magic. A hit yields the role,
+Unlocking probes every slot and looks for the `OUBLSLOT` magic. A hit yields the role,
 the extent and the header. The honest claim is precisely this: **the number of real
 containers is not observable; the vault's maximum capacity is.** A fixed-size region of
 high-entropy bytes already implies the latter and we do not pretend otherwise.

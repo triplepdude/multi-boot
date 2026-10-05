@@ -28,8 +28,8 @@ use std::process::{Command, Stdio};
 
 use oubliette_vault::{
     create_vault, find_luks_magic, generate_vault_salt, probe, seal_slot, DataExtent, KdfParams,
-    Keying, Role, Unlocker, LUKS2_HEADER_SIZE, LUKS2_KEYSLOTS_SIZE, LUKS2_METADATA_SIZE,
-    LUKS2_USABLE_KEYSLOTS,
+    Keying, Role, Unlocker, LUKS2_CIPHER, LUKS2_HEADER_SIZE, LUKS2_KEYSLOTS_SIZE, LUKS2_KEY_BITS,
+    LUKS2_METADATA_SIZE, LUKS2_USABLE_KEYSLOTS,
 };
 
 /// A distinct extent per slot, so a mis-binding would be visible.
@@ -59,6 +59,25 @@ fn luks_uuid(header_path: &Path) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Everything `luksDump` reports about a header, as text.
+fn luks_dump(header_path: &Path) -> String {
+    let out = Command::new("cryptsetup")
+        .args([
+            "luksDump",
+            "--header",
+            header_path.to_str().expect("utf-8 path"),
+        ])
+        .arg(header_path)
+        .output()
+        .expect("run cryptsetup luksDump");
+    assert!(
+        out.status.success(),
+        "luksDump failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// Cheap KDF: this test is about cryptsetup interop, not KDF cost.
@@ -157,6 +176,7 @@ fn make_real_header(header_path: &Path, data_path: &Path, passphrase: &[u8]) -> 
 
     let meta_arg = format!("{}k", LUKS2_METADATA_SIZE / 1024);
     let keyslots_arg = format!("{}k", LUKS2_KEYSLOTS_SIZE / 1024);
+    let key_bits_arg = LUKS2_KEY_BITS.to_string();
     let out = cryptsetup(
         &[
             "luksFormat",
@@ -164,6 +184,14 @@ fn make_real_header(header_path: &Path, data_path: &Path, passphrase: &[u8]) -> 
             "luks2",
             "--header",
             header_path.to_str().expect("utf-8 path"),
+            // The same cipher and key size the CLI pins, so this exercises the headers
+            // we actually ship rather than whatever this host would have defaulted to.
+            // The key size in particular decides the keyslot cost that the geometry
+            // constants below are measured against.
+            "--cipher",
+            LUKS2_CIPHER,
+            "--key-size",
+            &key_bits_arg,
             "--luks2-metadata-size",
             &meta_arg,
             "--luks2-keyslots-size",
@@ -450,6 +478,31 @@ fn scrubbing_a_slot_revokes_only_that_passphrase() {
 /// The advertised keyslot capacity must be real: a stick promises room for a
 /// passphrase, a FIDO2 enrollment, a recovery key and spares, and
 /// [`LUKS2_USABLE_KEYSLOTS`] is the number the documentation quotes.
+#[test]
+fn the_header_records_the_cipher_and_key_size_we_pinned() {
+    if skip_unless_required() {
+        return;
+    }
+    // Asserting the argument vector only proves we asked. This proves cryptsetup
+    // agreed and wrote it down, which is the part a reader of docs/THREAT-MODEL.md is
+    // being promised. It would also catch a cryptsetup that silently clamped the key
+    // size -- which would change the keyslot cost and make LUKS2_USABLE_KEYSLOTS wrong.
+    let scratch = Scratch::new("cipher");
+    let hdr = scratch.path("cipher.hdr");
+    let data = scratch.path("cipher.img");
+    make_real_header(&hdr, &data, b"passphrase-1");
+
+    let dump = luks_dump(&hdr);
+    assert!(
+        dump.contains(LUKS2_CIPHER),
+        "header does not record {LUKS2_CIPHER}:\n{dump}"
+    );
+    assert!(
+        dump.contains(&format!("{LUKS2_KEY_BITS} bits")),
+        "header does not record a {LUKS2_KEY_BITS}-bit key:\n{dump}"
+    );
+}
+
 #[test]
 fn header_geometry_holds_the_advertised_keyslots() {
     if skip_unless_required() {

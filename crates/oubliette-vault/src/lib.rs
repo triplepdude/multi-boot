@@ -40,7 +40,7 @@
 //!
 //!   slot plaintext (only recoverable with that slot's passphrase):
 //!   ┌────────┬───┬────┬────┬────────┬───────────────────┬────────────────────┐
-//!   │"LODESLOT"│ v │role│rsvd│ len u32│ LUKS2 header      │ random padding     │
+//!   │"OUBLSLOT"│ v │role│rsvd│ len u32│ LUKS2 header      │ random padding     │
 //!   │  8 B   │1 B│1 B │2 B │  4 B   │ len bytes         │ to end of slot     │
 //!   └────────┴───┴────┴────┴────────┴───────────────────┴────────────────────┘
 //! ```
@@ -72,7 +72,7 @@
 //! every slot operation takes one, and there is no API that derives per slot.
 //!
 //! Unlocking probes every slot: derive `slot_key_i`, decrypt, and look for the
-//! `LODESLOT` magic. A hit yields the role and the LUKS2 header, which is written to
+//! `OUBLSLOT` magic. A hit yields the role and the LUKS2 header, which is written to
 //! tmpfs and handed to `cryptsetup --header`. The vault region itself never contains
 //! a recognizable byte.
 //!
@@ -90,7 +90,7 @@
 //! would make slots longer than their plaintext, and length-preserving slots keep the
 //! layout arithmetic exact. More importantly, integrity is already inherited: LUKS2
 //! checksums its own metadata, so a tampered header is rejected by `cryptsetup`, and
-//! our `LODESLOT` magic plus the length field catch garbage before we ever call it.
+//! our `OUBLSLOT` magic plus the length field catch garbage before we ever call it.
 //! Adding our own tag would buy nothing an attacker without the key could not already
 //! be denied.
 //!
@@ -134,6 +134,24 @@ use zeroize::{Zeroize, Zeroizing};
 /// with large erase blocks. The whole vault is cheap regardless: eight slots is 16 MiB.
 pub const SLOT_SIZE: usize = 2 * 1024 * 1024;
 
+/// `--cipher` for the data segment of every container we create.
+///
+/// Pinned rather than left to cryptsetup's compiled-in default. The default happens to
+/// be this on Debian and Ubuntu, but "happens to be" is the wrong footing for the one
+/// line of docs/THREAT-MODEL.md a reader is most likely to check, and a stick is
+/// provisioned by whatever host is to hand.
+pub const LUKS2_CIPHER: &str = "aes-xts-plain64";
+
+/// `--key-size` in bits for every container we create.
+///
+/// 512 bits of volume key is AES-256, not AES-512: XTS uses two keys, one to encrypt
+/// and one for the tweak, and cryptsetup counts both. Naming it here is not only about
+/// the strength claim -- [`LUKS2_KEYSLOT_COST`] below is derived from this number, so a
+/// host whose cryptsetup defaulted to a different key size would produce keyslots of a
+/// different size and quietly invalidate the arithmetic that says a header of our
+/// geometry holds six of them.
+pub const LUKS2_KEY_BITS: usize = 512;
+
 /// `--luks2-metadata-size` for headers we create. Two copies are stored.
 pub const LUKS2_METADATA_SIZE: usize = 16 * 1024;
 
@@ -148,10 +166,23 @@ pub const LUKS2_HEADER_SIZE: usize = 2 * LUKS2_METADATA_SIZE + LUKS2_KEYSLOTS_SI
 
 /// Bytes one LUKS2 keyslot consumes in the keyslots area.
 ///
-/// A 512-bit volume key is anti-forensically split across 4000 stripes:
-/// 64 x 4000 = 256000 bytes, rounded up to the 4096-byte alignment LUKS2 requires.
-/// This is why keyslot count scales linearly with the keyslots area.
+/// The volume key is anti-forensically split across 4000 stripes:
+/// [`LUKS2_KEY_BITS`] / 8 x 4000 = 256000 bytes, rounded up to the 4096-byte alignment
+/// LUKS2 requires. This is why keyslot count scales linearly with the keyslots area,
+/// and why the key size is pinned rather than inherited.
 pub const LUKS2_KEYSLOT_COST: usize = 258048;
+
+/// The measured cost and the arithmetic must agree, or the keyslot count is fiction.
+/// Written out rather than folded into the constant so that the measurement stays the
+/// thing we ship and this stays a check on it.
+const _: () = {
+    let stripes = (LUKS2_KEY_BITS / 8) * 4000;
+    let aligned = stripes.div_ceil(4096) * 4096;
+    assert!(
+        LUKS2_KEYSLOT_COST == aligned,
+        "LUKS2_KEYSLOT_COST no longer matches the stripe arithmetic for LUKS2_KEY_BITS"
+    );
+};
 
 /// Usable keyslots in a header of our geometry.
 ///
@@ -207,7 +238,7 @@ pub const SLOT_BODY_OFFSET: usize = NONCE_LEN;
 pub const SLOT_BODY_SIZE: usize = SLOT_SIZE - NONCE_LEN;
 
 /// Magic marking a successfully decrypted slot.
-const SLOT_MAGIC: &[u8; 8] = b"LODESLOT";
+const SLOT_MAGIC: &[u8; 8] = b"OUBLSLOT";
 
 /// Current slot plaintext format version.
 const SLOT_FORMAT_VERSION: u8 = 1;
@@ -215,7 +246,7 @@ const SLOT_FORMAT_VERSION: u8 = 1;
 /// Size of the fixed slot preamble.
 ///
 /// ```text
-///   0..8   magic "LODESLOT"
+///   0..8   magic "OUBLSLOT"
 ///   8      format version
 ///   9      role
 ///  10..12  reserved, zero

@@ -31,6 +31,30 @@ done
 [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
 [ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl)"
 
+# A binary older than the sources it was built from is the worst kind of test input: it
+# fails somewhere deep and the failure describes the symptom rather than the cause.
+# Renaming the on-disk slot magic produced exactly that -- provisioning wrote the new
+# magic, a helper built before the rename looked for the old one, and the test reported
+# "work passphrase did not report 'normal'", which reads like broken crypto.
+stale_against_sources() {
+    [ -x "$1" ] || return 1
+    [ -n "$(find "$ROOT/crates" -name '*.rs' -newer "$1" -print -quit 2>/dev/null)" ]
+}
+
+# Reported directly rather than through fail(), which is defined further down and
+# tears down a loop device and a work tree that do not exist yet.
+if stale_against_sources "$OUBLIETTE"; then
+    echo "FAIL: $OUBLIETTE is older than the sources it was built from." >&2
+    echo "      Run: cargo build -p oubliette-cli" >&2
+    exit 1
+fi
+if stale_against_sources "$UNLOCK"; then
+    echo "FAIL: $UNLOCK is older than the sources it was built from." >&2
+    echo "      Run: cargo build -p oubliette-unlock --profile initramfs \\" >&2
+    echo "             --target x86_64-unknown-linux-musl" >&2
+    exit 1
+fi
+
 WORK=$(mktemp -d)
 LOOP=""
 cleanup() {

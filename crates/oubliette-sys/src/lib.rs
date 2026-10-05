@@ -530,6 +530,15 @@ impl<R: Runner> Sys<R> {
             Invocation::new("cryptsetup", "format a LUKS2 container")
                 .arg("luksFormat")
                 .args(["--type", "luks2"])
+                // Pinned, not inherited. Without these cryptsetup uses its
+                // compiled-in default, which is this on Debian and Ubuntu and is not
+                // promised anywhere -- so the cipher a stick ends up with would depend
+                // on which machine provisioned it. The key size matters twice over:
+                // oubliette_vault::LUKS2_KEYSLOT_COST is derived from it, so a
+                // different default would silently change how many keyslots a header
+                // of our geometry holds.
+                .args(["--cipher", oubliette_vault::LUKS2_CIPHER])
+                .args(["--key-size", &oubliette_vault::LUKS2_KEY_BITS.to_string()])
                 .arg("--header")
                 .arg(header)
                 .arg("--luks2-metadata-size")
@@ -1070,6 +1079,11 @@ mod tests {
         )
         .expect("dry run");
         let line = sys.runner().recorded[0].redacted();
+        assert!(line.contains("--cipher aes-xts-plain64"), "{line}");
+        // 512 bits of volume key is AES-256 under XTS, which uses two keys. It is also
+        // what LUKS2_KEYSLOT_COST is computed from, so this is a geometry assertion as
+        // much as a strength one.
+        assert!(line.contains("--key-size 512"), "{line}");
         assert!(line.contains("--luks2-metadata-size 16k"), "{line}");
         assert!(line.contains("--luks2-keyslots-size 1536k"), "{line}");
         assert!(line.contains("--pbkdf argon2id"), "{line}");

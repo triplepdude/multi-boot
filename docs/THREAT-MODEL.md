@@ -9,7 +9,10 @@ hedging is as useless as one full of unsourced confidence.
 ## The short version
 
 - **Against a thief who takes the stick:** the encryption does its job. LUKS2,
-  Argon2id, aes-xts-plain64. Nothing here is novel and nothing needs to be.
+  Argon2id, aes-xts-plain64 with a 512-bit volume key — which is AES-256, since XTS
+  uses two keys. Pinned explicitly rather than inherited from the provisioning host, so
+  this line is a statement about the software and not about whichever machine happened
+  to write the stick. Nothing here is novel and nothing needs to be.
 - **Against an examiner with one disk image, reading at the block layer:** the number of
   containers is hidden. This is the vault's contribution and it holds.
 - **Against an examiner who can read the raw NAND:** the number of containers is
@@ -29,6 +32,13 @@ hedging is as useless as one full of unsourced confidence.
 Standard LUKS2. One passphrase, Argon2id at 256 MiB, a 512-bit volume key,
 `aes-xts-plain64`. No primitive is implemented in this project; the crypto is
 `cryptsetup`'s and RustCrypto's.
+
+The cipher and key size are passed to `luksFormat` rather than left to cryptsetup's
+compiled-in default. The default is this on Debian and Ubuntu, but it is not promised,
+and a stick is provisioned by whatever host is to hand. The key size carries a second
+job: `LUKS2_KEYSLOT_COST` is derived from it, so a host defaulting to a different size
+would change how many keyslots a header of our geometry holds. An interop test formats
+a real header and asserts `luksDump` reports both values back.
 
 ### The number of real containers, at the logical block layer
 
