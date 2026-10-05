@@ -130,6 +130,89 @@ mod tests {
     }
 
     #[test]
+    fn a_digest_note_is_never_blank() {
+        // The note is the whole mechanism by which a weaker check stays visible. An
+        // entry carrying an empty one would render a blank caution line in the UI and
+        // tell the reader nothing, which is worse than carrying none at all.
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            if let Some(note) = &e.digest_note {
+                assert!(
+                    !note.trim().is_empty(),
+                    "{}: digest_note is present but blank",
+                    e.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_entry_boots_by_a_recipe_that_can_be_booted_from_a_file() {
+        // `EfiChainload` gets no kernel line and no persistence, and `Unknown` gets a
+        // menu entry that says so. Either is a reasonable answer for an image someone
+        // supplies themselves; neither is something to offer as an install.
+        use oubliette_manifest::BootRecipe;
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            assert!(
+                matches!(
+                    e.recipe,
+                    BootRecipe::Casper
+                        | BootRecipe::Dracut
+                        | BootRecipe::LiveBoot
+                        | BootRecipe::Archiso
+                ),
+                "{}: {:?} cannot be booted from an ISO file",
+                e.id,
+                e.recipe
+            );
+        }
+    }
+
+    #[test]
+    fn every_bootable_family_is_represented() {
+        // The four families are the four ways an image can be booted from a file. A
+        // catalog that lost one would quietly stop exercising that recipe, and the
+        // first person to notice would be someone whose stick did not boot.
+        use oubliette_manifest::BootRecipe;
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for want in [
+            BootRecipe::Casper,
+            BootRecipe::Dracut,
+            BootRecipe::LiveBoot,
+            BootRecipe::Archiso,
+        ] {
+            assert!(
+                cat.entries.iter().any(|e| e.recipe == want),
+                "no catalog entry for {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_two_entries_point_at_the_same_image() {
+        // Two ids for one file would download it twice, write it twice, and give the
+        // boot menu two entries that are the same image under different names.
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        let mut urls: Vec<&str> = cat.entries.iter().map(|e| e.url.as_str()).collect();
+        urls.sort_unstable();
+        let before = urls.len();
+        urls.dedup();
+        assert_eq!(before, urls.len(), "two catalog entries share a url");
+    }
+
+    #[test]
+    fn every_entry_says_what_it_is() {
+        // The description is the only thing distinguishing fourteen Debian-family
+        // entries from each other on the selection step.
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            assert!(!e.name.trim().is_empty(), "{}: no name", e.id);
+            assert!(!e.description.trim().is_empty(), "{}: no description", e.id);
+        }
+    }
+
+    #[test]
     fn catalog_ids_are_unique() {
         let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
         let mut ids: Vec<&str> = cat.entries.iter().map(|e| e.id.as_str()).collect();

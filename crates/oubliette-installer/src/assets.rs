@@ -104,6 +104,36 @@ mod tests {
     }
 
     #[test]
+    fn every_element_the_script_looks_up_exists_in_the_page() {
+        // `$("#catalog-filter").addEventListener(...)` runs at load. A renamed or
+        // dropped id makes that throw, and because it is top-level the rest of the
+        // script never runs: the whole interface goes dead with nothing on screen to
+        // say why. Checking it here costs a millisecond.
+        let mut missing: Vec<String> = Vec::new();
+        let mut rest = SCRIPT;
+        while let Some(at) = rest.find("$(\"#") {
+            rest = &rest[at + 4..];
+            let Some(end) = rest.find('"') else { break };
+            let id = &rest[..end];
+            // Only bare ids. `$$("#steps li")` is a descendant selector, and the
+            // element it hangs off is checked by whatever renders into it.
+            if !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                continue;
+            }
+            if !INDEX.contains(&format!("id=\"{id}\"")) {
+                missing.push(id.to_string());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "app.js looks up ids that index.html does not define: {missing:?}"
+        );
+    }
+
+    #[test]
     fn an_unknown_asset_is_a_404() {
         assert!(!is_asset("/../etc/passwd"));
         assert_eq!(serve("/nope.css").status, 404);

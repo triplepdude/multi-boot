@@ -373,7 +373,7 @@ fn cmd_catalog_add(
     // file's own basename, so an image called "Fedora Workstation 43.iso" lands here
     // with spaces in it; the same string later goes onto a kernel command line that is
     // split on whitespace, which no amount of quoting in grub.cfg survives. Refusing
-    // now costs a retry with --name; the alternative is a stick that looks catalogued
+    // now costs a retry with --name; the alternative is a stick that looks cataloged
     // and will not boot.
     oubliette_boot::check_path_usable(&name)?;
 

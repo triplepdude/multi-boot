@@ -36,7 +36,7 @@ def anchors(text: str) -> set[str]:
     return {slug(m.group(1)) for line in text.split("\n") if (m := HEADING.match(line))}
 
 
-def strip_code(text: str) -> str:
+def strip_code(text: str, filler: str = "") -> str:
     """Blank out fenced code blocks and inline code spans.
 
     Code is not Markdown, and reading it as Markdown produces false positives that
@@ -46,6 +46,12 @@ def strip_code(text: str) -> str:
 
     Lines are replaced rather than removed so that nothing downstream has to care
     about line numbers shifting.
+
+    `filler` is what an inline span collapses to. Deleting it is right for working out
+    a heading's anchor, and wrong for finding links: a link whose label is
+    code-formatted, `[\`packages.list\`](packages.list)`, collapses to `[](...)` and
+    stops looking like a link at all, so it was silently never checked. A one-character
+    filler keeps the label non-empty while still taking any brackets out of the span.
     """
     out = []
     in_fence = False
@@ -57,7 +63,7 @@ def strip_code(text: str) -> str:
         if in_fence:
             out.append("")
             continue
-        out.append(INLINE_CODE.sub("", line))
+        out.append(INLINE_CODE.sub(filler, line))
     return "\n".join(out)
 
 
@@ -76,9 +82,9 @@ def main() -> int:
     ]
 
     for path in paths:
-        text = strip_code(path.read_text(encoding="utf-8"))
-        own = anchors(text)
-        for match in LINK.finditer(text):
+        raw = path.read_text(encoding="utf-8")
+        own = anchors(strip_code(raw))
+        for match in LINK.finditer(strip_code(raw, "x")):
             target = match.group(2)
             if target.startswith(EXTERNAL):
                 continue

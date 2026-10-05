@@ -1,19 +1,37 @@
 # The operating systems the installer offers, with the digest each is checked
 # against.
 #
-# Every `sha256` and `bytes` below was taken from the publisher's own checksum file
-# --- Fedora's `-CHECKSUM`, Ubuntu's `SHA256SUMS`, Debian's `SHA256SUMS`, Arch's
-# `sha256sums.txt` --- and the sizes from the servers' own `Content-Length`. Nothing
-# here is computed by us or copied from a third party, because the digest is the only
-# thing standing between a hostile mirror and a booted image.
+# ## Where the digests come from
+#
+# Every `sha256` below was copied from a checksum file its publisher publishes ---
+# Fedora's `-CHECKSUM`, Ubuntu's and Debian's `SHA256SUMS`, Kali's `SHA256SUMS`, Linux
+# Mint's `sha256sum.txt`, Devuan's `.iso.sha256`, Arch's `sha256sums.txt` --- and every
+# `bytes` from the server's own `Content-Length`. The digest is the only thing standing
+# between a hostile mirror and a booted image, so a number we worked out ourselves is
+# worth only as much as whatever we checked it against.
+#
+# There is exactly one exception, and it carries its reason in the data rather than in
+# this comment: Parrot OS publishes no SHA-256 anywhere, only MD5. Those two entries
+# have a `digest_note` saying so, which the installer shows beside them. Forging a
+# different image with the same MD5 as one already published is a second preimage, and
+# MD5 has no practical attack there --- unlike collisions, which are trivial but need
+# both files crafted together. So the check is weaker than the rest of this file and
+# stronger than what Parrot's own instructions give you.
+#
+# None of that has to be taken on trust. `scripts/verify-catalog.py` fetches each
+# publisher's checksum file and compares every line below against it, and with
+# `--recheck-noted` it streams the two Parrot images and redoes exactly what their
+# note describes. Run it whenever this file changes. It is not in CI on purpose: a
+# build that goes red because a mirror was briefly down teaches people to ignore red
+# builds.
 #
 # ## Why these versions are pinned, and what that costs
 #
-# A digest pins an exact file, so this list goes out of date the moment a
-# distribution makes a point release: the URL starts returning something else and
-# the download is rejected with "does not match its recorded SHA-256". That is the
-# intended failure. The alternative --- fetching whatever is at a URL and trusting
-# it --- is what the digest exists to prevent.
+# A digest pins an exact file, so this list goes out of date the moment a distribution
+# makes a point release: the URL starts returning something else and the download is
+# rejected with "does not match its recorded SHA-256". That is the intended failure.
+# The alternative --- fetching whatever is at a URL and trusting it --- is what the
+# digest exists to prevent.
 #
 # So the list is refreshed per release of this project, and two escapes exist for a
 # stick built in between: `oubliette-installer --catalog mine.toml`, and the
@@ -21,29 +39,38 @@
 #
 # ## Which systems are here, and which are not
 #
-# One per supported initramfs family, which is what determines whether an image can
-# be booted from a file at all (see docs/BOOT-CHAIN.md). Rolling releases are left
-# out on purpose: their digests change daily, so a pinned entry would be broken
-# almost always.
+# Four initramfs families can be booted from an ISO file (see docs/BOOT-CHAIN.md), and
+# an image's family is what decides whether it works at all. Within each family the
+# choice is breadth: the desktop environments people actually ask for, plus the
+# security and rescue systems that are the reason to carry a stick like this.
+#
+# `recipe` here is for display and for planning before anything is downloaded. The
+# recipe that is actually used is probed from the downloaded file, so an image whose
+# layout changed gets the right treatment -- or an honest "not recognized" -- rather
+# than the wrong command line.
+#
+# Left out on purpose:
+#
+# - **Rolling releases.** Their digests change daily, so a pinned entry would be broken
+#   almost always. Arch is here because its monthly image is a fixed file.
+# - **Images with no HTTPS download.** Kali stopped publishing its live images over
+#   HTTP after 2025.3 --- every mirror and its own `ls-lR` index carry only the
+#   `.torrent` --- so the entry below is 2025.3, the last one that can be fetched. It
+#   is a live system with `apt`, so it updates itself once booted.
+# - **Images whose family we cannot boot.** SystemRescue, for one: it is archiso-derived
+#   but keeps its files under `/sysresccd` rather than `/arch`, so the archiso command
+#   line here would not find them.
+# - **Installer-only images.** Kali's and Debian's `installer` ISOs boot an installer
+#   that writes to the machine's internal disk, which is the opposite of what this
+#   stick is for.
 
 format_version = 1
-updated = "2026-10-04"
-
-[[os]]
-id = "fedora-44-workstation"
-name = "Fedora Workstation 44"
-description = "GNOME. The dracut family, which supports booting from an ISO file directly."
-recipe = "dracut"
-url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Workstation/x86_64/iso/Fedora-Workstation-Live-44-1.7.x86_64.iso"
-bytes = 2851612672
-sha256 = "1620295f6a00c27c3208f0c00b8ece4eab1ec69b9002152d97488bf26a426ddf"
-website = "https://fedoraproject.org/workstation/"
-released = "2026-10"
+updated = "2026-10-05"
 
 [[os]]
 id = "ubuntu-26.04.1-desktop"
 name = "Ubuntu 26.04.1 LTS"
-description = "Long-term support, supported until 2031. The casper family."
+description = "GNOME. Long-term support, maintained until 2031."
 recipe = "casper"
 url = "https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-desktop-amd64.iso"
 bytes = 6482409472
@@ -52,13 +79,211 @@ website = "https://ubuntu.com/download/desktop"
 released = "2026-08"
 
 [[os]]
+id = "ubuntu-26.04.1-server"
+name = "Ubuntu Server 26.04.1 LTS"
+description = "No desktop. The server installer, which also runs as a live system."
+recipe = "casper"
+url = "https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-live-server-amd64.iso"
+bytes = 2927861760
+sha256 = "cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927"
+website = "https://ubuntu.com/download/server"
+released = "2026-08"
+
+[[os]]
+id = "kubuntu-26.04.1"
+name = "Kubuntu 26.04.1 LTS"
+description = "KDE Plasma on Ubuntu."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/kubuntu/releases/26.04.1/release/kubuntu-26.04.1-desktop-amd64.iso"
+bytes = 5072990208
+sha256 = "831e4d4bb85098339ba43d3502cd6619b27e76daf37246a084cd68a6413090b8"
+website = "https://kubuntu.org/"
+released = "2026-08"
+
+[[os]]
+id = "xubuntu-26.04.1"
+name = "Xubuntu 26.04.1 LTS"
+description = "Xfce on Ubuntu. Light on memory, conventional desktop."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/xubuntu/releases/26.04.1/release/xubuntu-26.04.1-desktop-amd64.iso"
+bytes = 5186390016
+sha256 = "0cd5160f72ae6b7a26be7a29248b60cbd579b9e6aa8fbd274e95264da0ade43d"
+website = "https://xubuntu.org/"
+released = "2026-08"
+
+[[os]]
+id = "xubuntu-26.04.1-minimal"
+name = "Xubuntu 26.04.1 Minimal"
+description = "Xfce with the applications left out. 3 GB rather than 5."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/xubuntu/releases/26.04.1/release/xubuntu-26.04.1-minimal-amd64.iso"
+bytes = 3232614400
+sha256 = "f057788b4597321fd13b8daa54fd4492de1b39a1c35372e7fa8d73f77dc109ff"
+website = "https://xubuntu.org/"
+released = "2026-08"
+
+[[os]]
+id = "lubuntu-26.04.1"
+name = "Lubuntu 26.04.1 LTS"
+description = "LXQt on Ubuntu. The lightest of the official flavors."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/lubuntu/releases/26.04.1/release/lubuntu-26.04.1-desktop-amd64.iso"
+bytes = 3927552000
+sha256 = "a8038585420f2270845549c6f493e0ec98e68d4b2c49571cbe500a4b5fab3062"
+website = "https://lubuntu.me/"
+released = "2026-08"
+
+[[os]]
+id = "ubuntu-budgie-26.04.1"
+name = "Ubuntu Budgie 26.04.1 LTS"
+description = "The Budgie desktop on Ubuntu."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/ubuntu-budgie/releases/26.04.1/release/ubuntu-budgie-26.04.1-desktop-amd64.iso"
+bytes = 4127838208
+sha256 = "a0a712266e536246786a4e29f6d0d7328326b9b4b54f746202a8575208c23921"
+website = "https://ubuntubudgie.org/"
+released = "2026-08"
+
+[[os]]
+id = "ubuntucinnamon-26.04.1"
+name = "Ubuntu Cinnamon 26.04.1 LTS"
+description = "Cinnamon on Ubuntu, for a desktop that works like Windows used to."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/ubuntucinnamon/releases/26.04.1/release/ubuntucinnamon-26.04.1-desktop-amd64.iso"
+bytes = 5667256320
+sha256 = "ceb8156f6aabf597da4a98a9794a319d765b39c888a5200ae88f3915d22c8371"
+website = "https://ubuntucinnamon.org/"
+released = "2026-08"
+
+[[os]]
+id = "ubuntustudio-26.04.1"
+name = "Ubuntu Studio 26.04.1 LTS"
+description = "Audio, video and graphics tooling, with a low-latency kernel. 7 GB."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/ubuntustudio/releases/26.04.1/release/ubuntustudio-26.04.1-desktop-amd64.iso"
+bytes = 7127195648
+sha256 = "2b25d06203c8a2f60da23e20e3afd1fa400f8ff8104fd074c1b7e49fc3768084"
+website = "https://ubuntustudio.org/"
+released = "2026-08"
+
+[[os]]
+id = "ubuntu-unity-26.04"
+name = "Ubuntu Unity 26.04 LTS"
+description = "The Unity 7 desktop. Published for 26.04 only; there is no 26.04.1 image."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/ubuntu-unity/releases/26.04/release/ubuntu-unity-26.04-desktop-amd64.iso"
+bytes = 4189728768
+sha256 = "b3c58a21a6936f709b7698d0fbd279489c174488dbba64ad837832d28d8bd5b0"
+website = "https://ubuntuunity.org/"
+released = "2026-04"
+
+[[os]]
+id = "linuxmint-22.3-cinnamon"
+name = "Linux Mint 22.3 Cinnamon"
+description = "Mint's own desktop, on an Ubuntu base. The usual first recommendation."
+recipe = "casper"
+url = "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/linuxmint-22.3-cinnamon-64bit.iso"
+bytes = 3091660800
+sha256 = "a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4"
+website = "https://linuxmint.com/"
+released = "2026-01"
+
+[[os]]
+id = "linuxmint-22.3-mate"
+name = "Linux Mint 22.3 MATE"
+description = "MATE on the Mint base. Lighter than Cinnamon."
+recipe = "casper"
+url = "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/linuxmint-22.3-mate-64bit.iso"
+bytes = 3134275584
+sha256 = "7609294da613b75eea89bb918292125e9f06418a368136fb190466e15bf8c373"
+website = "https://linuxmint.com/"
+released = "2026-01"
+
+[[os]]
+id = "linuxmint-22.3-xfce"
+name = "Linux Mint 22.3 Xfce"
+description = "Xfce on the Mint base. The lightest of the three."
+recipe = "casper"
+url = "https://mirrors.edge.kernel.org/linuxmint/stable/22.3/linuxmint-22.3-xfce-64bit.iso"
+bytes = 3033710592
+sha256 = "45a835b5dddaf40e84d776549e0b19b3fbd49673b6cc6434ebddbfcd217df776"
+website = "https://linuxmint.com/"
+released = "2026-01"
+
+[[os]]
 id = "debian-13.7-gnome"
 name = "Debian 13.7 GNOME"
-description = "The stable release, with a full desktop. Debian live-boot."
+description = "The stable release, with a full desktop."
 recipe = "live-boot"
 url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-gnome.iso"
 bytes = 3804708864
 sha256 = "e94859a83b305cae5125dc9c6080ced040c59d099ea7381e7f300fd1dba87a17"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+
+[[os]]
+id = "debian-13.7-kde"
+name = "Debian 13.7 KDE"
+description = "Stable Debian with KDE Plasma."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-kde.iso"
+bytes = 4186112000
+sha256 = "37dedc921f50325665c75829597126b3eeb70ff5cd8c511a7230ace09ae939be"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+
+[[os]]
+id = "debian-13.7-xfce"
+name = "Debian 13.7 Xfce"
+description = "Stable Debian with Xfce."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-xfce.iso"
+bytes = 3826974720
+sha256 = "379fcf159fa72a2ed8e3b74f4047df6061bc65adf5217e3d194e41a26fdb85e4"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+
+[[os]]
+id = "debian-13.7-cinnamon"
+name = "Debian 13.7 Cinnamon"
+description = "Stable Debian with Cinnamon."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-cinnamon.iso"
+bytes = 4115103744
+sha256 = "678b7c67ca3ab507a457fe1a0495e4030564177ea17387af1c743c969cdc8e6c"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+
+[[os]]
+id = "debian-13.7-mate"
+name = "Debian 13.7 MATE"
+description = "Stable Debian with MATE."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-mate.iso"
+bytes = 3964551168
+sha256 = "504f8a6e6eede8450c90a848bca52a04b2bf9e8859be6fc533435c33ce114bb9"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+
+[[os]]
+id = "debian-13.7-lxqt"
+name = "Debian 13.7 LXQt"
+description = "Stable Debian with LXQt."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-lxqt.iso"
+bytes = 3994091520
+sha256 = "40413e0d337dd104a85441c657d13485e481dcc54227bd56696e6e33457219fb"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+
+[[os]]
+id = "debian-13.7-lxde"
+name = "Debian 13.7 LXDE"
+description = "Stable Debian with LXDE."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-lxde.iso"
+bytes = 3800989696
+sha256 = "45c48b8782c958125728663b41b17fa7b9300eafd802c2f5f761c831d0b4d48b"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
 
@@ -74,9 +299,187 @@ website = "https://www.debian.org/CD/live/"
 released = "2026-09"
 
 [[os]]
+id = "kali-2025.3-live"
+name = "Kali Linux 2025.3"
+description = "Penetration testing and forensics, with the tools preinstalled. The last release Kali published over HTTPS; newer ones are torrent-only."
+recipe = "live-boot"
+url = "https://old.kali.org/kali-images/kali-2025.3/kali-linux-2025.3-live-amd64.iso"
+bytes = 5020180480
+sha256 = "001bc48f0b689b6e114c170463b1d966c45bfdd13d30ef081e087f313f4d8459"
+website = "https://www.kali.org/get-kali/"
+released = "2025-09"
+
+[[os]]
+id = "parrot-security-7.4"
+name = "Parrot OS 7.4 Security"
+description = "The security edition: penetration testing, forensics and reverse engineering. 8.7 GB, so plan the stick for it."
+recipe = "live-boot"
+url = "https://download.parrot.sh/parrot/iso/7.4/Parrot-security-7.4_amd64.iso"
+bytes = 8682078208
+sha256 = "ca241282068701f481d96487dcd1af788bd897cd586ceb38ee16f61e387aa291"
+website = "https://parrotsec.org/download/"
+released = "2026-10"
+digest_note = "Parrot publishes only MD5 for its images, so this SHA-256 was computed here from a download whose MD5 matched Parrot's published signed-hashes.txt."
+
+[[os]]
+id = "parrot-home-7.4"
+name = "Parrot OS 7.4 Home"
+description = "Parrot without the security tooling: a privacy-minded daily desktop. 4 GB rather than 9."
+recipe = "live-boot"
+url = "https://download.parrot.sh/parrot/iso/7.4/Parrot-home-7.4_amd64.iso"
+bytes = 4165287936
+sha256 = "91fc24139e6adca1ea3f8e082f5f1df96a34d8d93eab65c196a7a69300b03ea4"
+website = "https://parrotsec.org/download/"
+released = "2026-10"
+digest_note = "Parrot publishes only MD5 for its images, so this SHA-256 was computed here from a download whose MD5 matched Parrot's published signed-hashes.txt."
+
+[[os]]
+id = "lmde-7-cinnamon"
+name = "LMDE 7 Cinnamon"
+description = "Linux Mint built on Debian rather than Ubuntu. Mint's fallback plan, and useful if you want Cinnamon without Ubuntu underneath."
+recipe = "live-boot"
+url = "https://mirrors.edge.kernel.org/linuxmint/debian/lmde-7-cinnamon-64bit.iso"
+bytes = 2960867328
+sha256 = "520b9de3e06871d69292f0e82a5979b62088ad83fdf4dce1d19100118a7033e4"
+website = "https://linuxmint.com/download_lmde.php"
+released = "2025-10"
+
+[[os]]
+id = "devuan-6.1.1-desktop-live"
+name = "Devuan 6.1.1 Excalibur"
+description = "Debian without systemd, running sysvinit. 1.8 GB."
+recipe = "live-boot"
+url = "https://files.devuan.org/devuan_excalibur/desktop-live/devuan_excalibur_6.1.1_amd64_desktop-live.iso"
+bytes = 1801322496
+sha256 = "d0d5fc8d8e0b980ff4ccc9f2653a5d549f3ee227ac4e01f3d194d0ca2fe85886"
+website = "https://www.devuan.org/get-devuan"
+released = "2026-01"
+
+[[os]]
+id = "fedora-44-workstation"
+name = "Fedora Workstation 44"
+description = "GNOME, close to upstream. The reference image for the dracut family."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Workstation/x86_64/iso/Fedora-Workstation-Live-44-1.7.x86_64.iso"
+bytes = 2851612672
+sha256 = "1620295f6a00c27c3208f0c00b8ece4eab1ec69b9002152d97488bf26a426ddf"
+website = "https://fedoraproject.org/workstation/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-kde"
+name = "Fedora KDE Plasma 44"
+description = "Fedora's KDE Plasma edition."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/KDE/x86_64/iso/Fedora-KDE-Desktop-Live-44-1.7.x86_64.iso"
+bytes = 3368683520
+sha256 = "c8295961d4c41adbf785a31a17c21a971d3b7415fda72dcad0c11c49577bf03a"
+website = "https://fedoraproject.org/kde/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-xfce"
+name = "Fedora Xfce 44"
+description = "Fedora with Xfce."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-Xfce-Live-44-1.7.x86_64.iso"
+bytes = 2928986112
+sha256 = "55ea8cb52ac16e62f436e37f9fdb4e978d7b9f75814a9d42e8b69d05e3b496ad"
+website = "https://fedoraproject.org/spins/xfce/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-cinnamon"
+name = "Fedora Cinnamon 44"
+description = "Fedora with Cinnamon."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-Cinnamon-Live-44-1.7.x86_64.iso"
+bytes = 3263983616
+sha256 = "fa2dc8d20357d0bd4443b724617498802d3ed772e2f154d3d3690e711595a74b"
+website = "https://fedoraproject.org/spins/cinnamon/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-mate"
+name = "Fedora MATE 44"
+description = "Fedora with MATE and Compiz."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-MATE_Compiz-Live-44-1.7.x86_64.iso"
+bytes = 3252639744
+sha256 = "fe868ae4e85494c9d6c1be0dca69fb4d8b8b4fce657563731ecea21c6ff909bf"
+website = "https://fedoraproject.org/spins/mate/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-lxqt"
+name = "Fedora LXQt 44"
+description = "Fedora with LXQt. 2.4 GB, the smallest Fedora image here."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-LXQt-Live-44-1.7.x86_64.iso"
+bytes = 2443081728
+sha256 = "019c11c72df9f4fb47b1524c9d55541c09f7658d54507bc30197729bcd5f7245"
+website = "https://fedoraproject.org/spins/lxqt/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-lxde"
+name = "Fedora LXDE 44"
+description = "Fedora with LXDE."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-LXDE-Live-44-1.7.x86_64.iso"
+bytes = 2574581760
+sha256 = "b30d73a6f687790cd4b43c8910db99d5c93f557d45b91306b356d633f77a1c4a"
+website = "https://fedoraproject.org/spins/lxde/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-budgie"
+name = "Fedora Budgie 44"
+description = "Fedora with the Budgie desktop."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-Budgie-Live-44-1.7.x86_64.iso"
+bytes = 3084500992
+sha256 = "b6298c8a99530b8a923f43b2bf6fa89065465dee9a00cb6952b10eea45f43592"
+website = "https://fedoraproject.org/spins/budgie/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-cosmic"
+name = "Fedora COSMIC 44"
+description = "Fedora with the COSMIC desktop."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-COSMIC-Live-44-1.7.x86_64.iso"
+bytes = 3166636032
+sha256 = "86ed49a1f0c32ab3e19846b692b0a1b35fa827154069f32b1ec0e08d42bb20e6"
+website = "https://fedoraproject.org/spins/cosmic/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-sway"
+name = "Fedora Sway 44"
+description = "Fedora with Sway, a tiling Wayland compositor."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-Sway-Live-44-1.7.x86_64.iso"
+bytes = 2397937664
+sha256 = "d18c6e88661ebf86f99cf939b804c7ad51fdcb4f591f6c732e027d2a418b1f05"
+website = "https://fedoraproject.org/spins/sway/"
+released = "2026-10"
+
+[[os]]
+id = "fedora-44-i3"
+name = "Fedora i3 44"
+description = "Fedora with i3, a tiling window manager on X11."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-i3-Live-44-1.7.x86_64.iso"
+bytes = 2450966528
+sha256 = "f2647f8604e0be0cacc70a2725a99764bd4af4f22fabe4304f6817e246e80964"
+website = "https://fedoraproject.org/spins/i3/"
+released = "2026-10"
+
+[[os]]
 id = "arch-2026.10.01"
 name = "Arch Linux 2026.10.01"
-description = "The monthly installation image. archiso, booted with img_dev and img_loop."
+description = "The monthly installation image. Booted with img_dev and img_loop."
 recipe = "archiso"
 url = "https://geo.mirror.pkgbuild.com/iso/2026.10.01/archlinux-2026.10.01-x86_64.iso"
 bytes = 1640497152
