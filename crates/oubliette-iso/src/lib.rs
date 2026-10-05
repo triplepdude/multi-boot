@@ -175,15 +175,27 @@ const MARKERS: &[Marker] = &[
         directory: true,
         recipe: BootRecipe::LiveBoot,
     },
-    // dracut dmsquash-live: Fedora, RHEL, openSUSE.
+    // dracut dmsquash-live: Fedora, RHEL and relatives.
+    //
+    // The *file*, not the directory, and this is the second version of this marker.
+    // A directory called `LiveOS` was too loose in a way that mattered: Artix Linux
+    // puts its live system there too and is not dracut at all. Read out of
+    // `artix-plasma-openrc-20260813-x86_64.iso`, which has a `.artix` marker at the
+    // top level, no `/arch`, and
+    //
+    //     /LiveOS/livefs.img        62812160
+    //     /LiveOS/rootfs.img      2109718528
+    //
+    // where Fedora 44, AlmaLinux 10.2 and Rocky 10.2 all have `/LiveOS/squashfs.img`
+    // and nothing else. Artix boots through artools, whose own GRUB config asks for
+    // `label=ARTIX_202608 overlay=livefs` and knows nothing of `root=live:CDLABEL=`
+    // or `rd.live.image` -- so classifying it as dracut produced a menu entry that
+    // looked confident and could not boot. `squashfs.img` is the file dmsquash-live
+    // actually opens, so keying on it makes the marker claim exactly what the recipe
+    // needs.
     Marker {
-        path: "LIVEOS",
-        directory: true,
-        recipe: BootRecipe::Dracut,
-    },
-    Marker {
-        path: "IMAGES/PXEBOOT",
-        directory: true,
+        path: "LIVEOS/SQUASHFS.IMG",
+        directory: false,
         recipe: BootRecipe::Dracut,
     },
     // archiso.
@@ -864,36 +876,89 @@ mod tests {
 
     #[test]
     fn each_family_marker_maps_to_its_recipe() {
-        let cases: &[(&str, u32, bool, BootRecipe)] = &[
-            ("CASPER", 20, true, BootRecipe::Casper),
-            ("LIVE", 20, true, BootRecipe::LiveBoot),
-            ("LIVEOS", 20, true, BootRecipe::Dracut),
-            ("ARCH", 20, true, BootRecipe::Archiso),
-        ];
-        for (name, lba, is_dir, want) in cases {
+        for (name, want) in [
+            ("CASPER", BootRecipe::Casper),
+            ("LIVE", BootRecipe::LiveBoot),
+            ("ARCH", BootRecipe::Archiso),
+        ] {
             let mut b = IsoBuilder::new();
             b.pvd("X", 18, SECTOR_SIZE as u32)
                 .terminator(17)
-                .directory(18, &[(name, *lba, *is_dir)])
-                .directory(*lba, &[]);
+                .directory(18, &[(name, 20, true)])
+                .directory(20, &[]);
             let image = b.build();
             let p = probe(&mut image.as_slice()).expect("should probe");
-            assert_eq!(p.recipe, *want, "marker {name} gave {:?}", p.recipe);
+            assert_eq!(p.recipe, want, "marker {name} gave {:?}", p.recipe);
         }
+
+        // dracut's marker is the squashfs itself rather than the directory holding
+        // it, so it needs a file inside.
+        let mut b = IsoBuilder::new();
+        b.pvd("FEDORA", 18, SECTOR_SIZE as u32)
+            .terminator(17)
+            .directory(18, &[("LIVEOS", 20, true)])
+            .directory(20, &[("SQUASHFS.IMG", 21, false)]);
+        let image = b.build();
+        let p = probe(&mut image.as_slice()).expect("should probe");
+        assert_eq!(p.recipe, BootRecipe::Dracut, "{:?}", p.markers);
+    }
+
+    #[test]
+    fn a_liveos_directory_without_a_squashfs_is_not_dracut() {
+        // Artix Linux puts its live system in /LiveOS and is not dracut: it has
+        // livefs.img and rootfs.img there, boots through artools, and its own GRUB
+        // config asks for `overlay=livefs` rather than `root=live:CDLABEL=` or
+        // `rd.live.image`. Calling it dracut produced a menu entry that looked
+        // confident and could not boot, which is worse than the honest
+        // "not recognized" an unknown image gets.
+        let mut b = IsoBuilder::new();
+        b.pvd("ARTIX_202608", 18, SECTOR_SIZE as u32)
+            .terminator(17)
+            .directory(18, &[("LIVEOS", 20, true), (".ARTIX", 23, false)])
+            .directory(20, &[("LIVEFS.IMG", 21, false), ("ROOTFS.IMG", 22, false)]);
+        let image = b.build();
+        let p = probe(&mut image.as_slice()).expect("should probe");
+        assert_ne!(p.recipe, BootRecipe::Dracut, "markers were {:?}", p.markers);
+    }
+
+    #[test]
+    fn an_anaconda_installer_is_not_mistaken_for_a_live_image() {
+        // /images/pxeboot used to be a dracut marker in its own right, which made
+        // every Fedora and RHEL *installer* ISO look like a live image. Checked
+        // against Fedora-Server-netinst-x86_64-44-1.7.iso, whose top level is
+        // `.discinfo EFI/ boot/ images/` with /images holding eltorito.img,
+        // install.img and pxeboot/ -- and no /LiveOS anywhere. Anaconda's initrd
+        // wants `inst.stage2=`, so the dracut line could never have booted it.
+        //
+        // Falling through to an EFI chainload is the right answer: that starts the
+        // installer, which is what the image is for.
+        let mut b = IsoBuilder::new();
+        b.pvd("Fedora-S-dvd-x86_64-44", 18, SECTOR_SIZE as u32)
+            .terminator(17)
+            .directory(18, &[("IMAGES", 20, true), ("EFI", 24, true)])
+            .directory(20, &[("PXEBOOT", 21, true), ("INSTALL.IMG", 23, false)])
+            .directory(21, &[("VMLINUZ", 22, false)])
+            .directory(24, &[("BOOT", 25, true)])
+            .directory(25, &[("BOOTX64.EFI", 26, false)]);
+        let image = b.build();
+        let p = probe(&mut image.as_slice()).expect("should probe");
+        assert_eq!(p.recipe, BootRecipe::EfiChainload, "{:?}", p.markers);
     }
 
     #[test]
     fn a_nested_dracut_marker_is_found() {
+        // The walk has to descend to find it: the marker is two levels down, and only
+        // directories that could still contain a wanted path are entered.
         let mut b = IsoBuilder::new();
         b.pvd("FEDORA", 18, SECTOR_SIZE as u32)
             .terminator(17)
-            .directory(18, &[("IMAGES", 20, true)])
-            .directory(20, &[("PXEBOOT", 21, true)])
-            .directory(21, &[("VMLINUZ", 22, false)]);
+            .directory(18, &[("BOOT", 19, true), ("LIVEOS", 20, true)])
+            .directory(19, &[])
+            .directory(20, &[("SQUASHFS.IMG", 21, false)]);
         let image = b.build();
         let p = probe(&mut image.as_slice()).expect("should probe");
         assert!(
-            p.markers.contains(&"IMAGES/PXEBOOT".to_string()),
+            p.markers.contains(&"LIVEOS/SQUASHFS.IMG".to_string()),
             "{:?}",
             p.markers
         );

@@ -119,6 +119,26 @@ const ARCHISO: KernelCandidates = KernelCandidates {
             "/arch/boot/x86_64/vmlinuz-linux-t2",
             "/arch/boot/x86_64/initramfs-linux-t2.img",
         ),
+        // CachyOS, same rule, two kernels: the desktop image carries
+        // `vmlinuz-linux-cachyos` (and an `-lts` beside it, which this list does not
+        // need because the non-LTS pair matches first), and the handheld image
+        // carries `vmlinuz-linux-cachyos-deckify`. Both read out of the images.
+        //
+        // Enumerating per derivative does not scale, and the better mechanism exists:
+        // GRUB expands a glob over file paths in a `for` loop, which grml's own
+        // grub.cfg relies on (`for config in "${prefix}"/*_default.cfg`). A branch
+        // that globbed `vmlinuz-*` and derived the initramfs name with `regexp` would
+        // cover every derivative at once. It is not done here because the only honest
+        // way to check generated GRUB script of that shape is to boot it, and the
+        // list below is four lines.
+        (
+            "/arch/boot/x86_64/vmlinuz-linux-cachyos",
+            "/arch/boot/x86_64/initramfs-linux-cachyos.img",
+        ),
+        (
+            "/arch/boot/x86_64/vmlinuz-linux-cachyos-deckify",
+            "/arch/boot/x86_64/initramfs-linux-cachyos-deckify.img",
+        ),
         ("/arch/boot/x86_64/vmlinuz", "/arch/boot/x86_64/archiso.img"),
     ],
 };
