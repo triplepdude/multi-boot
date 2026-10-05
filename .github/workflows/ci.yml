@@ -45,9 +45,24 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cryptsetup-bin dosfstools exfatprogs gdisk parted xorriso \
+            cryptsetup-bin dosfstools exfatprogs exfat-fuse gdisk parted xorriso \
             grub-common grub2-common grub-efi-amd64-bin mtools \
             qemu-system-x86 ovmf
+      - name: how exFAT will be mounted
+        # exfatprogs supplies mkfs and fsck; neither mounts anything. The hosted
+        # runners' kernels have no exfat module, which is why OUBLIETTE_REQUIRE_EXFAT
+        # used to fail the run outright -- the test it guards had never once executed.
+        # exfat-fuse mounts it from user space. Printed rather than assumed, so that
+        # if a runner image ever drops it the log says which path was taken.
+        run: |
+          if grep -qw exfat /proc/filesystems; then
+            echo "kernel driver present"
+          elif [ -x /sbin/mount.exfat-fuse ] || [ -x /usr/sbin/mount.exfat-fuse ]; then
+            echo "no kernel driver; exfat-fuse will be used"
+          else
+            echo "::error::nothing can mount exFAT, so tests/payload_e2e.sh cannot run"
+            exit 1
+          fi
       - name: record tool versions
         # Behavior differs between cryptsetup releases, and the geometry constants in
         # oubliette-vault were measured against a specific one. If a future version changes
@@ -156,6 +171,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: relative links resolve
         run: python3 scripts/check-doc-links.py
+      - name: shell functions are defined before they are called
+        # bash resolves function names at call time, so a helper defined below its
+        # first call site is "command not found" when that line runs -- and invisible
+        # until something takes that branch. That is how a build.sh that had passed
+        # three local runs died in CI at exit 127: every local run had taken the other
+        # branch. Neither bash -n nor shellcheck catches it.
+        run: python3 scripts/check-shell-order.py
 
   shell:
     name: shell scripts

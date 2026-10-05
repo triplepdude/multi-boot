@@ -6,3 +6,7 @@ target/
 /out/
 *.iso
 *.squashfs
+
+# Python bytecode, from the checks under scripts/.
+__pycache__/
+*.pyc

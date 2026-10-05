@@ -213,6 +213,9 @@ sudo apt-get install cryptsetup-bin gdisk dosfstools exfatprogs mtools \
                      grub-common grub-efi-amd64-bin util-linux
 ```
 
+`exfatprogs` supplies `mkfs.exfat`; it does not mount anything. If your kernel has no
+exFAT driver, add `exfat-fuse` as well — see [Put the images on it](#put-the-images-on-it).
+
 ### Look before you write
 
 ```sh
@@ -256,14 +259,19 @@ sudo $O copy-images --device /dev/sdX --recipe mine.toml ~/Downloads/isos/
 
 This is the one command that mounts anything. The ESP is written with mtools, so
 provisioning needs no FAT driver on the host, but there is no mount-free way to copy a
-multi-gigabyte ISO onto exFAT — so this mounts the payload, which needs root and a
-kernel with exFAT support. If yours does not have it, the error says so and names the
-kernel rather than blaming the stick.
+multi-gigabyte ISO onto exFAT — so this mounts the payload, which needs root and some
+way to mount exFAT.
+
+Either will do. Most distributions build the kernel driver in, and `modprobe exfat` is
+tried for you. If your kernel was built without `CONFIG_EXFAT_FS`, install `exfat-fuse`
+and it is used instead — no kernel rebuild, and nothing else changes. If neither is
+present the error names both rather than blaming the stick.
 
 ### Open it again
 
 ```sh
 # What is on a stick, read off the stick. Needs root and exFAT, as above;
+# the same kernel-or-exfat-fuse choice applies.
 # --manifest <path> reads a local copy instead and mounts nothing.
 sudo $O status --device /dev/sdX
 

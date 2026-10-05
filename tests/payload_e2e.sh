@@ -16,9 +16,15 @@
 #   6. the manifest on the stick is the reduced one: no container names or roles
 #   7. the payload is unmounted afterwards
 #
-# Needs root and a kernel with exFAT. Skips otherwise unless
-# OUBLIETTE_REQUIRE_EXFAT=1, which CI sets -- the hosted runners have the module, so
-# a skip there would mean this path stopped being tested without anyone noticing.
+# Needs root and some way to mount exFAT. Skips otherwise unless
+# OUBLIETTE_REQUIRE_EXFAT=1, which CI sets so that a skip there cannot quietly mean
+# this path stopped being tested.
+#
+# "Some way" is the correction. This used to require the kernel driver and assert in
+# passing that the hosted runners have it. They do not, and neither does the container
+# this was written in, so the script skipped every single time it ran and the path it
+# covers was never actually exercised anywhere. exfat-fuse mounts the same filesystem
+# from user space, CI installs it, and the tool now picks whichever is present.
 
 set -eu
 
@@ -35,12 +41,24 @@ require() {
 }
 
 [ "$(id -u)" = "0" ] || require "not root"
-for t in losetup sgdisk mkfs.vfat mkfs.exfat blkid partprobe; do
+for t in losetup sgdisk mkfs.vfat mkfs.exfat blkid partprobe xorriso; do
     command -v "$t" >/dev/null 2>&1 || require "$t is not installed"
 done
 [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
 modprobe exfat 2>/dev/null || true
-grep -qw exfat /proc/filesystems || require "this kernel cannot mount exFAT"
+# EXFAT_T is this script's own mount type, for the independent checks further down.
+# It must be worked out the same way the tool works it out, or the test passes on a
+# kernel-driver machine and fails everywhere else for a reason that has nothing to do
+# with what it is testing.
+if grep -qw exfat /proc/filesystems; then
+    EXFAT_T=exfat
+    echo "exFAT: using the kernel driver" >&2
+elif [ -x /sbin/mount.exfat-fuse ] || [ -x /usr/sbin/mount.exfat-fuse ]; then
+    EXFAT_T=exfat-fuse
+    echo "exFAT: no kernel driver, using exfat-fuse" >&2
+else
+    require "nothing here can mount exFAT (no kernel driver and no exfat-fuse)"
+fi
 
 WORK=$(mktemp -d)
 LOOP=""
@@ -56,11 +74,20 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 
 GIB=$((1024 * 1024 * 1024))
 
-# A stub image. The point here is the copy and the digest, not booting it, so a file
-# of known bytes serves and keeps the test fast.
-mkdir -p "$WORK/images"
-head -c $((6 * 1024 * 1024)) /dev/urandom > "$WORK/images/alpha.iso"
-head -c $((3 * 1024 * 1024)) /dev/urandom > "$WORK/images/beta.iso"
+# Two small but real ISO9660 images. They are never booted -- what is under test is
+# the copy, the digest and the manifest -- but they do have to be genuine, because
+# catalog-add parses them and rejects anything without "CD001" at offset 32769. A file
+# of random bytes was used here originally, on the assumption that the contents did not
+# matter; it fails at the first catalog-add, which went unnoticed for as long as the
+# script was skipping before it got that far.
+mkdir -p "$WORK/images" "$WORK/src/alpha" "$WORK/src/beta"
+head -c $((5 * 1024 * 1024)) /dev/urandom > "$WORK/src/alpha/payload.bin"
+head -c $((2 * 1024 * 1024)) /dev/urandom > "$WORK/src/beta/payload.bin"
+xorriso -as mkisofs -quiet -V ALPHA -o "$WORK/images/alpha.iso" "$WORK/src/alpha" 2>/dev/null
+xorriso -as mkisofs -quiet -V BETA -o "$WORK/images/beta.iso" "$WORK/src/beta" 2>/dev/null
+for i in alpha beta; do
+    [ -s "$WORK/images/$i.iso" ] || fail "could not build the $i test image"
+done
 # A non-image in the same directory, which must be ignored rather than copied.
 echo "not an image" > "$WORK/images/README.txt"
 
@@ -78,6 +105,17 @@ printf 'one\ntwo\nthree\n' > "$WORK/pw"
     --passphrase-file "$WORK/pw" --no-random-fill > "$WORK/provision.log" 2>&1 ||
     { cat "$WORK/provision.log" >&2; fail "provisioning failed"; }
 ok "provisioned the stick"
+
+# provision mints a vault salt, prints it, and tells you to save it in your recipe
+# rather than editing the file for you. Do exactly that, because copy-images --recipe
+# needs it to verify digests and the alternative is testing a workflow nobody is told
+# to use. A top-level key has to precede the first table header, hence prepending.
+SALT=$(awk '/A vault salt was generated/ { getline; gsub(/[^0-9a-f]/, ""); print; exit }' \
+    "$WORK/provision.log")
+[ ${#SALT} -eq 64 ] || fail "could not read the minted vault salt from provision output"
+printf 'vault_salt = "%s"\n' "$SALT" | cat - "$WORK/recipe.toml" > "$WORK/recipe.new"
+mv "$WORK/recipe.new" "$WORK/recipe.toml"
+ok "saved the minted vault salt into the recipe, as provision instructs"
 
 # ---------------------------------------------------------------- the payload itself
 
@@ -101,11 +139,14 @@ grep -q 'payload' "$WORK/provision.log" || fail "provisioning never mentioned th
 
 # ---------------------------------------------------------------- copy-images
 
+# --force because these are valid ISO9660 but match no known boot recipe, which
+# catalog-add refuses by default and tells you to override. That refusal is correct and
+# is covered elsewhere; here it is in the way of testing the copy.
 "$OUBLIETTE" catalog-add --recipe "$WORK/recipe.toml" --iso "$WORK/images/alpha.iso" \
-    --name alpha.iso > "$WORK/cat.log" 2>&1 ||
+    --name alpha.iso --force > "$WORK/cat.log" 2>&1 ||
     { cat "$WORK/cat.log" >&2; fail "catalog-add failed"; }
 "$OUBLIETTE" catalog-add --recipe "$WORK/recipe.toml" --iso "$WORK/images/beta.iso" \
-    --name beta.iso >> "$WORK/cat.log" 2>&1 ||
+    --name beta.iso --force >> "$WORK/cat.log" 2>&1 ||
     { cat "$WORK/cat.log" >&2; fail "catalog-add failed for the second image"; }
 ok "cataloged both images in the recipe"
 
@@ -129,7 +170,7 @@ ok "the digests on the stick match what the recipe recorded"
 # Mounted independently of the tool, so this checks what is really on the filesystem
 # rather than what the tool reports about it.
 mkdir -p "$WORK/mnt"
-mount -t exfat -o ro "$PAYLOAD" "$WORK/mnt" || fail "could not mount the payload"
+mount -t "$EXFAT_T" -o ro "$PAYLOAD" "$WORK/mnt" || fail "could not mount the payload"
 [ -f "$WORK/mnt/isos/alpha.iso" ] || fail "alpha.iso is not in /isos on the stick"
 [ -f "$WORK/mnt/isos/beta.iso" ] || fail "beta.iso is not in /isos on the stick"
 ok "both images are in /isos on the stick"

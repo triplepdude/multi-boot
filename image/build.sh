@@ -86,6 +86,38 @@ say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m warning:\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m error:\033[0m %s\n' "$*" >&2; exit 1; }
 
+# Everything below needs the work tree to be safe to delete. A bind mount left inside
+# it would make `rm -rf` descend into the host's own /dev, so nothing removes the work
+# tree without calling this first, and the chroot mounts are torn down by a trap as
+# well. Lazy unmount, because a leaked mount is already an abnormal state and the aim
+# here is to make deletion safe rather than to diagnose it.
+unmount_under_work() {
+    [ -r /proc/self/mounts ] || return 0
+    awk -v d="$OUBLIETTE_WORK/" 'index($2, d) == 1 {print $2}' /proc/self/mounts \
+        | sort -r | while IFS= read -r mp; do umount -l "$mp" 2>/dev/null || true; done
+}
+
+# /proc and /sys for a bare chroot. mmdebstrap provides these for its own hooks; the
+# OUBLIETTE_REUSE_ROOT path has to, because systemctl refuses to work out whether it is
+# looking at a running system or a tree without them and says so on every call
+# ("Your mileage may vary") before guessing.
+chroot_fs_up() {
+    mount -t proc proc "$ROOT/proc"
+    mount -t sysfs sysfs "$ROOT/sys"
+}
+chroot_fs_down() {
+    umount "$ROOT/sys" 2>/dev/null || true
+    umount "$ROOT/proc" 2>/dev/null || true
+}
+
+# The list of files the overlay installs, relative to the root. Kept in the work tree
+# rather than inside the root, so it never ships in the image; a reused build needs the
+# same work tree anyway, since that is where the root it is reusing lives.
+OVERLAY_MANIFEST="$OUBLIETTE_WORK/overlay.manifest"
+overlay_files() {
+    ( cd "$HERE/overlay" && find . \( -type f -o -type l \) | sed 's|^\./||' | sort )
+}
+
 # ------------------------------------------------------------------ preflight
 
 [ "$(id -u)" = 0 ] || die "this needs root: mmdebstrap installs packages into a chroot."
@@ -425,38 +457,6 @@ rm -rf /var/lib/apt/lists/* /var/cache/apt/* /usr/share/doc /usr/share/man \
        /usr/share/info /usr/share/locale/??* /usr/share/locale/??_* 2>/dev/null || true
 HOOK
 chmod +x "$CUSTOMIZE"
-
-# Everything below needs the work tree to be safe to delete. A bind mount left inside
-# it would make `rm -rf` descend into the host's own /dev, so nothing removes the work
-# tree without calling this first, and the chroot mounts are torn down by a trap as
-# well. Lazy unmount, because a leaked mount is already an abnormal state and the aim
-# here is to make deletion safe rather than to diagnose it.
-unmount_under_work() {
-    [ -r /proc/self/mounts ] || return 0
-    awk -v d="$OUBLIETTE_WORK/" 'index($2, d) == 1 {print $2}' /proc/self/mounts \
-        | sort -r | while IFS= read -r mp; do umount -l "$mp" 2>/dev/null || true; done
-}
-
-# /proc and /sys for a bare chroot. mmdebstrap provides these for its own hooks; the
-# OUBLIETTE_REUSE_ROOT path has to, because systemctl refuses to work out whether it is
-# looking at a running system or a tree without them and says so on every call
-# ("Your mileage may vary") before guessing.
-chroot_fs_up() {
-    mount -t proc proc "$ROOT/proc"
-    mount -t sysfs sysfs "$ROOT/sys"
-}
-chroot_fs_down() {
-    umount "$ROOT/sys" 2>/dev/null || true
-    umount "$ROOT/proc" 2>/dev/null || true
-}
-
-# The list of files the overlay installs, relative to the root. Kept in the work tree
-# rather than inside the root, so it never ships in the image; a reused build needs the
-# same work tree anyway, since that is where the root it is reusing lives.
-OVERLAY_MANIFEST="$OUBLIETTE_WORK/overlay.manifest"
-overlay_files() {
-    ( cd "$HERE/overlay" && find . \( -type f -o -type l \) | sed 's|^\./||' | sort )
-}
 
 if [ "$OUBLIETTE_REUSE_ROOT" = "1" ]; then
 

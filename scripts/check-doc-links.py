@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Fail if any relative Markdown link in the repository points at a missing file.
+"""Fail if a relative Markdown link points at a missing file, or an anchor at no heading.
 
 Documentation that links to documents which do not exist is worse than documentation
 with gaps, because it implies the gap has been filled. This is cheap to check, so it is
 checked rather than remembered.
+
+Anchors are checked for the same reason, and because they are easier to get wrong: a
+heading reads "Put the images on it" and the obvious guess at its anchor,
+`#put-images-on-it`, is silently wrong. GitHub renders such a link happily and it
+simply does nothing when clicked. One was written and caught this way.
 """
 
 from __future__ import annotations
@@ -13,8 +18,22 @@ import re
 import sys
 
 LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-EXTERNAL = ("http://", "https://", "#", "mailto:")
+EXTERNAL = ("http://", "https://", "mailto:")
 INLINE_CODE = re.compile(r"`[^`]*`")
+HEADING = re.compile(r"^#{1,6}\s+(.*)")
+
+
+def slug(heading: str) -> str:
+    """GitHub's anchor for a heading: lowercased, punctuation dropped, spaces hyphened."""
+    text = heading.strip().lower()
+    text = re.sub(r"[`*_\[\]()]", "", text)
+    text = re.sub(r"[^\w\s-]", "", text)
+    return re.sub(r"\s+", "-", text)
+
+
+def anchors(text: str) -> set[str]:
+    """Every anchor a document defines through its headings."""
+    return {slug(m.group(1)) for line in text.split("\n") if (m := HEADING.match(line))}
 
 
 def strip_code(text: str) -> str:
@@ -47,23 +66,44 @@ def main() -> int:
     broken: list[str] = []
     checked = 0
 
-    for path in sorted(root.rglob("*.md")):
-        # Build directories hold other projects' documentation: `out/` contains a
-        # whole bootstrapped Debian root while an image is being built.
-        if {"target", "out"} & set(path.parts):
-            continue
-        for match in LINK.finditer(strip_code(path.read_text(encoding="utf-8"))):
+    # Walked rather than rglob'd, because `out/` holds a bootstrapped Debian root
+    # while an image is being built, and rglob dies on the chroot's live /proc when
+    # the directory it is reading disappears mid-scan.
+    paths = [
+        p
+        for p in sorted(root.rglob("*.md"))
+        if not {"target", "out", ".git"} & set(p.parts)
+    ]
+
+    for path in paths:
+        text = strip_code(path.read_text(encoding="utf-8"))
+        own = anchors(text)
+        for match in LINK.finditer(text):
             target = match.group(2)
             if target.startswith(EXTERNAL):
                 continue
             checked += 1
-            # Strip any anchor; we check the file exists, not the heading.
-            resolved = (path.parent / target.split("#", 1)[0]).resolve()
-            if not resolved.exists():
-                rel = path.relative_to(root)
-                broken.append(f"{rel}: [{match.group(1)}]({target})")
+            rel = path.relative_to(root)
+            file_part, _, anchor = target.partition("#")
+            if file_part:
+                resolved = (path.parent / file_part).resolve()
+                if not resolved.exists():
+                    broken.append(f"{rel}: [{match.group(1)}]({target}) - no such file")
+                    continue
+                # An anchor into another document is only checkable if we read it.
+                if anchor and resolved.suffix == ".md":
+                    other = anchors(strip_code(resolved.read_text(encoding="utf-8")))
+                    if anchor not in other:
+                        broken.append(
+                            f"{rel}: [{match.group(1)}]({target}) - no such heading "
+                            f"in {resolved.name}"
+                        )
+            elif anchor and anchor not in own:
+                broken.append(
+                    f"{rel}: [{match.group(1)}]({target}) - no heading with that anchor"
+                )
 
-    print(f"checked {checked} relative links")
+    print(f"checked {checked} relative links and anchors")
     if broken:
         print("broken links:", file=sys.stderr)
         for item in broken:

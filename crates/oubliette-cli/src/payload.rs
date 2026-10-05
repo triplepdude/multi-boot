@@ -62,9 +62,12 @@ pub enum PayloadError {
     /// precondition of mounting rather than a problem with the stick, and the reader
     /// can get the same information without mounting at all.
     #[error(
-        "this kernel cannot mount exFAT, so the payload partition cannot be read.\n  \
-         On Debian or Ubuntu the driver is in the kernel and `exfatprogs` provides the \
-         tools; on a kernel built without CONFIG_EXFAT_FS there is nothing to install.\n  \
+        "nothing on this machine can mount exFAT, so the payload partition cannot be \
+         read.\n  \
+         Two things can provide it. The kernel driver needs CONFIG_EXFAT_FS, which \
+         Debian and Ubuntu enable; `modprobe exfat` is tried automatically.\n  \
+         Failing that, install `exfat-fuse`, which mounts it from user space and works \
+         on a kernel built without the driver.\n  \
          The graphical installer runs from an image whose kernel has it.\n  \
          To read a stick's manifest without mounting it, pass --manifest <path>."
     )]
@@ -85,9 +88,7 @@ impl PayloadMount {
         if !is_root() {
             return Err(PayloadError::NeedsRoot);
         }
-        if !kernel_supports_exfat() {
-            return Err(PayloadError::NoExfatSupport);
-        }
+        let method = exfat_mount_method().ok_or(PayloadError::NoExfatSupport)?;
 
         let partition = find_exfat_partition(device)?;
         let mountpoint = scratch.join("payload");
@@ -97,7 +98,7 @@ impl PayloadMount {
         })?;
 
         let mut sys = Sys::new(Live);
-        sys.mount(&partition, &mountpoint, "exfat")?;
+        sys.mount(&partition, &mountpoint, method.fstype())?;
         Ok(Self {
             mountpoint,
             device: partition,
@@ -162,6 +163,54 @@ fn is_root() -> bool {
 /// Checked before mounting so the failure names the kernel rather than the stick.
 /// `/proc/filesystems` lists what is built in or already loaded; a module that exists
 /// but is not loaded will not appear, so a miss here also tries modprobe.
+/// How this machine can mount exFAT.
+///
+/// There are two ways, and only looking for the first one is what made
+/// `tests/payload_e2e.sh` skip everywhere it was ever run -- including the CI runners
+/// it was written on the assumption of, whose kernels do not carry the module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExfatMount {
+    /// The kernel has the driver.
+    Kernel,
+    /// No kernel driver, but `exfat-fuse` is installed and mounts it from user space.
+    Fuse,
+}
+
+impl ExfatMount {
+    /// The `-t` argument that selects this method.
+    ///
+    /// `mount -t exfat-fuse` makes util-linux run `/sbin/mount.exfat-fuse`. Note that
+    /// the package installs that helper under its own name and *not* as
+    /// `/sbin/mount.exfat`, so `-t exfat` does not reach it -- which is why this has to
+    /// be chosen explicitly rather than left to mount's own probing.
+    pub fn fstype(self) -> &'static str {
+        match self {
+            Self::Kernel => "exfat",
+            Self::Fuse => "exfat-fuse",
+        }
+    }
+}
+
+/// Whether exFAT can be mounted here, and how. [`None`] means it cannot.
+///
+/// The kernel is preferred: it is faster, and it honors every mount option we pass.
+/// A FUSE mount appears as `fuseblk` and does not carry `noexec` through, which for a
+/// partition holding downloaded images is a difference worth knowing about but not one
+/// worth refusing over.
+pub fn exfat_mount_method() -> Option<ExfatMount> {
+    if kernel_supports_exfat() {
+        return Some(ExfatMount::Kernel);
+    }
+    if ["/sbin/mount.exfat-fuse", "/usr/sbin/mount.exfat-fuse"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+    {
+        return Some(ExfatMount::Fuse);
+    }
+    None
+}
+
+/// Whether the kernel itself can mount exFAT.
 pub fn kernel_supports_exfat() -> bool {
     let listed = |text: &str| {
         text.lines()
@@ -284,6 +333,29 @@ mod tests {
         let text = PayloadError::NoExfatSupport.to_string();
         assert!(text.contains("kernel"), "{text}");
         assert!(text.contains("CONFIG_EXFAT_FS"), "{text}");
+        // Naming only the kernel would send someone to rebuild one when installing a
+        // package would have done, which is the mistake this message used to invite.
+        assert!(text.contains("exfat-fuse"), "{text}");
+    }
+
+    #[test]
+    fn the_two_mount_methods_name_the_filesystem_types_mount_expects() {
+        assert_eq!(ExfatMount::Kernel.fstype(), "exfat");
+        // Not "exfat": the package installs /sbin/mount.exfat-fuse under that exact
+        // name, so `mount -t exfat` never finds it.
+        assert_eq!(ExfatMount::Fuse.fstype(), "exfat-fuse");
+    }
+
+    #[test]
+    fn the_kernel_is_preferred_when_it_can_do_it() {
+        // Whatever this machine has, the answer must agree with the kernel probe: if
+        // the kernel can mount exFAT the method is Kernel, and if some method is
+        // reported at all then something can mount it.
+        match exfat_mount_method() {
+            Some(ExfatMount::Kernel) => assert!(kernel_supports_exfat()),
+            Some(ExfatMount::Fuse) => assert!(!kernel_supports_exfat()),
+            None => assert!(!kernel_supports_exfat()),
+        }
     }
 
     #[test]
