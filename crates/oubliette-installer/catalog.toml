@@ -63,6 +63,15 @@
 # - **Installer-only images.** Kali's and Debian's `installer` ISOs boot an installer
 #   that writes to the machine's internal disk, which is the opposite of what this
 #   stick is for.
+# - **Anything published from Iran, China, Russia, Belarus or North Korea.** A stick is
+#   a supply chain: whoever builds the image chooses what boots, and the digest here
+#   only proves the file has not changed since it was written down --- it says nothing
+#   about what went into the build. Where a reader would have no recourse and no way to
+#   tell, the answer is not to offer it. Predator-OS, Deepin, Ubuntu Kylin, openKylin,
+#   Astra and ROSA are the ones that came up. `oubliette_catalog::EXCLUDED_HOSTS` is the
+#   mechanical floor under that --- a host suffix check, which a test runs over every
+#   entry --- and it is a floor rather than the policy, because a project's base is not
+#   something a hostname tells you.
 
 format_version = 1
 updated = "2026-10-05"
@@ -77,6 +86,7 @@ bytes = 6482409472
 sha256 = "601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f"
 website = "https://ubuntu.com/download/desktop"
 released = "2026-08"
+tags = ["desktop"]
 
 [[os]]
 id = "ubuntu-26.04.1-server"
@@ -88,6 +98,7 @@ bytes = 2927861760
 sha256 = "cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927"
 website = "https://ubuntu.com/download/server"
 released = "2026-08"
+tags = ["server"]
 
 [[os]]
 id = "kubuntu-26.04.1"
@@ -99,6 +110,7 @@ bytes = 5072990208
 sha256 = "831e4d4bb85098339ba43d3502cd6619b27e76daf37246a084cd68a6413090b8"
 website = "https://kubuntu.org/"
 released = "2026-08"
+tags = ["desktop"]
 
 [[os]]
 id = "xubuntu-26.04.1"
@@ -110,6 +122,7 @@ bytes = 5186390016
 sha256 = "0cd5160f72ae6b7a26be7a29248b60cbd579b9e6aa8fbd274e95264da0ade43d"
 website = "https://xubuntu.org/"
 released = "2026-08"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "xubuntu-26.04.1-minimal"
@@ -121,6 +134,7 @@ bytes = 3232614400
 sha256 = "f057788b4597321fd13b8daa54fd4492de1b39a1c35372e7fa8d73f77dc109ff"
 website = "https://xubuntu.org/"
 released = "2026-08"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "lubuntu-26.04.1"
@@ -132,6 +146,7 @@ bytes = 3927552000
 sha256 = "a8038585420f2270845549c6f493e0ec98e68d4b2c49571cbe500a4b5fab3062"
 website = "https://lubuntu.me/"
 released = "2026-08"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "ubuntu-budgie-26.04.1"
@@ -143,6 +158,7 @@ bytes = 4127838208
 sha256 = "a0a712266e536246786a4e29f6d0d7328326b9b4b54f746202a8575208c23921"
 website = "https://ubuntubudgie.org/"
 released = "2026-08"
+tags = ["desktop"]
 
 [[os]]
 id = "ubuntucinnamon-26.04.1"
@@ -154,6 +170,7 @@ bytes = 5667256320
 sha256 = "ceb8156f6aabf597da4a98a9794a319d765b39c888a5200ae88f3915d22c8371"
 website = "https://ubuntucinnamon.org/"
 released = "2026-08"
+tags = ["desktop"]
 
 [[os]]
 id = "ubuntustudio-26.04.1"
@@ -165,6 +182,31 @@ bytes = 7127195648
 sha256 = "2b25d06203c8a2f60da23e20e3afd1fa400f8ff8104fd074c1b7e49fc3768084"
 website = "https://ubuntustudio.org/"
 released = "2026-08"
+tags = ["desktop", "creative"]
+
+[[os]]
+id = "edubuntu-26.04.1"
+name = "Edubuntu 26.04.1 LTS"
+description = "Ubuntu with educational software preinstalled. 8 GB, the largest image here."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/edubuntu/releases/26.04.1/release/edubuntu-26.04.1-desktop-amd64.iso"
+bytes = 7943991296
+sha256 = "1bd6aa9285b4b0f15af69b281c35513305506a7743a6cb32bc22528856b694e2"
+website = "https://www.edubuntu.org/"
+released = "2026-08"
+tags = ["desktop", "education"]
+
+[[os]]
+id = "ubuntu-mate-24.04.5"
+name = "Ubuntu MATE 24.04.5 LTS"
+description = "MATE on Ubuntu. Pinned to 24.04.5 because Ubuntu MATE published no 26.04 image."
+recipe = "casper"
+url = "https://cdimage.ubuntu.com/ubuntu-mate/releases/24.04.5/release/ubuntu-mate-24.04.5-desktop-amd64.iso"
+bytes = 5162776576
+sha256 = "60430d35da5c0bdb3d84a2fdf4052495256fc26ec300d7cd5a9933a534f0422c"
+website = "https://ubuntu-mate.org/"
+released = "2026-09"
+tags = ["desktop"]
 
 [[os]]
 id = "ubuntu-unity-26.04"
@@ -176,6 +218,7 @@ bytes = 4189728768
 sha256 = "b3c58a21a6936f709b7698d0fbd279489c174488dbba64ad837832d28d8bd5b0"
 website = "https://ubuntuunity.org/"
 released = "2026-04"
+tags = ["desktop"]
 
 [[os]]
 id = "linuxmint-22.3-cinnamon"
@@ -187,6 +230,7 @@ bytes = 3091660800
 sha256 = "a081ab202cfda17f6924128dbd2de8b63518ac0531bcfe3f1a1b88097c459bd4"
 website = "https://linuxmint.com/"
 released = "2026-01"
+tags = ["desktop"]
 
 [[os]]
 id = "linuxmint-22.3-mate"
@@ -198,6 +242,7 @@ bytes = 3134275584
 sha256 = "7609294da613b75eea89bb918292125e9f06418a368136fb190466e15bf8c373"
 website = "https://linuxmint.com/"
 released = "2026-01"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "linuxmint-22.3-xfce"
@@ -209,6 +254,146 @@ bytes = 3033710592
 sha256 = "45a835b5dddaf40e84d776549e0b19b3fbd49673b6cc6434ebddbfcd217df776"
 website = "https://linuxmint.com/"
 released = "2026-01"
+tags = ["desktop", "lightweight"]
+
+[[os]]
+id = "zorin-18.1-core"
+name = "Zorin OS 18.1 Core"
+description = "An Ubuntu-based desktop whose layout can be made to resemble Windows or macOS."
+recipe = "casper"
+url = "https://mirrors.edge.kernel.org/zorinos-isos/18/Zorin-OS-18.1-Core-64-bit.iso"
+bytes = 3909091328
+sha256 = "44649b97bd307fc4c8529205d098ebbf98575a1e1ba2ee7d7005b697af1721d5"
+website = "https://zorin.com/os/"
+released = "2026-04"
+tags = ["desktop"]
+checksum_url = "https://mirrors.edge.kernel.org/zorinos-isos/18/SHA256SUMS.txt"
+
+[[os]]
+id = "zorin-18.1-lite"
+name = "Zorin OS 18.1 Lite"
+description = "The same with Xfce, for older machines."
+recipe = "casper"
+url = "https://mirrors.edge.kernel.org/zorinos-isos/18/Zorin-OS-18.1-Lite-64-bit.iso"
+bytes = 3981279232
+sha256 = "b29ff7674cabb3d0698bdd0b39c1dbfc9def15f84d4a396de1ace1454c1e7a6d"
+website = "https://zorin.com/os/"
+released = "2026-04"
+tags = ["desktop", "lightweight"]
+checksum_url = "https://mirrors.edge.kernel.org/zorinos-isos/18/SHA256SUMS.txt"
+
+[[os]]
+id = "zorin-18.1-education"
+name = "Zorin OS 18.1 Education"
+description = "Zorin with teaching and classroom-management software. 8 GB."
+recipe = "casper"
+url = "https://mirrors.edge.kernel.org/zorinos-isos/18/Zorin-OS-18.1-Education-64-bit.iso"
+bytes = 8059355136
+sha256 = "f24b83bc1bf4f90618fb56e817fe3c1e67328e68720a8350131080db38bf9437"
+website = "https://zorin.com/os/"
+released = "2026-04"
+tags = ["desktop", "education"]
+checksum_url = "https://mirrors.edge.kernel.org/zorinos-isos/18/SHA256SUMS.txt"
+
+[[os]]
+id = "linuxlite-8.0"
+name = "Linux Lite 8.0"
+description = "An Xfce desktop on an Ubuntu LTS base, aimed at older hardware."
+recipe = "casper"
+url = "https://downloads.sourceforge.net/project/linux-lite/8.0/linux-lite-8.0-64bit.iso"
+bytes = 2533359616
+sha256 = "7cfc63baf597156a0a5ecac87e860aff3967279694b19fa67fb410a34802857e"
+website = "https://www.linuxliteos.com/"
+released = "2026-05"
+tags = ["desktop", "lightweight"]
+
+[[os]]
+id = "trisquel-12.0"
+name = "Trisquel 12.0"
+description = "An FSF-endorsed Ubuntu derivative with no proprietary firmware or drivers at all. MATE."
+recipe = "casper"
+url = "https://cdimage.trisquel.info/trisquel-images/trisquel_12.0_amd64.iso"
+bytes = 3650289664
+sha256 = "ff5a24ef41101868c01389fc215dad72de9874c50e3049e666cd4202f8232235"
+website = "https://trisquel.info/"
+released = "2026-04"
+tags = ["desktop", "libre"]
+
+[[os]]
+id = "trisquel-mini-12.0"
+name = "Trisquel Mini 12.0"
+description = "The same, with LXDE and a smaller set of applications. 2 GB."
+recipe = "casper"
+url = "https://cdimage.trisquel.info/trisquel-images/trisquel-mini_12.0_amd64.iso"
+bytes = 1990639616
+sha256 = "827fb486afb195a6f16cc013273eaaeb5931ecd0a01c0b4d81b3c2fbc0886bb5"
+website = "https://trisquel.info/"
+released = "2026-04"
+tags = ["desktop", "libre", "lightweight"]
+
+[[os]]
+id = "triskel-12.0"
+name = "Triskel 12.0"
+description = "Trisquel with KDE Plasma instead of MATE."
+recipe = "casper"
+url = "https://cdimage.trisquel.info/trisquel-images/triskel_12.0_amd64.iso"
+bytes = 2857697280
+sha256 = "3cf04d207568071df58b0a9b05d01c6719f05c85c2d7e9b0ce318352a8536a1c"
+website = "https://trisquel.info/"
+released = "2026-04"
+tags = ["desktop", "libre"]
+
+[[os]]
+id = "pureos-11-gnome"
+name = "PureOS 11 GNOME"
+description = "Purism's Debian-based, FSF-endorsed desktop. 2 GB."
+recipe = "casper"
+url = "https://storage.puri.sm/pureos/images/crimson/2026.05/gnome/pureos-11-gnome-live-20260515_amd64.iso"
+bytes = 2061582336
+sha256 = "2d27e60b22ffa5a336118817dc4b24a27faa303261768d3634ea4d5ec83b6365"
+website = "https://pureos.net/"
+released = "2026-05"
+tags = ["desktop", "privacy", "libre"]
+checksum_url = "https://storage.puri.sm/pureos/images/crimson/2026.05/gnome/pureos-11-gnome-live-20260515_amd64.checksums_sha256.txt"
+
+[[os]]
+id = "pureos-11-plasma"
+name = "PureOS 11 Plasma"
+description = "The same with KDE Plasma."
+recipe = "casper"
+url = "https://storage.puri.sm/pureos/images/crimson/2026.05/plasma/pureos-11-plasma-live-20260515_amd64.iso"
+bytes = 2475753472
+sha256 = "48bc16adb4043eeede800f19fb017a4f0211ac64927957ff4fc71fc9440b66e4"
+website = "https://pureos.net/"
+released = "2026-05"
+tags = ["desktop", "privacy", "libre"]
+checksum_url = "https://storage.puri.sm/pureos/images/crimson/2026.05/plasma/pureos-11-plasma-live-20260515_amd64.checksums_sha256.txt"
+
+[[os]]
+id = "rescuezilla-2.6.2"
+name = "Rescuezilla 2.6.2"
+description = "A graphical front end for the same imaging tools Clonezilla uses, on an Ubuntu base."
+recipe = "casper"
+url = "https://github.com/rescuezilla/rescuezilla/releases/download/2.6.2/rescuezilla-2.6.2-64bit.resolute.iso"
+bytes = 1722134528
+sha256 = "20dfdad31d3da56b8dd3978159721f19071916f65e123003a850fdecec85ae3f"
+website = "https://rescuezilla.com/"
+released = "2026-05"
+tags = ["rescue"]
+checksum_url = "https://github.com/rescuezilla/rescuezilla/releases/download/2.6.2/SHA256SUM"
+
+[[os]]
+id = "caine-14.0"
+name = "CAINE 14.0"
+description = "A forensics distribution on an Ubuntu base: every attached disk is mounted read-only by default, so examining a machine does not change it."
+recipe = "casper"
+url = "https://www.caine-live.net/Downloads/caine14.0.iso"
+bytes = 4169138176
+sha256 = "2702226cf9ee131ee54e9649d6d90008f3fe851ba35939f43ae8cb614a00d564"
+website = "https://www.caine-live.net/"
+released = "2025-03"
+tags = ["forensics", "security", "desktop"]
+checksum_url = "https://www.caine-live.net/page5/caine14.0.iso.sha256.txt"
 
 [[os]]
 id = "debian-13.7-gnome"
@@ -220,6 +405,7 @@ bytes = 3804708864
 sha256 = "e94859a83b305cae5125dc9c6080ced040c59d099ea7381e7f300fd1dba87a17"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
+tags = ["desktop"]
 
 [[os]]
 id = "debian-13.7-kde"
@@ -231,6 +417,7 @@ bytes = 4186112000
 sha256 = "37dedc921f50325665c75829597126b3eeb70ff5cd8c511a7230ace09ae939be"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
+tags = ["desktop"]
 
 [[os]]
 id = "debian-13.7-xfce"
@@ -242,6 +429,7 @@ bytes = 3826974720
 sha256 = "379fcf159fa72a2ed8e3b74f4047df6061bc65adf5217e3d194e41a26fdb85e4"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "debian-13.7-cinnamon"
@@ -253,6 +441,7 @@ bytes = 4115103744
 sha256 = "678b7c67ca3ab507a457fe1a0495e4030564177ea17387af1c743c969cdc8e6c"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
+tags = ["desktop"]
 
 [[os]]
 id = "debian-13.7-mate"
@@ -264,6 +453,7 @@ bytes = 3964551168
 sha256 = "504f8a6e6eede8450c90a848bca52a04b2bf9e8859be6fc533435c33ce114bb9"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "debian-13.7-lxqt"
@@ -275,6 +465,7 @@ bytes = 3994091520
 sha256 = "40413e0d337dd104a85441c657d13485e481dcc54227bd56696e6e33457219fb"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "debian-13.7-lxde"
@@ -286,6 +477,7 @@ bytes = 3800989696
 sha256 = "45c48b8782c958125728663b41b17fa7b9300eafd802c2f5f761c831d0b4d48b"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "debian-13.7-standard"
@@ -297,6 +489,59 @@ bytes = 2020130816
 sha256 = "040a44f35186321eb6cdaab52a8a2d06224fe6b77f6fbb9f1861ad89c14e17ec"
 website = "https://www.debian.org/CD/live/"
 released = "2026-09"
+tags = ["rescue", "lightweight"]
+
+[[os]]
+id = "clonezilla-3.3.3-37"
+name = "Clonezilla Live 3.3.3-37"
+description = "Disk and partition imaging and cloning. Console only, 505 MB."
+recipe = "live-boot"
+url = "https://downloads.sourceforge.net/project/clonezilla/clonezilla_live_stable/3.3.3-37/clonezilla-live-3.3.3-37-amd64.iso"
+bytes = 505413632
+sha256 = "5145ce8577485958201e67027a6b1a73e875a7933bf1ea42d8931416526a354f"
+website = "https://clonezilla.org/"
+released = "2026-09"
+tags = ["rescue", "lightweight"]
+checksum_url = "https://clonezilla.org/downloads/stable/data/CHECKSUMS.TXT"
+
+[[os]]
+id = "gparted-live-1.8.1-6"
+name = "GParted Live 1.8.1-6"
+description = "A partition editor on a minimal Debian live system. 720 MB."
+recipe = "live-boot"
+url = "https://downloads.sourceforge.net/project/gparted/gparted-live-stable/1.8.1-6/gparted-live-1.8.1-6-amd64.iso"
+bytes = 720371712
+sha256 = "5686226c04a58436f2f5a58211bfde7109e806e0236ae821f1bc6559788bf705"
+website = "https://gparted.org/"
+released = "2026-08"
+tags = ["rescue", "lightweight"]
+checksum_url = "https://gparted.org/gparted-live/stable/CHECKSUMS.TXT"
+
+[[os]]
+id = "grml-full-2026.09"
+name = "grml 2026.09 (full)"
+description = "A Debian-based rescue system with a console and a very large set of admin and recovery tools. 1.1 GB, no desktop."
+recipe = "live-boot"
+url = "https://download.grml.org/grml-full-2026.09-amd64.iso"
+bytes = 1153918976
+sha256 = "76e8019ff1b68ddb3e49cecb1ea35ecead9e0f1c1ba22c0e819c9b13de939e72"
+website = "https://grml.org/"
+released = "2026-09"
+tags = ["rescue", "security", "lightweight"]
+extra_cmdline = "apm=power-off live-media-path=/live/grml-full-amd64/ bootid=grmlfullamd64202609 nomce"
+
+[[os]]
+id = "grml-small-2026.09"
+name = "grml 2026.09 (small)"
+description = "The same rescue system with the large tools left out. 674 MB, which makes it the smallest image here."
+recipe = "live-boot"
+url = "https://download.grml.org/grml-small-2026.09-amd64.iso"
+bytes = 674566144
+sha256 = "81062142e320b158dcac541506e74e1b4d77f409e72bf7ef52820fc881d72c33"
+website = "https://grml.org/"
+released = "2026-09"
+tags = ["rescue", "lightweight"]
+extra_cmdline = "apm=power-off live-media-path=/live/grml-small-amd64/ bootid=grmlsmallamd64202609 nomce"
 
 [[os]]
 id = "kali-2025.3-live"
@@ -308,6 +553,22 @@ bytes = 5020180480
 sha256 = "001bc48f0b689b6e114c170463b1d966c45bfdd13d30ef081e087f313f4d8459"
 website = "https://www.kali.org/get-kali/"
 released = "2025-09"
+tags = ["security", "forensics"]
+
+[[os]]
+id = "tails-7.14"
+name = "Tails 7.14"
+description = "Amnesic and Tor-only: all traffic goes through Tor and nothing is written to disk. Boots with Tails' own kernel hardening parameters, copied from its own boot configuration. Tails discourages sharing a stick with other live systems, and its Persistent Storage cannot exist on this layout, so there is no persistence at all."
+recipe = "live-boot"
+url = "https://download.tails.net/tails/stable/tails-amd64-7.14/tails-amd64-7.14.iso"
+bytes = 1868761088
+sha256 = "a49ab6a82d03449f3f77b0c5cfe9a8b19d9eaf10b2177f35ffaca4a13bfdec54"
+website = "https://tails.net/install/"
+released = "2026-09"
+tags = ["privacy", "security", "desktop"]
+checksum_url = "https://tails.net/install/v2/Tails/amd64/stable/latest.json"
+openpgp = { signature = "https://tails.net/torrents/files/tails-amd64-7.14.iso.sig", key = "https://tails.net/tails-signing.key", fingerprint = "A490D0F4D311A4153E2BB7CADBB802B258ACD84F" }
+extra_cmdline = "config nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace"
 
 [[os]]
 id = "parrot-security-7.4"
@@ -319,7 +580,9 @@ bytes = 8682078208
 sha256 = "ca241282068701f481d96487dcd1af788bd897cd586ceb38ee16f61e387aa291"
 website = "https://parrotsec.org/download/"
 released = "2026-10"
+tags = ["security", "forensics", "privacy"]
 digest_note = "Parrot publishes only MD5 for its images, so this SHA-256 was computed here from a download whose MD5 matched Parrot's published signed-hashes.txt."
+digest_strength = "weaker"
 
 [[os]]
 id = "parrot-home-7.4"
@@ -331,7 +594,9 @@ bytes = 4165287936
 sha256 = "91fc24139e6adca1ea3f8e082f5f1df96a34d8d93eab65c196a7a69300b03ea4"
 website = "https://parrotsec.org/download/"
 released = "2026-10"
+tags = ["desktop", "privacy"]
 digest_note = "Parrot publishes only MD5 for its images, so this SHA-256 was computed here from a download whose MD5 matched Parrot's published signed-hashes.txt."
+digest_strength = "weaker"
 
 [[os]]
 id = "lmde-7-cinnamon"
@@ -343,6 +608,7 @@ bytes = 2960867328
 sha256 = "520b9de3e06871d69292f0e82a5979b62088ad83fdf4dce1d19100118a7033e4"
 website = "https://linuxmint.com/download_lmde.php"
 released = "2025-10"
+tags = ["desktop"]
 
 [[os]]
 id = "devuan-6.1.1-desktop-live"
@@ -354,6 +620,7 @@ bytes = 1801322496
 sha256 = "d0d5fc8d8e0b980ff4ccc9f2653a5d549f3ee227ac4e01f3d194d0ca2fe85886"
 website = "https://www.devuan.org/get-devuan"
 released = "2026-01"
+tags = ["desktop", "no-systemd"]
 
 [[os]]
 id = "fedora-44-workstation"
@@ -365,6 +632,7 @@ bytes = 2851612672
 sha256 = "1620295f6a00c27c3208f0c00b8ece4eab1ec69b9002152d97488bf26a426ddf"
 website = "https://fedoraproject.org/workstation/"
 released = "2026-10"
+tags = ["desktop"]
 
 [[os]]
 id = "fedora-44-kde"
@@ -376,6 +644,7 @@ bytes = 3368683520
 sha256 = "c8295961d4c41adbf785a31a17c21a971d3b7415fda72dcad0c11c49577bf03a"
 website = "https://fedoraproject.org/kde/"
 released = "2026-10"
+tags = ["desktop"]
 
 [[os]]
 id = "fedora-44-xfce"
@@ -387,6 +656,7 @@ bytes = 2928986112
 sha256 = "55ea8cb52ac16e62f436e37f9fdb4e978d7b9f75814a9d42e8b69d05e3b496ad"
 website = "https://fedoraproject.org/spins/xfce/"
 released = "2026-10"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "fedora-44-cinnamon"
@@ -398,6 +668,7 @@ bytes = 3263983616
 sha256 = "fa2dc8d20357d0bd4443b724617498802d3ed772e2f154d3d3690e711595a74b"
 website = "https://fedoraproject.org/spins/cinnamon/"
 released = "2026-10"
+tags = ["desktop"]
 
 [[os]]
 id = "fedora-44-mate"
@@ -409,6 +680,7 @@ bytes = 3252639744
 sha256 = "fe868ae4e85494c9d6c1be0dca69fb4d8b8b4fce657563731ecea21c6ff909bf"
 website = "https://fedoraproject.org/spins/mate/"
 released = "2026-10"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "fedora-44-lxqt"
@@ -420,6 +692,7 @@ bytes = 2443081728
 sha256 = "019c11c72df9f4fb47b1524c9d55541c09f7658d54507bc30197729bcd5f7245"
 website = "https://fedoraproject.org/spins/lxqt/"
 released = "2026-10"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "fedora-44-lxde"
@@ -431,6 +704,7 @@ bytes = 2574581760
 sha256 = "b30d73a6f687790cd4b43c8910db99d5c93f557d45b91306b356d633f77a1c4a"
 website = "https://fedoraproject.org/spins/lxde/"
 released = "2026-10"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "fedora-44-budgie"
@@ -442,6 +716,7 @@ bytes = 3084500992
 sha256 = "b6298c8a99530b8a923f43b2bf6fa89065465dee9a00cb6952b10eea45f43592"
 website = "https://fedoraproject.org/spins/budgie/"
 released = "2026-10"
+tags = ["desktop"]
 
 [[os]]
 id = "fedora-44-cosmic"
@@ -453,6 +728,7 @@ bytes = 3166636032
 sha256 = "86ed49a1f0c32ab3e19846b692b0a1b35fa827154069f32b1ec0e08d42bb20e6"
 website = "https://fedoraproject.org/spins/cosmic/"
 released = "2026-10"
+tags = ["desktop"]
 
 [[os]]
 id = "fedora-44-sway"
@@ -464,6 +740,7 @@ bytes = 2397937664
 sha256 = "d18c6e88661ebf86f99cf939b804c7ad51fdcb4f591f6c732e027d2a418b1f05"
 website = "https://fedoraproject.org/spins/sway/"
 released = "2026-10"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "fedora-44-i3"
@@ -475,6 +752,7 @@ bytes = 2450966528
 sha256 = "f2647f8604e0be0cacc70a2725a99764bd4af4f22fabe4304f6817e246e80964"
 website = "https://fedoraproject.org/spins/i3/"
 released = "2026-10"
+tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "arch-2026.10.01"
@@ -486,3 +764,16 @@ bytes = 1640497152
 sha256 = "684ded26c63240ff4a41e8c25ee84ea6da233f557364821f13d12c2b0a9059a5"
 website = "https://archlinux.org/download/"
 released = "2026-10-01"
+tags = ["rescue", "lightweight"]
+
+[[os]]
+id = "omarchy-4.0.4"
+name = "Omarchy 4.0.4"
+description = "Arch with Hyprland and a curated set of tools, installed by its own script. 6 GB, and it ships the linux-t2 kernel rather than linux."
+recipe = "archiso"
+url = "https://iso.omarchy.org/omarchy-4.0.4.iso"
+bytes = 6185304064
+sha256 = "ddeded2758c48318d201dfdac905ecb28f570441883f0c052ea3cd5d05acf92d"
+website = "https://omarchy.org/"
+released = "2026-09"
+tags = ["desktop"]

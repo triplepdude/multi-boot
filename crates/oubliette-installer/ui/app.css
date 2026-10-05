@@ -447,12 +447,51 @@ output {
   color: var(--text-faint);
 }
 
-/* The digest note. Amber rather than red: it is a weaker check, not a broken one. */
+/* The digest note, when the check behind it is weaker than a publisher's SHA-256.
+   Amber rather than red: it is a weaker check, not a broken one. */
 .os .caution {
   margin-top: 6px;
   font-size: 12px;
   line-height: 1.45;
   color: #e8c37a;
+}
+
+/* The same note when the check is merely different -- an OpenPGP signature rather
+   than a checksum file. Not a warning, so not colored like one. */
+.os .remark {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
+/* Tag buttons. Small, quiet, and pressed-state styled like the cards so that the
+   one selection idiom on this step reads the same in both places. */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 2px;
+}
+
+.chip {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.chip:hover { border-color: var(--line-bright); background: var(--bg-hover); }
+
+.chip[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: #cfe0ff;
 }
 
 /* Family headings. The list is long enough that it needs dividing, and the family is

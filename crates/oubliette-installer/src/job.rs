@@ -291,7 +291,16 @@ fn run(
     job.say("examining the images");
     let mut local_selections = req.plan.clone();
     for (selection, path) in local_selections.selections.iter_mut().zip(&staged) {
-        let probed = app.probe(path)?;
+        // Read before the source is rewritten below: the catalog entry is the only
+        // place the image's own extra kernel parameters exist, and they cannot be
+        // recovered from the file the way the rest of this metadata is.
+        let extra_cmdline = match &selection.source {
+            crate::api::SourceRef::Catalog(id) => {
+                app.catalog.get(id).and_then(|e| e.extra_cmdline.clone())
+            }
+            crate::api::SourceRef::Local(_) => None,
+        };
+        let probed = app.probe_with(path, extra_cmdline)?;
         job.say(format!(
             "{}: {:?} family, volume id {}, {} its own loopback.cfg",
             probed.name,

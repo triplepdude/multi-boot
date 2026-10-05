@@ -25,10 +25,13 @@ no SHA-256 at all, so there is nothing to compare against and only the size is
 checked. The note is reprinted so a run shows what was and was not verified.
 
 `--recheck-noted` does check them, by redoing the work the note describes: it streams
-the image, verifies the publisher's weaker digest, and confirms the SHA-256 in the
-catalog is what that file hashes to. It downloads gigabytes and writes none of them to
-disk, so it is opt-in rather than part of a normal run — but it means the exception is
-something anyone can audit rather than something they have to take on trust.
+the image and confirms the SHA-256 in the catalog is what the bytes hash to, having
+first checked whatever the publisher does offer. For a publisher that ships a weaker
+digest, that is the weaker digest. For one that signs its images instead — Tails — it
+is the OpenPGP signature, verified against the key and the fingerprint the entry
+records. It downloads gigabytes and writes none of them to disk, so it is opt-in
+rather than part of a normal run — but it means the exception is something anyone can
+audit rather than something they have to take on trust.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ import argparse
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -65,17 +69,54 @@ BSD_LINE = re.compile(r"^SHA256 \((?P<name>.+?)\) = (?P<hash>[0-9a-fA-F]{64})\s*
 GNU_LINE = re.compile(r"^(?P<hash>[0-9a-fA-F]{64})\s+\*?(?P<name>.+?)\s*$")
 
 
+# curl exit codes that mean the request never got an answer, as opposed to getting
+# one that said no. 22 is --fail on a 4xx or 5xx, which is an answer.
+TRANSPORT_FAILURES = {
+    6,   # could not resolve host
+    7,   # could not connect
+    18,  # transfer closed with outstanding data
+    28,  # timed out
+    35,  # TLS connect error, which is what a reset during the handshake looks like
+    52,  # empty reply
+    55,  # failure sending data
+    56,  # failure receiving data
+}
+
+ATTEMPTS = 3
+
+
 class Fetcher:
-    """curl, with the results kept so a directory is fetched once per run."""
+    """curl, with the results kept so a directory is fetched once per run.
+
+    Retries a request that never got an answer. This matters more than it looks:
+    `www.caine-live.net` resets roughly one connection in six, measured here, and
+    without a retry a single reset makes this script report "no publisher checksum
+    file lists caine14.0.iso" --- which blames the catalog for a network blip and is
+    exactly the kind of false accusation that teaches people to ignore the tool. A
+    request that *is* answered, with a 404, is not retried: that is an answer.
+    """
 
     def __init__(self) -> None:
         self.cache: dict[str, str | None] = {}
+        # URLs that could not be reached at all, as opposed to answering 404.
+        self.unreachable: set[str] = set()
+
+    def _curl(self, args: list[str]) -> subprocess.CompletedProcess:
+        last = None
+        for attempt in range(ATTEMPTS):
+            last = subprocess.run(args, capture_output=True)
+            if last.returncode == 0 or last.returncode not in TRANSPORT_FAILURES:
+                return last
+            if attempt + 1 < ATTEMPTS:
+                time.sleep(1 + attempt)
+        assert last is not None
+        return last
 
     def text(self, url: str) -> str | None:
         """The body at `url`, or None if it is not there."""
         if url in self.cache:
             return self.cache[url]
-        done = subprocess.run(
+        done = self._curl(
             [
                 "curl",
                 "--proto",
@@ -89,16 +130,17 @@ class Fetcher:
                 "--max-time",
                 TIMEOUT,
                 url,
-            ],
-            capture_output=True,
+            ]
         )
         body = done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+        if body is None and done.returncode in TRANSPORT_FAILURES:
+            self.unreachable.add(url)
         self.cache[url] = body
         return body
 
     def size(self, url: str) -> int | None:
         """`Content-Length` after redirects, or None if the server did not say."""
-        done = subprocess.run(
+        done = self._curl(
             [
                 "curl",
                 "--proto",
@@ -117,8 +159,7 @@ class Fetcher:
                 "--output",
                 "/dev/null",
                 url,
-            ],
-            capture_output=True,
+            ]
         )
         if done.returncode != 0:
             return None
@@ -192,8 +233,122 @@ def stream_hashes(url: str) -> tuple[int, str, str] | None:
     return total, sha.hexdigest(), md5.hexdigest()
 
 
+def recheck_openpgp(entry: dict, fetch: Fetcher) -> list[str]:
+    """Verify an image's OpenPGP signature and confirm the recorded SHA-256.
+
+    The key goes into a keyring of its own in a temporary directory, so this neither
+    reads nor writes whatever GnuPG configuration the machine already has. What is
+    checked is GnuPG's `--status-fd` output rather than its prose: `VALIDSIG` ends with
+    the primary key's fingerprint, which is what the entry pins. The signature itself
+    is usually made by a signing subkey, and those rotate, so pinning one would make a
+    routine rotation look like an attack.
+    """
+    import hashlib
+    import os
+    import shutil
+    import tempfile
+
+    pgp = entry["openpgp"]
+    url = entry["url"]
+
+    if not shutil.which("gpg"):
+        return ["gpg is not installed, so the signature cannot be checked"]
+
+    key = fetch.text(pgp["key"])
+    if key is None:
+        return [f"could not fetch the signing key from {pgp['key']}"]
+
+    home = tempfile.mkdtemp(prefix="oubliette-verify-")
+    try:
+        os.chmod(home, 0o700)
+        env = dict(os.environ, GNUPGHOME=home)
+        imported = subprocess.run(
+            ["gpg", "--batch", "--quiet", "--import"],
+            input=key.encode(),
+            capture_output=True,
+            env=env,
+        )
+        if imported.returncode != 0:
+            return [f"could not import the key: {imported.stderr.decode()[:200]}"]
+
+        sig = os.path.join(home, "image.sig")
+        got = subprocess.run(
+            [
+                "curl", "--proto", "=https", "--proto-redir", "=https", "--location",
+                "--fail", "--silent", "--show-error", "--max-time", TIMEOUT,
+                "--output", sig, pgp["signature"],
+            ],
+            capture_output=True,
+        )
+        if got.returncode != 0:
+            return [f"could not fetch the signature from {pgp['signature']}"]
+
+        download = subprocess.Popen(
+            [
+                "curl", "--proto", "=https", "--proto-redir", "=https", "--location",
+                "--fail", "--silent", "--show-error", "--max-time", "3600", url,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        verify = subprocess.Popen(
+            ["gpg", "--batch", "--status-fd", "1", "--verify", sig, "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        sha, total = hashlib.sha256(), 0
+        assert download.stdout is not None and verify.stdin is not None
+        try:
+            while True:
+                chunk = download.stdout.read(1 << 22)
+                if not chunk:
+                    break
+                total += len(chunk)
+                sha.update(chunk)
+                verify.stdin.write(chunk)
+            verify.stdin.close()
+        except BrokenPipeError:
+            pass
+        download.stdout.close()
+        status = verify.stdout.read().decode("utf-8", "replace") if verify.stdout else ""
+        verified = verify.wait() == 0
+        if download.wait() != 0:
+            return [f"the download of {url} failed part way through"]
+
+        problems = []
+        if total != entry["bytes"]:
+            problems.append(
+                f"streamed {total} bytes, the catalog records {entry['bytes']}"
+            )
+        if not verified or "[GNUPG:] GOODSIG" not in status:
+            problems.append(f"the signature at {pgp['signature']} did not verify")
+        else:
+            valid = [l for l in status.splitlines() if "[GNUPG:] VALIDSIG" in l]
+            primary = valid[0].split()[-1] if valid else ""
+            if primary.upper() != pgp["fingerprint"].upper():
+                problems.append(
+                    f"signed under primary key {primary}, the entry pins "
+                    f"{pgp['fingerprint']}"
+                )
+        if sha.hexdigest() != entry["sha256"].lower():
+            problems.append(
+                f"records {entry['sha256']}, the download hashes to {sha.hexdigest()}"
+            )
+        return problems
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
 def recheck_noted(entry: dict, fetch: Fetcher) -> list[str]:
-    """Redo the work an entry's `digest_note` describes, and say if it does not hold."""
+    """Re-establish an entry's digest from the bytes, by whatever the publisher offers.
+
+    A signature if there is one, otherwise the weaker digest the `digest_note` names.
+    """
+    if entry.get("openpgp"):
+        return recheck_openpgp(entry, fetch)
+
     url = entry["url"]
     parts = urlsplit(url)
     base = f"{parts.scheme}://{parts.netloc}{parts.path.rsplit('/', 1)[0]}/"
@@ -229,29 +384,82 @@ def recheck_noted(entry: dict, fetch: Fetcher) -> list[str]:
     return problems
 
 
+def json_digests(body: str) -> dict[str, str]:
+    """Filename to digest, from a publisher that serves its digests as JSON.
+
+    Tails is the case this exists for. It publishes no `SHA256SUMS`, but its update
+    channel serves
+    `https://tails.net/install/v2/Tails/amd64/stable/latest.json`, which carries
+    `{"sha256": ..., "size": ..., "url": ...}` per file. That is a digest its
+    publisher publishes, so an entry pointing at it is an ordinary entry rather than
+    an exception --- but only if this can read it.
+
+    Walks the whole document rather than a fixed path, because the shape is the
+    publisher's to change and the pairing of a digest with a name is what matters.
+    """
+    import json
+
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return {}
+
+    found: dict[str, str] = {}
+
+    def visit(node: object) -> None:
+        if isinstance(node, dict):
+            digest = node.get("sha256") or node.get("sha256sum")
+            where = node.get("url") or node.get("path") or node.get("name")
+            if isinstance(digest, str) and isinstance(where, str):
+                name = where.rstrip("/").rsplit("/", 1)[-1]
+                if len(digest) == 64 and name:
+                    found[name] = digest.lower()
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    visit(doc)
+    return found
+
+
 def digests(body: str) -> dict[str, str]:
-    """Filename to lowercase digest, from either checksum-file dialect."""
+    """Filename to lowercase digest, from any checksum-file dialect we read.
+
+    A leading `./` is stripped, because `sha256sum ./*` writes one and PureOS ships
+    exactly that. Only that prefix: dropping a real directory component would let a
+    digest for `old/x.iso` answer for `x.iso`.
+    """
     found: dict[str, str] = {}
     for line in body.splitlines():
         hit = BSD_LINE.match(line) or GNU_LINE.match(line)
         if hit:
-            found[hit.group("name").strip()] = hit.group("hash").lower()
+            name = hit.group("name").strip()
+            if name.startswith("./"):
+                name = name[2:]
+            found[name] = hit.group("hash").lower()
+    if not found:
+        found = json_digests(body)
     return found
 
 
-def checksum_urls(url: str, fetch: Fetcher) -> list[str]:
+def checksum_urls(url: str, fetch: Fetcher, recorded: str | None = None) -> list[str]:
     """Where the publisher's checksum file for `url` might be.
 
-    The sibling names first, because they are a single request each. Fedora names its
-    file after the release rather than a fixed name, so if none of those has the image
-    in it, the directory listing is read and anything ending in CHECKSUM is tried.
+    `recorded` is the entry's own `checksum_url` and comes first when it is set,
+    because a publisher that says where its digests live beats any guess. The rest is
+    the guess: the sibling names, each a single request, and then --- because Fedora
+    names its file after the release rather than using a fixed name --- the directory
+    listing, trying anything that ends in CHECKSUM.
     """
+    out = [recorded] if recorded else []
     parts = urlsplit(url)
     directory = parts.path.rsplit("/", 1)[0]
     base = f"{parts.scheme}://{parts.netloc}{directory}/"
     name = parts.path.rsplit("/", 1)[1]
 
-    out = [f"{base}{sibling}" for sibling in SIBLINGS]
+    out += [f"{base}{sibling}" for sibling in SIBLINGS]
     out.append(f"{base}{name}.sha256")
 
     listing = fetch.text(base)
@@ -278,7 +486,7 @@ def check(entry: dict, fetch: Fetcher) -> list[str]:
     if entry.get("digest_note"):
         return problems
 
-    for candidate in checksum_urls(url, fetch):
+    for candidate in checksum_urls(url, fetch, entry.get("checksum_url")):
         body = fetch.text(candidate)
         if body is None:
             continue
@@ -291,7 +499,17 @@ def check(entry: dict, fetch: Fetcher) -> list[str]:
             )
         return problems
 
-    problems.append(f"no publisher checksum file beside {url} lists {name}")
+    recorded = entry.get("checksum_url")
+    if recorded and recorded in fetch.unreachable:
+        # Distinguished from the case below on purpose: one is a claim about the
+        # catalog and the other is a claim about the network, and reporting the wrong
+        # one sends the reader to the wrong file.
+        problems.append(f"could not reach {recorded} after {ATTEMPTS} attempts")
+    else:
+        problems.append(
+            f"no publisher checksum file lists {name}; if the publisher keeps it "
+            f"somewhere other than beside {url}, record it as this entry's checksum_url"
+        )
     return problems
 
 
@@ -303,10 +521,14 @@ def main() -> int:
         help="check only entries whose id contains this, for a quick pass",
     )
     ap.add_argument(
+        "--deep",
         "--recheck-noted",
+        dest="deep",
         action="store_true",
-        help="also stream the images whose publisher ships no SHA-256, and redo the "
-        "check their digest_note describes. Downloads gigabytes; stores none of them.",
+        help="also stream every image that records an OpenPGP signature or carries a "
+        "digest_note, and re-establish its digest from the bytes: the signature for "
+        "one, the publisher's weaker digest for the other. Downloads gigabytes; "
+        "stores none of them.",
     )
     args = ap.parse_args()
 
@@ -323,9 +545,13 @@ def main() -> int:
     noted = 0
     for entry in entries:
         problems = check(entry, fetch)
-        deep = args.recheck_noted and entry.get("digest_note") and not problems
+        deep = (
+            args.deep
+            and (entry.get("digest_note") or entry.get("openpgp"))
+            and not problems
+        )
         if deep:
-            print(f"     {entry['id']}: streaming to redo its digest_note check\u2026")
+            print(f"     {entry['id']}: streaming to re-establish its digest\u2026")
             problems = recheck_noted(entry, fetch)
         if problems:
             bad += 1
@@ -333,7 +559,7 @@ def main() -> int:
             for problem in problems:
                 print(f"       {problem}")
         elif deep:
-            print(f"ok   {entry['id']}  (streamed; its digest_note holds)")
+            print(f"ok   {entry['id']}  (streamed; the digest comes back the same)")
         elif entry.get("digest_note"):
             noted += 1
             print(

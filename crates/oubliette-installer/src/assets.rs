@@ -134,6 +134,24 @@ mod tests {
     }
 
     #[test]
+    fn the_page_knows_every_tag_the_catalog_can_use() {
+        // The tag vocabulary lives in oubliette-catalog and the labels for it live in
+        // app.js. A tag added to one and not the other produces an entry that no
+        // button can reach, with nothing anywhere to say why -- so the two lists are
+        // compared here rather than left to agree by habit.
+        let mut missing: Vec<&str> = Vec::new();
+        for tag in oubliette_catalog::KNOWN_TAGS {
+            if !SCRIPT.contains(&format!("[\"{tag}\", \"")) {
+                missing.push(tag);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "app.js has no label for these tags from KNOWN_TAGS: {missing:?}"
+        );
+    }
+
+    #[test]
     fn an_unknown_asset_is_a_404() {
         assert!(!is_asset("/../etc/passwd"));
         assert_eq!(serve("/nope.css").status, 404);

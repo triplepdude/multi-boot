@@ -52,6 +52,14 @@ const CASPER: KernelCandidates = KernelCandidates {
         ("/casper/vmlinuz.efi", "/casper/initrd.lz"),
         ("/casper/vmlinuz", "/casper/initrd.lz"),
         ("/casper/vmlinuz", "/casper/initrd.gz"),
+        // Derivatives name the initramfs after whatever compressed it, and four of
+        // the five spellings here share one kernel path -- which is why each branch
+        // has to test both halves rather than just the kernel. Both of these were
+        // read out of the images: PureOS 11 ships /casper/initrd.img and Zorin OS
+        // 18.1 ships /casper/initrd.zstd, and neither would have been found by the
+        // four above.
+        ("/casper/vmlinuz", "/casper/initrd.img"),
+        ("/casper/vmlinuz", "/casper/initrd.zstd"),
     ],
 };
 
@@ -74,6 +82,20 @@ const LIVE_BOOT: KernelCandidates = KernelCandidates {
         ("/live/vmlinuz", "/live/initrd.img"),
         ("/live/vmlinuz-amd64", "/live/initrd.img-amd64"),
         ("/live/vmlinuz1", "/live/initrd1.img"),
+        // grml keeps the squashfs under /live but the kernel under /boot, in a
+        // directory named after the flavour. Read out of the images themselves:
+        // grml-full-2026.09 has /boot/grmlfullamd64/{vmlinuz,initrd.img} and
+        // grml-small-2026.09 has /boot/grmlsmallamd64/, and both of their own menu
+        // entries name exactly those paths. The flavour is in the directory name, so
+        // this is two pairs rather than one.
+        (
+            "/boot/grmlfullamd64/vmlinuz",
+            "/boot/grmlfullamd64/initrd.img",
+        ),
+        (
+            "/boot/grmlsmallamd64/vmlinuz",
+            "/boot/grmlsmallamd64/initrd.img",
+        ),
     ],
 };
 
@@ -83,6 +105,19 @@ const ARCHISO: KernelCandidates = KernelCandidates {
         (
             "/arch/boot/x86_64/vmlinuz-linux",
             "/arch/boot/x86_64/initramfs-linux.img",
+        ),
+        // archiso names both files after the kernel *package* it was built with --
+        // `vmlinuz-%PACKAGE%` and `initramfs-%PACKAGE%.img` -- so a derivative that
+        // ships a kernel other than `linux` lands on a path this list has to know.
+        // Omarchy 4.0.4 builds with `linux-t2`, confirmed by reading the Rock Ridge
+        // names out of its own ISO9660 directory: `/arch/boot/x86_64/vmlinuz-linux-t2`
+        // and `initramfs-linux-t2.img`, and nothing else under `/arch/boot`. Reading
+        // the plain ISO9660 names is not enough to establish that -- level 1 mangles
+        // them to `VMLINUZ_LINUX_T2.` and `INITRAMFS_LINUX_T2.IMG`, which is not what
+        // GRUB opens.
+        (
+            "/arch/boot/x86_64/vmlinuz-linux-t2",
+            "/arch/boot/x86_64/initramfs-linux-t2.img",
         ),
         ("/arch/boot/x86_64/vmlinuz", "/arch/boot/x86_64/archiso.img"),
     ],
@@ -211,6 +246,19 @@ pub enum BootError {
          recorded; re-catalog it so the ISO is probed"
     )]
     MissingVolumeId(String),
+    /// Extra kernel parameters contained something that would not survive the line.
+    #[error(
+        "the extra kernel parameters for {path:?} contain {what}, which GRUB or the \
+         kernel would read as something other than a parameter: {extra:?}"
+    )]
+    UnusableCmdlineExtra {
+        /// The image the parameters belong to.
+        path: String,
+        /// The parameters as given.
+        extra: String,
+        /// What is wrong with them.
+        what: &'static str,
+    },
 }
 
 /// Escape a string for a GRUB single-quoted literal.
@@ -251,6 +299,55 @@ pub fn check_path_usable(path: &str) -> Result<(), BootError> {
             what,
         }),
     }
+}
+
+/// Reject extra kernel parameters that would not survive being put on the line.
+///
+/// Unlike a path, these are *supposed* to contain spaces -- they are several
+/// parameters -- so the whitespace check does not apply. What does apply is everything
+/// GRUB or the kernel would read as structure rather than text: a newline ends the
+/// `linux` command and starts another, `;` separates two commands, `$` and `{}` are
+/// expanded by GRUB before the kernel ever sees them, and a quote or a backslash
+/// changes how the rest of the line parses.
+///
+/// So this allows a conservative set rather than denying a list of known-bad
+/// characters: letters, digits, space, and the punctuation that real parameters use
+/// (`=` `.` `,` `_` `-` `:` `/` `+` `@` `%`). A parameter needing anything else can be
+/// argued for when something real needs it, which is a better place to make that
+/// decision than here.
+pub fn check_cmdline_extra(path: &str, extra: &str) -> Result<(), BootError> {
+    let bad = |what: &'static str| {
+        Err(BootError::UnusableCmdlineExtra {
+            path: path.to_string(),
+            extra: extra.to_string(),
+            what,
+        })
+    };
+    if extra.trim().is_empty() {
+        // An empty string would emit a double space and mean nothing. If an entry has
+        // no extra parameters it should have no field, not a blank one.
+        return bad("nothing but whitespace");
+    }
+    if extra.contains(|c: char| c.is_control()) {
+        return bad("a control character");
+    }
+    if let Some(c) = extra
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || *c == ' ' || "=.,_-:/+@%".contains(*c)))
+    {
+        // Named rather than quoted, because the message already quotes the whole
+        // string and a bare character in prose reads as punctuation.
+        return bad(match c {
+            '\'' => "a single quote",
+            '"' => "a double quote",
+            '$' => "a dollar sign, which GRUB would expand",
+            '{' | '}' => "a brace, which GRUB would expand",
+            '\\' => "a backslash",
+            ';' => "a semicolon, which GRUB would read as a command separator",
+            _ => "a character outside the set allowed on a kernel command line",
+        });
+    }
+    Ok(())
 }
 
 /// What in `s` cannot be carried on a kernel command line, if anything.
@@ -384,6 +481,13 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
         }
         BootRecipe::EfiChainload | BootRecipe::Unknown => {}
     }
+    // Last, so an image's own parameters can override a default the family line set
+    // earlier: the kernel takes the last occurrence of a repeated parameter, and
+    // live-boot and dracut both read their parameters the same way.
+    if let Some(extra) = iso.extra_cmdline.as_deref() {
+        check_cmdline_extra(&iso.path, extra)?;
+        args.push(extra.trim().to_string());
+    }
     Ok(args.join(" "))
 }
 
@@ -429,9 +533,39 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
 
     if iso.has_loopback_cfg {
         // The image's authors already know the right command line. Use theirs.
+        //
+        // `$iso_path` is set above and is the documented interface: Ubuntu's
+        // loopback.cfg puts it straight into `iso-scan/filename=`, and grml's
+        // header.cfg turns it into `findiso=`. `$root` has to be the loop device so
+        // the kernel and initrd paths inside the sourced config resolve against the
+        // image.
+        //
+        // `$prefix` is deliberately not set, because setting it does nothing: GRUB's
+        // `configfile` opens a new environment context and puts the host's own GRUB
+        // directory back into `prefix` inside it. Measured under OVMF with a test
+        // image whose loopback.cfg printed its environment, with
+        // `set prefix=(loop)/boot/grub; export prefix` on the line immediately above:
+        //
+        //     DIAG-PREFIX=[(hd0,gpt1)/EFI/oubliette]
+        //     DIAG-ROOT=[loop]
+        //
+        // An image whose loopback.cfg reads `${prefix}` therefore cannot be handed
+        // control at all, and `oubliette_iso` reports `has_loopback_cfg = false` for
+        // one -- so it arrives here by the family route instead, which is the whole
+        // handling it needs. See `loopback_cfg_is_usable` there.
+        //
+        // $root is put back afterwards. `configfile` does not return when it boots
+        // something, but it does return when the file cannot be read, and leaving
+        // $root at (loop) then breaks every entry below this one in the menu rather
+        // than just this one.
+        out.push_str("    set oubliette_root=$root\n");
         out.push_str("    set root=(loop)\n");
         out.push_str("    export root\n");
         out.push_str("    configfile /boot/grub/loopback.cfg\n");
+        out.push_str("    set root=$oubliette_root\n");
+        out.push_str("    echo 'The image carries its own boot menu, and it could not be read.'\n");
+        out.push_str("    echo ''\n    echo 'Press a key to return to the menu.'\n");
+        out.push_str("    read\n");
         out.push_str("}\n");
         return Ok(out);
     }
@@ -646,6 +780,7 @@ mod tests {
             volume_id: Some("TEST_LABEL".into()),
             has_loopback_cfg: false,
             label: None,
+            extra_cmdline: None,
         }
     }
 
@@ -885,6 +1020,102 @@ mod tests {
     }
 
     #[test]
+    fn the_loopback_handoff_puts_root_back_and_does_not_pretend_about_prefix() {
+        // `configfile` returns when the file cannot be read, so leaving $root at
+        // (loop) would break every entry below this one rather than just this one.
+        let mut e = iso("grml.iso", BootRecipe::LiveBoot);
+        e.has_loopback_cfg = true;
+        let cfg = generate(&manifest(vec![e]), &opts()).expect("generate");
+        for needle in [
+            "set oubliette_root=$root",
+            "set root=(loop)",
+            "configfile /boot/grub/loopback.cfg",
+            "set root=$oubliette_root",
+        ] {
+            assert!(cfg.contains(needle), "missing {needle:?} in\n{cfg}");
+        }
+        // Setting $prefix is pointless -- configfile overwrites it inside the new
+        // context, measured under OVMF -- so it must not be emitted, or a reader
+        // would take it for a working mechanism.
+        assert!(
+            !cfg.contains("set prefix="),
+            "configfile resets $prefix, so setting it is misleading:\n{cfg}"
+        );
+        // The restore has to come after the hand-off, or it restores nothing.
+        let handoff = cfg.find("configfile /boot/grub/loopback.cfg").unwrap();
+        assert!(cfg.find("set oubliette_root=$root").unwrap() < handoff);
+        assert!(cfg.find("set root=$oubliette_root").unwrap() > handoff);
+    }
+
+    #[test]
+    fn extra_kernel_parameters_land_after_the_family_line() {
+        // Order is the whole point: the kernel takes the last occurrence of a
+        // repeated parameter, so an image's own parameters have to come after the
+        // ones this generator chose or they cannot override anything. Tails is the
+        // case -- it passes `nopersistence` where the family line may have passed
+        // `persistence`.
+        let mut e = iso("tails.iso", BootRecipe::LiveBoot);
+        e.extra_cmdline = Some("module=Tails nopersistence mds=full,nosmt".into());
+        let cfg = generate(&manifest(vec![e]), &opts()).expect("generate");
+        let line = cfg
+            .lines()
+            .find(|l| l.contains("linux (loop)"))
+            .expect("a kernel line");
+        assert!(line.contains("module=Tails"), "{line}");
+        assert!(line.contains("mds=full,nosmt"), "{line}");
+        let findiso = line.find("findiso=").expect("the family parameter");
+        let extra = line.find("module=Tails").expect("the extra parameters");
+        assert!(
+            findiso < extra,
+            "the extra parameters must come last, got {line}"
+        );
+    }
+
+    #[test]
+    fn extra_parameters_that_would_not_survive_the_line_are_refused() {
+        // Each of these would be read as structure rather than as a parameter: GRUB
+        // expands `$` and `{}` before the kernel sees the line, `;` ends a command, a
+        // newline ends the `linux` command outright, and a quote changes how the rest
+        // parses. A blank one is refused too -- an entry with no extra parameters
+        // should have no field, not an empty one.
+        for bad in [
+            "quiet $root",
+            "quiet ${x}",
+            "quiet; reboot",
+            "quiet\nreboot",
+            "module='Tails'",
+            "module=\"Tails\"",
+            "back\\slash",
+            "   ",
+        ] {
+            let mut e = iso("x.iso", BootRecipe::LiveBoot);
+            e.extra_cmdline = Some(bad.to_string());
+            let err = generate(&manifest(vec![e]), &opts())
+                .expect_err(&format!("{bad:?} must be refused"));
+            assert!(
+                matches!(err, BootError::UnusableCmdlineExtra { .. }),
+                "{bad:?} gave {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_parameters_a_real_image_needs_are_accepted() {
+        // Taken verbatim from Tails 7.14's own /EFI/debian/grub/grub.cfg. A character
+        // class that rejects what a real image passes is no use, so the set is pinned
+        // against one.
+        let tails = "config nopersistence noprompt timezone=Etc/UTC splash \
+                     noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 \
+                     vsyscall=none init_on_free=1 mds=full,nosmt \
+                     page_alloc.shuffle=1 randomize_kstack_offset=on \
+                     efi_pstore.pstore_disable=1 erst_disable \
+                     spec_store_bypass_disable=on \
+                     systemd.condition_needs_update=no \
+                     proc_mem.force_override=ptrace";
+        check_cmdline_extra("tails.iso", tails).expect("Tails' own parameters");
+    }
+
+    #[test]
     fn the_path_check_covers_the_recipes_that_build_no_kernel_line() {
         // The check started out in cmdline(), which only the kernel-booting families
         // reach. An image with its own loopback.cfg, and EFI chainload, skipped it --
@@ -1071,6 +1302,7 @@ mod verification_tests {
                     volume_id: Some("X".into()),
                     has_loopback_cfg: false,
                     label: None,
+                    extra_cmdline: None,
                 })
                 .collect(),
         }

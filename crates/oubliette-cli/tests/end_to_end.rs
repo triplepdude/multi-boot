@@ -361,6 +361,7 @@ fn provisioning_installs_a_bootable_esp() {
         volume_id: Some("Fedora-WS-Live-43".into()),
         has_loopback_cfg: false,
         label: Some("Fedora 43".into()),
+        extra_cmdline: None,
     }];
 
     let provisioned = provision_stick(&loop_dev, &r, "e2e-esp");

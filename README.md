@@ -46,14 +46,18 @@ go. Per-OS encryption is a first-class choice — one container per operating sy
 a passphrase surrendered for one reveals nothing about the others — as is a single
 shared container, or none.
 
-The list is thirty-eight systems, grouped by initramfs family and filterable: Ubuntu
-and its flavors, Linux Mint, Debian's seven desktops, Kali Linux, Parrot OS, LMDE,
-Devuan, Fedora Workstation and ten of its spins, and Arch. Each is pinned to an exact
-version with the SHA-256 its publisher published, and
+The list is 57 systems, 505 MB to 8.7 GB, grouped by initramfs family and filterable by
+what they are for. Ubuntu and its flavors, Linux Mint, Zorin, Trisquel, PureOS; Debian's
+seven desktops, Kali Linux, Parrot OS, Tails, LMDE, Devuan; Fedora Workstation and ten
+of its spins; Arch and Omarchy; and, because a stick like this is mostly carried for the
+day something is broken, grml, Clonezilla, GParted, Rescuezilla and CAINE.
+
+Each is pinned to an exact version with the SHA-256 its publisher published, and
 [`scripts/verify-catalog.py`](scripts/verify-catalog.py) re-checks every entry against
-that publisher's own checksum file rather than asking anyone to take the list on
-trust. `crates/oubliette-installer/catalog.toml` is the list, including the one entry
-whose publisher ships no SHA-256 at all and what was done about it.
+that publisher's own file rather than asking anyone to take the list on trust: 57 of 57
+agreed the last time it ran. `crates/oubliette-installer/catalog.toml` is the list, and
+it says in its own header where each digest came from, which two entries are an
+exception and why, and what is left out on purpose.
 
 It ships as a small bootable Linux image rather than as a native application, and the
 reason is worth being plain about: every privileged operation here is a call to a

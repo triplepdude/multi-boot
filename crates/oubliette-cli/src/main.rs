@@ -101,6 +101,15 @@ enum Command {
         /// Add it even if no boot recipe was recognized.
         #[arg(long)]
         force: bool,
+        /// Extra kernel parameters this image needs, as one quoted string.
+        ///
+        /// For an image that is a distribution plus a configuration rather than just
+        /// a distribution: Tails is live-boot plus a kernel hardening posture, and
+        /// booting it with the bare family line gives a system that comes up looking
+        /// right with those mitigations off. Copy them from the image's own boot
+        /// configuration; they are appended after the family's, so they win.
+        #[arg(long, value_name = "PARAMETERS")]
+        cmdline_extra: Option<String>,
     },
     /// Re-hash the cataloged images and report any that have changed.
     CatalogVerify {
@@ -327,8 +336,9 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             recipe,
             iso,
             name,
+            cmdline_extra,
             force,
-        } => cmd_catalog_add(&recipe, &iso, name, force),
+        } => cmd_catalog_add(&recipe, &iso, name, force, cmdline_extra),
         Command::CatalogVerify { recipe, dir } => cmd_catalog_verify(&recipe, &dir),
         Command::CopyImages {
             device,
@@ -361,6 +371,7 @@ fn cmd_catalog_add(
     iso: &Path,
     name: Option<String>,
     force: bool,
+    cmdline_extra: Option<String>,
 ) -> Result<(), CliError> {
     let mut recipe = load_recipe(recipe_path, None)?;
     let name = name.unwrap_or_else(|| {
@@ -376,6 +387,13 @@ fn cmd_catalog_add(
     // now costs a retry with --name; the alternative is a stick that looks cataloged
     // and will not boot.
     oubliette_boot::check_path_usable(&name)?;
+
+    // Checked here for the same reason the name is: a parameter GRUB would expand or
+    // the kernel would read as structure should be refused while the person is still
+    // at a terminal, not when the stick fails to boot somewhere else.
+    if let Some(extra) = cmdline_extra.as_deref() {
+        oubliette_boot::check_cmdline_extra(&name, extra)?;
+    }
 
     let found = catalog::describe(iso, &name)?;
     println!("{}", iso.display());
@@ -397,7 +415,12 @@ fn cmd_catalog_add(
         }
     );
     println!("  sha256:         {}", found.entry.sha256);
+    if let Some(extra) = cmdline_extra.as_deref() {
+        println!("  extra cmdline:  {extra}");
+    }
 
+    let mut found = found;
+    found.entry.extra_cmdline = cmdline_extra;
     catalog::add(&mut recipe, found, force)?;
     let toml = recipe.to_toml()?;
     std::fs::write(recipe_path, &toml).map_err(|source| CliError::Read {

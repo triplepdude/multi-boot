@@ -358,9 +358,10 @@ pub fn probe<R: ImageRead>(image: &mut R) -> Result<Probe, IsoError> {
     let root_lba = le_u32(root, 2, "root directory extent")?;
     let root_size = le_u32(root, 10, "root directory size")?;
 
-    let markers = find_markers(image, size, root_lba, root_size)?;
+    let (markers, loopback_usable) = find_markers(image, size, root_lba, root_size)?;
     let recipe = infer_recipe(&markers);
-    let has_loopback_cfg = markers.iter().any(|m| m.eq_ignore_ascii_case(LOOPBACK_CFG));
+    let has_loopback_cfg =
+        loopback_usable && markers.iter().any(|m| m.eq_ignore_ascii_case(LOOPBACK_CFG));
 
     Ok(Probe {
         volume_id,
@@ -441,14 +442,51 @@ struct Pending {
     depth: usize,
 }
 
+/// The most of a `loopback.cfg` that is read to decide whether it is usable.
+///
+/// Every real one is a few hundred bytes to a few kilobytes. The cap is here so that a
+/// file claiming to be enormous cannot make a probe allocate.
+const MAX_LOOPBACK_CFG: u32 = 64 * 1024;
+
+/// Whether a `loopback.cfg` can actually be handed control, by its contents.
+///
+/// A config that reads `${prefix}` cannot, and this is measured rather than reasoned:
+/// GRUB's `configfile` opens a new environment context and sets `prefix` to the
+/// *host's* GRUB directory inside it, so setting `prefix` before the hand-off has no
+/// effect at all. Booting a stick under OVMF with a test image whose `loopback.cfg`
+/// printed its own environment gave, with `set prefix=(loop)/boot/grub; export prefix`
+/// on the line immediately before `configfile`:
+///
+/// ```text
+/// DIAG-PREFIX=[(hd0,gpt1)/EFI/oubliette]
+/// DIAG-ROOT=[loop]
+/// ```
+///
+/// So `$root` carries into the sourced config and `$prefix` does not. grml's
+/// `loopback.cfg` is one line, `source "${prefix}/grub.cfg"`, which under the hand-off
+/// reads the host's own `grub.cfg` instead of the image's: a recursion, or a menu with
+/// nothing to do with the image. Ubuntu's is self-contained and never mentions
+/// `prefix`, which is why this was invisible until an image that does came up.
+///
+/// An image like that is not broken and needs no special case -- it simply has to be
+/// booted by its family's command line like any image with no `loopback.cfg` at all,
+/// so what the probe reports is "ships a *usable* one".
+fn loopback_cfg_is_usable(text: &str) -> bool {
+    !text.contains("$prefix") && !text.contains("${prefix}")
+}
+
 /// Walk the directory tree looking for the fixed marker paths.
+///
+/// Returns the markers found, and whether a `loopback.cfg` among them is one that can
+/// be handed control. See [`loopback_cfg_is_usable`].
 fn find_markers<R: ImageRead>(
     image: &mut R,
     size: u64,
     root_lba: u32,
     root_size: u32,
-) -> Result<Vec<String>, IsoError> {
+) -> Result<(Vec<String>, bool), IsoError> {
     let mut found: Vec<String> = Vec::new();
+    let mut loopback_usable = false;
     let mut wanted: Vec<&str> = MARKERS.iter().map(|m| m.path).collect();
     wanted.push(LOOPBACK_CFG);
 
@@ -530,6 +568,13 @@ fn find_markers<R: ImageRead>(
                 }
                 // Capability paths are files and carry no recipe of their own.
                 if !is_dir && LOOPBACK_CFG.eq_ignore_ascii_case(&path) && !found.contains(&path) {
+                    // Read it rather than take its presence as the answer. A failure
+                    // here is not fatal: a loopback.cfg that cannot be read is one
+                    // that cannot be handed control either, which is what `false`
+                    // already says.
+                    loopback_usable = read_small_file(image, size, child_lba, child_size)
+                        .map(|text| loopback_cfg_is_usable(&text))
+                        .unwrap_or(false);
                     found.push(path.clone());
                 }
 
@@ -555,7 +600,34 @@ fn find_markers<R: ImageRead>(
     }
 
     found.sort();
-    Ok(found)
+    Ok((found, loopback_usable))
+}
+
+/// Read a small file from the image, as lossy UTF-8.
+///
+/// Only used for a `loopback.cfg`, whose contents decide whether it can be handed
+/// control. Bounded by [`MAX_LOOPBACK_CFG`] and by the image's own length, because
+/// both of those numbers come out of the image.
+fn read_small_file<R: ImageRead>(
+    image: &mut R,
+    size: u64,
+    lba: u32,
+    len: u32,
+) -> Result<String, IsoError> {
+    if len == 0 || len > MAX_LOOPBACK_CFG {
+        return Err(IsoError::Malformed(format!(
+            "a loopback.cfg of {len} bytes is not plausible"
+        )));
+    }
+    let offset = u64::from(lba) * SECTOR_SIZE;
+    if offset.saturating_add(u64::from(len)) > size {
+        return Err(IsoError::Malformed(
+            "a loopback.cfg extends past the end of the image".into(),
+        ));
+    }
+    let mut buf = vec![0u8; len as usize];
+    image.read_exact_at(offset, &mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Pick a recipe from the markers found, honoring [`MARKERS`] order.
@@ -714,6 +786,20 @@ mod tests {
             self
         }
 
+        /// Put a file's contents at a sector.
+        ///
+        /// The directory record written by `directory` claims one sector, which is
+        /// what the real thing does for anything small, so the contents are padded
+        /// with NULs. Needed because the probe now reads a `loopback.cfg` rather than
+        /// taking its presence as the answer.
+        fn contents(&mut self, lba: u32, text: &str) -> &mut Self {
+            let s = self.sector_mut(lba as usize);
+            let bytes = text.as_bytes();
+            assert!(bytes.len() <= SECTOR_SIZE as usize, "test file too large");
+            s[..bytes.len()].copy_from_slice(bytes);
+            self
+        }
+
         fn build(&self) -> Vec<u8> {
             self.sectors
                 .iter()
@@ -857,22 +943,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn detects_an_images_own_loopback_cfg() {
-        // When present, the right recipe is "use theirs": Ubuntu's own loopback.cfg
-        // already does iso-scan/filename=${iso_path}.
+    /// An image with a `loopback.cfg` whose contents are `text`.
+    fn with_loopback_cfg(text: &str) -> Vec<u8> {
         let mut b = IsoBuilder::new();
         b.pvd("UBUNTU", 18, SECTOR_SIZE as u32)
             .terminator(17)
             .directory(18, &[("CASPER", 20, true), ("BOOT", 21, true)])
             .directory(20, &[("VMLINUZ", 24, false)])
             .directory(21, &[("GRUB", 22, true)])
-            .directory(22, &[("LOOPBACK.CFG", 23, false)]);
-        let image = b.build();
+            .directory(22, &[("LOOPBACK.CFG", 23, false)])
+            .contents(23, text);
+        b.build()
+    }
+
+    #[test]
+    fn detects_an_images_own_loopback_cfg() {
+        // When present and self-contained, the right recipe is "use theirs":
+        // Ubuntu's own loopback.cfg already does iso-scan/filename=${iso_path}.
+        let image = with_loopback_cfg(
+            "menuentry \"Try Ubuntu\" {\n    \
+             linux /casper/vmlinuz iso-scan/filename=${iso_path} --- quiet splash\n    \
+             initrd /casper/initrd\n}\n",
+        );
         let p = probe(&mut image.as_slice()).expect("should probe");
         assert!(p.has_loopback_cfg, "markers were {:?}", p.markers);
         // It does not change the family.
         assert_eq!(p.recipe, BootRecipe::Casper);
+    }
+
+    #[test]
+    fn a_loopback_cfg_that_needs_prefix_is_not_reported_as_usable() {
+        // grml's is exactly this one line. Handing control to it does not work,
+        // because GRUB's `configfile` sets `prefix` to the host's own GRUB directory
+        // inside the new environment context -- measured under OVMF, and written down
+        // at `loopback_cfg_is_usable`. So such an image has to be booted by its
+        // family's command line, which is what reporting `false` here arranges.
+        for text in [
+            "source \"${prefix}/grub.cfg\"\n",
+            "source $prefix/grub.cfg\n",
+            "if [ -f \"${prefix}/extra.cfg\" ]; then source \"${prefix}/extra.cfg\"; fi\n",
+        ] {
+            let image = with_loopback_cfg(text);
+            let p = probe(&mut image.as_slice()).expect("should probe");
+            assert!(
+                !p.has_loopback_cfg,
+                "{text:?} should not count as usable; markers were {:?}",
+                p.markers
+            );
+            // The file is still reported as present, because it is.
+            assert!(
+                p.markers.iter().any(|m| m == "BOOT/GRUB/LOOPBACK.CFG"),
+                "{:?}",
+                p.markers
+            );
+            // And the family is unchanged, so it still boots -- by the other route.
+            assert_eq!(p.recipe, BootRecipe::Casper);
+        }
     }
 
     #[test]

@@ -427,6 +427,7 @@ name = "oubliette-installer"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "oubliette-boot",
  "oubliette-catalog",
  "oubliette-cli",
  "oubliette-iso",
