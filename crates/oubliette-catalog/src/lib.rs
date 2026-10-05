@@ -37,6 +37,139 @@ use serde::{Deserialize, Serialize};
 /// Current catalog format version.
 pub const CATALOG_FORMAT_VERSION: u32 = 1;
 
+/// Hosts and domains no catalog entry may be served from.
+///
+/// A multi-boot stick is a supply chain: whoever serves the image chooses what boots.
+/// So the catalog does not offer images published from states where a reader has no
+/// recourse if the build is tampered with and no way to tell -- Iran, China, Russia,
+/// Belarus and North Korea. The digest in an entry proves the file has not changed
+/// since it was recorded here; it says nothing about what went into the build.
+///
+/// What this list can check is where the bytes come from, which is a suffix match on
+/// the URL's host. What it cannot check is where a project is *based*: Predator-OS is
+/// Iranian and its download host is neither `.ir` nor on this list, and Deepin's
+/// images are served from `.com` hosts. Those are judgement calls made when an entry
+/// is added, recorded in the catalog file's own header, and this is the mechanical
+/// floor underneath them rather than the whole policy.
+pub const EXCLUDED_HOSTS: &[&str] = &[
+    // State-level jurisdictions.
+    ".ir",
+    ".cn",
+    ".ru",
+    ".by",
+    ".kp",
+    ".su",
+    // Projects based in them whose hosts carry no such suffix.
+    "deepin.com",
+    "deepin.org",
+    "uniontech.com",
+    "ubuntukylin.com",
+    "openkylin.top",
+    "astralinux.ru",
+    "basealt.ru",
+    "altlinux.org",
+    "rosalinux.ru",
+    "redstar.kp",
+    "predator-os.ir",
+    "predatoros.com",
+];
+
+/// Whether a URL's host is one the catalog refuses to serve an image from.
+///
+/// Suffix matching on the host alone: a path or a query cannot make a host acceptable,
+/// and a redirect cannot make it unacceptable, because what is checked is the URL the
+/// catalog records and asks a person to trust.
+pub fn host_is_excluded(url: &str) -> Option<&'static str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.split('@').next_back()?;
+    let host = host
+        .split(':')
+        .next()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    EXCLUDED_HOSTS
+        .iter()
+        .find(|bad| host == bad.trim_start_matches('.') || host.ends_with(**bad))
+        .copied()
+}
+
+/// Every tag an entry may carry.
+///
+/// A closed list rather than free text, for two reasons. The interface turns the tags
+/// actually present into filter buttons, so a typo becomes a button nobody can ever
+/// match; and a vocabulary that grows one synonym at a time ("security", "infosec",
+/// "pentest") stops being a way to find anything. A test asserts the shipped catalog
+/// uses only these, so adding a genuinely new category is a deliberate edit here.
+pub const KNOWN_TAGS: &[&str] = &[
+    "desktop",
+    "server",
+    "security",
+    "forensics",
+    "rescue",
+    "privacy",
+    "lightweight",
+    "creative",
+    "science",
+    "education",
+    "gaming",
+    "no-systemd",
+    "libre",
+];
+
+/// How strong the check behind a digest is, next to a SHA-256 its publisher published.
+///
+/// Only meaningful for an entry that has a [`OsEntry::digest_note`], which is to say
+/// one where the usual rule did not hold. The two cases are genuinely different and
+/// the interface shows them differently: one is a caution, the other is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DigestStrength {
+    /// Weaker than a publisher-published SHA-256, and the note says how.
+    ///
+    /// Parrot OS is the case this exists for: it publishes only MD5, so the SHA-256
+    /// here was computed from a download whose MD5 matched. Sound against a second
+    /// preimage, which MD5 still resists, and no use at all if the publisher's own
+    /// build was subverted.
+    Weaker,
+    /// At least as strong as a publisher-published SHA-256.
+    ///
+    /// Tails is the case this exists for: it publishes no checksum file, but it signs
+    /// each image with an OpenPGP key it has used since 2015 and documents. A
+    /// signature over the image by the publisher's long-lived key is better evidence
+    /// than an unsigned list of digests served from the same host as the image, so
+    /// marking it as a caution would be actively misleading.
+    Equivalent,
+}
+
+/// Where to find the OpenPGP signature over an image, and the key that made it.
+///
+/// Recorded for a publisher that signs its images instead of publishing a checksum
+/// file. Three pieces, because a signature is only worth the key it is checked
+/// against and a key is only worth the fingerprint someone compared it to.
+///
+/// Nothing at install time reads this: the download is checked against
+/// [`OsEntry::sha256`], as every other entry is. It is here so that
+/// `scripts/verify-catalog.py --recheck-noted` can redo the work the digest came
+/// from, and so that a reader who distrusts that digest has the three things they
+/// need to check it themselves rather than a sentence asking them to take it on
+/// trust. Putting the signature URL beside the image URL also means a publisher that
+/// moves it breaks one line of data rather than a hardcoded path in a script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenPgp {
+    /// The detached signature over the image.
+    pub signature: String,
+    /// The public key, as the publisher serves it.
+    pub key: String,
+    /// The primary key's fingerprint, 40 hex characters, no spaces.
+    ///
+    /// The signature is usually made by a signing subkey, so what is compared is the
+    /// primary key that GnuPG reports on the `VALIDSIG` line -- a subkey rotates, and
+    /// pinning one would make a routine rotation look like an attack.
+    pub fingerprint: String,
+}
+
 /// One operating system offered for download.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsEntry {
@@ -84,6 +217,43 @@ pub struct OsEntry {
     /// what was checked, not that something was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_note: Option<String>,
+    /// How strong that check was, next to a publisher-published SHA-256.
+    ///
+    /// Required exactly when [`Self::digest_note`] is present, and a test on the
+    /// shipped catalog asserts it. Deliberately not defaulted: a new exception whose
+    /// author forgot to say which kind it is should fail the build, not render as
+    /// though it were the harmless kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_strength: Option<DigestStrength>,
+    /// What this system is for, from [`KNOWN_TAGS`].
+    ///
+    /// Shown as filter buttons. Without them a list this long is only searchable by
+    /// someone who already knows what the thing they want is called, which is the
+    /// opposite of what a catalog is for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// How to re-check the digest of an image whose publisher signs rather than
+    /// hashes. See [`OpenPgp`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openpgp: Option<OpenPgp>,
+    /// Extra kernel parameters this image needs. See
+    /// [`oubliette_manifest::IsoEntry::extra_cmdline`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_cmdline: Option<String>,
+    /// The publisher checksum file [`Self::sha256`] was copied from.
+    ///
+    /// Nothing at install time reads this either --- the download is checked against
+    /// the digest recorded here, as always. It is for
+    /// `scripts/verify-catalog.py`, which otherwise has to guess, trying `SHA256SUMS`
+    /// and its cousins next to the image. The guess is right for most publishers and
+    /// wrong for any that keeps its checksums somewhere else: CAINE serves the image
+    /// from `/Downloads/` and the digest from `/page5/`, so without this the entry
+    /// cannot be re-checked at all.
+    ///
+    /// Worth setting whenever it is not a sibling of the image, and harmless to set
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
 }
 
 /// A published list of installable operating systems.
@@ -146,6 +316,9 @@ pub enum ImageSource {
         volume_id: Option<String>,
         /// Whether it ships its own loopback.cfg, probed locally.
         has_loopback_cfg: bool,
+        /// Extra kernel parameters, which cannot be probed and so are carried from
+        /// wherever the image was chosen. `None` for an image a person supplied.
+        extra_cmdline: Option<String>,
     },
 }
 
@@ -438,43 +611,47 @@ pub fn plan(
     let mut wants_shared = false;
 
     for sel in selections {
-        let (name, bytes, sha256, recipe, volume_id, has_loopback_cfg) = match &sel.source {
-            ImageSource::Catalog(id) => {
-                let e = catalog
-                    .get(id)
-                    .ok_or_else(|| PlanError::UnknownOs(id.clone()))?;
-                let name = name_from_url(&e.url, &e.id);
-                downloads.push(Download {
-                    url: e.url.clone(),
-                    name: name.clone(),
-                    bytes: e.bytes,
-                    sha256: e.sha256.clone(),
-                });
-                (
+        let (name, bytes, sha256, recipe, volume_id, has_loopback_cfg, extra_cmdline) =
+            match &sel.source {
+                ImageSource::Catalog(id) => {
+                    let e = catalog
+                        .get(id)
+                        .ok_or_else(|| PlanError::UnknownOs(id.clone()))?;
+                    let name = name_from_url(&e.url, &e.id);
+                    downloads.push(Download {
+                        url: e.url.clone(),
+                        name: name.clone(),
+                        bytes: e.bytes,
+                        sha256: e.sha256.clone(),
+                    });
+                    (
+                        name,
+                        e.bytes,
+                        e.sha256.clone(),
+                        e.recipe,
+                        e.volume_id.clone(),
+                        e.has_loopback_cfg,
+                        e.extra_cmdline.clone(),
+                    )
+                }
+                ImageSource::Local {
                     name,
-                    e.bytes,
-                    e.sha256.clone(),
-                    e.recipe,
-                    e.volume_id.clone(),
-                    e.has_loopback_cfg,
-                )
-            }
-            ImageSource::Local {
-                name,
-                bytes,
-                sha256,
-                recipe,
-                volume_id,
-                has_loopback_cfg,
-            } => (
-                name.clone(),
-                *bytes,
-                sha256.clone(),
-                *recipe,
-                volume_id.clone(),
-                *has_loopback_cfg,
-            ),
-        };
+                    bytes,
+                    sha256,
+                    recipe,
+                    volume_id,
+                    has_loopback_cfg,
+                    extra_cmdline,
+                } => (
+                    name.clone(),
+                    *bytes,
+                    sha256.clone(),
+                    *recipe,
+                    volume_id.clone(),
+                    *has_loopback_cfg,
+                    extra_cmdline.clone(),
+                ),
+            };
 
         if isos.iter().any(|i| i.path == name) {
             return Err(PlanError::DuplicateName(name));
@@ -533,6 +710,7 @@ pub fn plan(
             volume_id,
             has_loopback_cfg,
             label: None,
+            extra_cmdline,
         });
     }
 
@@ -643,6 +821,11 @@ mod tests {
             website: None,
             released: None,
             digest_note: None,
+            digest_strength: None,
+            tags: Vec::new(),
+            openpgp: None,
+            extra_cmdline: None,
+            checksum_url: None,
         }
     }
 
@@ -671,6 +854,45 @@ mod tests {
             source: ImageSource::Catalog(id.into()),
             encryption,
             persistence_bytes: bytes,
+        }
+    }
+
+    #[test]
+    fn the_excluded_host_check_matches_on_the_host_and_nothing_else() {
+        // A suffix match is easy to get subtly wrong, and both directions of error
+        // matter: a false positive refuses a legitimate mirror, and a false negative
+        // is the thing the list exists to stop.
+        for bad in [
+            "https://mirror.example.ir/x.iso",
+            "https://example.ir/x.iso",
+            "https://cdn.deepin.com/releases/x.iso",
+            "https://deepin.com/x.iso",
+            "https://files.predator-os.ir/x.iso",
+            "https://mirror.yandex.ru/x.iso",
+            "https://HOST.CN/x.iso",
+            "https://example.ru.:443/x.iso",
+        ] {
+            assert!(host_is_excluded(bad).is_some(), "{bad} should be refused");
+        }
+        for fine in [
+            // The suffix must be a label boundary: none of these is a `.ir` host.
+            "https://mirrors.edge.kernel.org/x.iso",
+            "https://cdimage.debian.org/x.iso",
+            "https://download.parrot.sh/x.iso",
+            "https://iso.omarchy.org/x.iso",
+            // A path or a query cannot make a host bad.
+            "https://mirror.example.com/pub/.cn/x.iso",
+            "https://mirror.example.com/x.iso?from=.ru",
+            // Nor can a userinfo field that looks like one.
+            "https://user@mirror.example.com/x.iso",
+            // Not a URL at all.
+            "ftp://mirror.example.ir/x.iso",
+        ] {
+            assert!(
+                host_is_excluded(fine).is_none(),
+                "{fine} should be accepted, got {:?}",
+                host_is_excluded(fine)
+            );
         }
     }
 
@@ -873,6 +1095,7 @@ mod tests {
                 recipe: BootRecipe::Dracut,
                 volume_id: None,
                 has_loopback_cfg: false,
+                extra_cmdline: None,
             },
             encryption: Encryption::None,
             persistence_bytes: 0,
@@ -896,6 +1119,7 @@ mod tests {
                 recipe: BootRecipe::Archiso,
                 volume_id: Some("ARCH".into()),
                 has_loopback_cfg: false,
+                extra_cmdline: None,
             },
             encryption: Encryption::None,
             persistence_bytes: 0,

@@ -190,6 +190,145 @@ mod tests {
     }
 
     #[test]
+    fn a_digest_note_and_its_strength_travel_together() {
+        // A note without a strength would render as the harmless kind, which is the
+        // wrong way for this to fail. A strength without a note says "trust this
+        // less" and gives no reason. Neither is allowed, so a new exception has to
+        // say both what was done and how it compares.
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            assert_eq!(
+                e.digest_note.is_some(),
+                e.digest_strength.is_some(),
+                "{}: digest_note and digest_strength must both be set or both absent",
+                e.id
+            );
+        }
+    }
+
+    #[test]
+    fn every_entry_is_tagged_from_the_known_vocabulary() {
+        // The tags become filter buttons. An unknown one is a button that matches
+        // nothing; an untagged entry is one that every button hides.
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            assert!(!e.tags.is_empty(), "{}: no tags", e.id);
+            for tag in &e.tags {
+                assert!(
+                    oubliette_catalog::KNOWN_TAGS.contains(&tag.as_str()),
+                    "{}: {tag:?} is not in KNOWN_TAGS",
+                    e.id
+                );
+            }
+            let mut sorted = e.tags.clone();
+            sorted.sort();
+            let before = sorted.len();
+            sorted.dedup();
+            assert_eq!(before, sorted.len(), "{}: a tag is repeated", e.id);
+        }
+    }
+
+    #[test]
+    fn recorded_openpgp_evidence_is_usable() {
+        // A signature nobody can fetch, or a fingerprint with spaces in it, is
+        // decoration. `scripts/verify-catalog.py --deep` streams the image and
+        // compares GnuPG's VALIDSIG line against this fingerprint, so the shape has to
+        // be the one GnuPG prints: 40 hex characters, upper case, unspaced.
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            let Some(pgp) = e.openpgp.as_ref() else {
+                continue;
+            };
+            assert!(
+                pgp.signature.starts_with("https://"),
+                "{}: signature url is not https",
+                e.id
+            );
+            assert!(
+                pgp.key.starts_with("https://"),
+                "{}: key url is not https",
+                e.id
+            );
+            assert_eq!(
+                pgp.fingerprint.len(),
+                40,
+                "{}: fingerprint should be 40 hex characters, no spaces",
+                e.id
+            );
+            assert!(
+                pgp.fingerprint
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)),
+                "{}: fingerprint should be uppercase hex",
+                e.id
+            );
+        }
+    }
+
+    #[test]
+    fn an_equivalent_digest_carries_the_evidence_for_it() {
+        // "As strong as the publisher's own SHA-256" is a claim, and the only way it
+        // is currently established is an OpenPGP signature over the image, so the
+        // evidence for it has to be recorded rather than asserted in a sentence.
+        //
+        // Nothing claims it today. Tails looked like it would --- it publishes no
+        // checksum file --- and then turned out to serve the digest in its
+        // update-channel JSON, which makes it an ordinary entry whose signature is
+        // recorded as a second, independent check rather than as the only one. The
+        // test stays because the next publisher that signs instead of hashing should
+        // have to produce the evidence.
+        use oubliette_catalog::DigestStrength;
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            if e.digest_strength == Some(DigestStrength::Equivalent) {
+                assert!(
+                    e.openpgp.is_some(),
+                    "{}: claims an equivalent digest with no openpgp evidence",
+                    e.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extra_kernel_parameters_would_survive_the_command_line() {
+        // These go onto the kernel line as written, so a `$` GRUB would expand or a
+        // `;` it would read as a command separator has to fail the build rather than
+        // the boot. The generator refuses them, but by then the stick is already
+        // being written.
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            if let Some(extra) = e.extra_cmdline.as_deref() {
+                oubliette_boot::check_cmdline_extra(&e.id, extra)
+                    .unwrap_or_else(|why| panic!("{}: {why}", e.id));
+            }
+        }
+    }
+
+    #[test]
+    fn no_entry_is_served_from_an_excluded_host() {
+        // A stick is a supply chain, and the digest only proves the file has not
+        // changed since it was written down here --- it says nothing about what went
+        // into the build. So where the bytes come from is part of what the catalog
+        // decides, and the part of that decision a script can make is checked.
+        let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
+        for e in &cat.entries {
+            if let Some(bad) = oubliette_catalog::host_is_excluded(&e.url) {
+                panic!("{}: {} is served from {bad}", e.id, e.url);
+            }
+            if let Some(pgp) = &e.openpgp {
+                // The key and the signature decide whether the image is genuine, so
+                // they matter at least as much as the image's own host.
+                for url in [&pgp.key, &pgp.signature] {
+                    if let Some(bad) = oubliette_catalog::host_is_excluded(url) {
+                        panic!("{}: {url} is served from {bad}", e.id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn no_two_entries_point_at_the_same_image() {
         // Two ids for one file would download it twice, write it twice, and give the
         // boot menu two entries that are the same image under different names.

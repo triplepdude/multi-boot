@@ -99,6 +99,7 @@ pub fn describe(iso: &Path, name: &str) -> Result<Cataloged, CatalogError> {
             volume_id: volume_id.clone(),
             has_loopback_cfg: probe.has_loopback_cfg,
             label: volume_id,
+            extra_cmdline: None,
         },
         markers: probe.markers,
         efi_bootable,
@@ -209,6 +210,7 @@ mod tests {
             volume_id: Some("V".into()),
             has_loopback_cfg: false,
             label: None,
+            extra_cmdline: None,
         }
     }
 
@@ -222,6 +224,7 @@ mod tests {
                 volume_id: Some("V".into()),
                 has_loopback_cfg: false,
                 label: None,
+                extra_cmdline: None,
             },
             markers: vec![],
             efi_bootable: true,

@@ -35,3 +35,10 @@ workspace = true
 [lib]
 name = "oubliette_installer"
 path = "src/lib.rs"
+
+[dev-dependencies]
+# For one test: that the extra kernel parameters in catalog.toml would survive being
+# put on a kernel command line. The check lives in oubliette-boot because that is what
+# writes the line; the installer itself never generates one, so this is not a
+# dependency of the shipped binary.
+oubliette-boot = { path = "../oubliette-boot", version = "0.1.0" }

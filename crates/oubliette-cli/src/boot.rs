@@ -170,6 +170,7 @@ mod tests {
                 volume_id: Some("FEDORA".into()),
                 has_loopback_cfg: false,
                 label: None,
+                extra_cmdline: None,
             }],
         }
     }

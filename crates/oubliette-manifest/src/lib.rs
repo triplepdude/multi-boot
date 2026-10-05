@@ -182,6 +182,21 @@ pub struct IsoEntry {
     /// Optional human label for the boot menu.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Extra kernel parameters this image needs, appended to the family's own.
+    ///
+    /// Almost no image needs any: that an unmodified ISO can be booted from a file
+    /// with nothing but its family's documented parameter is the finding the whole
+    /// project rests on. The exception is an image that is not merely a distribution
+    /// in a family but a distribution plus a configuration -- Tails is live-boot plus
+    /// a specific kernel hardening posture, and booting it with the generic live-boot
+    /// line gives a system that comes up looking right with those mitigations off.
+    ///
+    /// Curated rather than probed, because it cannot be read out of the file: it is
+    /// whatever the image's own boot configuration passes. So it travels with the
+    /// catalog entry, is checked by `oubliette_boot::check_cmdline_extra`, and is
+    /// empty for everything that does not need it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_cmdline: Option<String>,
 }
 
 /// Layout geometry, serializable.
@@ -575,6 +590,7 @@ mod tests {
             volume_id: Some("Fedora-WS-Live-42".into()),
             has_loopback_cfg: false,
             label: Some("Fedora 42 Workstation".into()),
+            extra_cmdline: None,
         }];
         r
     }

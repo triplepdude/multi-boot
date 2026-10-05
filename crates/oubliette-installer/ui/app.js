@@ -20,6 +20,8 @@ const state = {
   disks: [],
   disk: null,
   catalog: [],
+  /* Tags whose buttons are pressed. Empty means no tag filter at all. */
+  tags: new Set(),
   /* Selections keyed by a stable id: "cat:<id>" or "local:<path>". */
   picked: new Map(),
   local: new Map(),
@@ -194,17 +196,70 @@ function familyLabel(recipe) {
   return hit ? hit[1] : recipe;
 }
 
+/* Tag buttons, in the order they are shown. Only the tags actually present in the
+ * catalog get a button, so this is an ordering and a spelling rather than a list of
+ * what exists -- oubliette-catalog's KNOWN_TAGS is that, and a test keeps the two
+ * from drifting. */
+const TAGS = [
+  ["desktop", "Desktop"],
+  ["server", "Server"],
+  ["security", "Security"],
+  ["forensics", "Forensics"],
+  ["rescue", "Rescue"],
+  ["privacy", "Privacy"],
+  ["lightweight", "Lightweight"],
+  ["creative", "Creative"],
+  ["science", "Science"],
+  ["education", "Education"],
+  ["gaming", "Gaming"],
+  ["no-systemd", "No systemd"],
+  ["libre", "Libre"],
+];
+
+function tagLabel(tag) {
+  const hit = TAGS.find(([t]) => t === tag);
+  return hit ? hit[1] : tag;
+}
+
 /* Matching is on the words a person would type, which includes the family name they
- * can see on the heading above the card. */
+ * can see on the heading above the card and the tags on its buttons. The tag buttons
+ * are an OR and the typed words are an AND: pressing Security and Rescue asks for
+ * either, while typing two words asks for both. */
 function matchesFilter(os, needle) {
+  const tags = os.tags || [];
+  if (state.tags.size > 0 && !tags.some((t) => state.tags.has(t))) return false;
   if (!needle) return true;
   const haystack = [os.name, os.description, familyLabel(os.recipe), os.recipe]
+    .concat(tags.map(tagLabel), tags)
     .join(" ")
     .toLowerCase();
   return needle.split(/\s+/).every((word) => haystack.includes(word));
 }
 
-function osCard(key, name, desc, meta, note, onclick) {
+function renderTags() {
+  const host = $("#catalog-tags");
+  host.replaceChildren();
+  const counts = new Map();
+  for (const os of state.catalog) {
+    for (const tag of os.tags || []) counts.set(tag, (counts.get(tag) || 0) + 1);
+  }
+  for (const [tag] of TAGS) {
+    const n = counts.get(tag);
+    if (!n) continue;
+    const on = state.tags.has(tag);
+    host.append(el("button", {
+      type: "button",
+      class: "chip",
+      "aria-pressed": on ? "true" : "false",
+      onclick: () => {
+        if (on) state.tags.delete(tag); else state.tags.add(tag);
+        renderCatalog();
+      },
+    }, `${tagLabel(tag)} ${n}`));
+  }
+}
+
+function osCard(key, name, desc, meta, note, strength, onclick) {
   const on = state.picked.has(key);
   return el("button", {
     type: "button",
@@ -216,11 +271,16 @@ function osCard(key, name, desc, meta, note, onclick) {
     el("div", { class: "desc", text: desc }),
     el("div", { class: "meta", text: meta }),
     /* Shown rather than kept in a comment in the catalog file: how hard the check on
-     * an image is cannot be worked out by the person choosing it. */
-    note ? el("div", { class: "caution", text: note }) : null);
+     * an image is cannot be worked out by the person choosing it. A weaker check is a
+     * caution; one that is merely different -- a signature instead of a checksum
+     * file -- is a remark, and coloring it like a warning would mislead. */
+    note
+      ? el("div", { class: strength === "weaker" ? "caution" : "remark", text: note })
+      : null);
 }
 
 function renderCatalog() {
+  renderTags();
   const host = $("#catalog");
   host.replaceChildren();
 
@@ -247,6 +307,7 @@ function renderCatalog() {
         os.description,
         `${bytes(os.bytes)}${os.released ? " · " + os.released : ""}`,
         os.digestNote,
+        os.digestStrength,
         () => toggle(key, { source: { catalog: os.id }, label: os.name }),
       ));
     }
@@ -266,6 +327,7 @@ function renderCatalog() {
         `your own image · ${probed.recipe}`,
         bytes(probed.bytes),
         null,
+        null,
         () => toggle(key, { source: { local: path }, label: probed.name }),
       ));
     }
@@ -273,13 +335,12 @@ function renderCatalog() {
   }
 
   const count = $("#catalog-count");
+  const total = state.catalog.length;
+  const filtering = needle !== "" || state.tags.size > 0;
   if (count) {
-    const total = state.catalog.length;
-    count.textContent = needle
-      ? `${shown} of ${total} match`
-      : `${total} available`;
+    count.textContent = filtering ? `${shown} of ${total} match` : `${total} available`;
   }
-  if (needle && shown === 0) {
+  if (filtering && shown === 0) {
     host.append(el("p", {
       class: "note",
       text: kept > 0

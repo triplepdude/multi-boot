@@ -49,6 +49,21 @@ root=live:CDLABEL=Fedora-WS-Live-43 rd.live.image
 
 **Debian live-boot** has `findiso=`; **archiso** has `img_dev=` and `img_loop=`.
 
+One wrinkle in the archiso family, which cost a boot: archiso names the kernel and the
+initramfs after the kernel *package*, `vmlinuz-%PACKAGE%` and
+`initramfs-%PACKAGE%.img`. Arch's own image ships `linux`, so the paths are
+`/arch/boot/x86_64/vmlinuz-linux` and `initramfs-linux.img`; Omarchy 4.0.4 ships
+`linux-t2`, so they are `vmlinuz-linux-t2` and `initramfs-linux-t2.img` and there is
+nothing else under `/arch/boot`. The candidate list in `oubliette-boot` therefore grows
+one pair per derivative that changes kernel, and the generated menu entry prints every
+pair it tried so that a miss says which paths were looked for.
+
+Establishing that needs the image's **Rock Ridge** names, not its ISO9660 ones.
+ISO9660 level 1 upper-cases a name and replaces anything outside `A-Z0-9_` with an
+underscore, so Omarchy's kernel is recorded as `VMLINUZ_LINUX_T2.` --- which is not a
+path GRUB opens. GRUB reads the Rock Ridge `NM` entry from the directory record's
+system use area, so that is what the catalog was checked against.
+
 So the plan for Linux is: `loopback` the ISO in GRUB, `source` the image's own
 `loopback.cfg` where it has one, otherwise generate a per-family command line. No
 patched GRUB, no custom modules, no rewriting of ISO9660 directory records.

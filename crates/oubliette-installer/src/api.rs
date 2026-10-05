@@ -33,6 +33,15 @@ pub struct Probed {
     pub volume_id: Option<String>,
     /// Whether it ships its own `loopback.cfg`.
     pub has_loopback_cfg: bool,
+    /// Extra kernel parameters, when the image came from a catalog entry that
+    /// records some.
+    ///
+    /// Everything else here is read out of the file, which is the point of probing
+    /// after the download rather than trusting the catalog. This one cannot be: it is
+    /// whatever the image's own boot configuration passes, which is curated
+    /// knowledge. So it rides along, set by whoever knew where the image came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_cmdline: Option<String>,
 }
 
 /// One installable system, as the UI sees it.
@@ -66,6 +75,11 @@ pub struct OsSummary {
     /// person choosing an image cannot find out for themselves is how hard the
     /// check on it actually is.
     pub digest_note: Option<String>,
+    /// Whether that check is weaker than a publisher-published SHA-256, or merely
+    /// different. The page shows one as a caution and the other as a remark.
+    pub digest_strength: Option<oubliette_catalog::DigestStrength>,
+    /// What the system is for. The page turns these into filter buttons.
+    pub tags: Vec<String>,
 }
 
 /// What `/api/catalog` returns.
@@ -282,12 +296,30 @@ impl App {
     /// and modification time, so replacing the file at the same path re-probes it
     /// rather than silently reusing a stale digest.
     pub fn probe(&self, path: &Path) -> Result<Probed, String> {
+        self.probe_with(path, None)
+    }
+
+    /// Probe a local image, recording extra kernel parameters alongside it.
+    ///
+    /// Used for a catalog download, where the entry knows something about the image
+    /// that reading the image cannot tell you. The parameters are part of the cache
+    /// entry, so a second probe of the same file keeps them.
+    pub fn probe_with(&self, path: &Path, extra_cmdline: Option<String>) -> Result<Probed, String> {
         let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if !meta.is_file() {
             return Err(format!("{} is not a file", path.display()));
         }
         let key = cache_key(path, &meta);
-        if let Some(hit) = self.probed.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        if let Some(mut hit) = self.probed.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            // A cache hit from an earlier probe of the same file does not know where
+            // this caller got it from, so the parameters are re-applied rather than
+            // inherited. Hashing is the expensive part and that is still skipped.
+            if extra_cmdline.is_some() && hit.extra_cmdline != extra_cmdline {
+                hit.extra_cmdline = extra_cmdline;
+                if let Ok(mut cache) = self.probed.lock() {
+                    cache.insert(key, hit.clone());
+                }
+            }
             return Ok(hit);
         }
 
@@ -314,6 +346,7 @@ impl App {
             recipe: probe.recipe,
             volume_id: (!probe.volume_id.trim().is_empty()).then(|| probe.volume_id.clone()),
             has_loopback_cfg: probe.has_loopback_cfg,
+            extra_cmdline,
         };
         if let Ok(mut cache) = self.probed.lock() {
             cache.insert(key, out.clone());
@@ -345,6 +378,7 @@ impl App {
                             recipe: p.recipe,
                             volume_id: p.volume_id,
                             has_loopback_cfg: p.has_loopback_cfg,
+                            extra_cmdline: p.extra_cmdline,
                         }
                     }
                 };
@@ -493,6 +527,8 @@ pub fn route(app: &Arc<App>, req: &Request) -> Response {
                     released: e.released.clone(),
                     website: e.website.clone(),
                     digest_note: e.digest_note.clone(),
+                    digest_strength: e.digest_strength,
+                    tags: e.tags.clone(),
                 })
                 .collect(),
         }),
@@ -578,6 +614,11 @@ mod tests {
                 website: None,
                 released: None,
                 digest_note: None,
+                digest_strength: None,
+                tags: vec!["desktop".into()],
+                openpgp: None,
+                extra_cmdline: None,
+                checksum_url: None,
             }],
         }
     }

@@ -87,6 +87,7 @@ fn iso(path: &str, recipe: BootRecipe, loopback: bool) -> IsoEntry {
         volume_id: Some("VOL_LABEL-1".into()),
         has_loopback_cfg: loopback,
         label: Some(format!("Image {path}")),
+        extra_cmdline: None,
     }
 }
 
@@ -194,6 +195,43 @@ fn a_hostile_label_produces_valid_grub_script() {
     assert!(
         !cfg.lines().any(|l| l.starts_with("menuentry 'pwned'")),
         "label injection created an entry:\n{cfg}"
+    );
+}
+
+/// An image's own kernel parameters, through GRUB's real parser.
+#[test]
+fn an_images_own_kernel_parameters_produce_valid_grub_script() {
+    if skip() {
+        return;
+    }
+    // Verbatim from Tails 7.14's /EFI/debian/grub/grub.cfg, which is what the catalog
+    // entry for it carries. Twenty parameters on one `linux` line, several with dots
+    // and commas in them: the unit test asserts they are present, and this asserts
+    // GRUB would actually parse the file they are in.
+    let tails = "config nopersistence noprompt timezone=Etc/UTC splash noautologin \
+                 module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none \
+                 init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 \
+                 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable \
+                 spec_store_bypass_disable=on systemd.condition_needs_update=no \
+                 proc_mem.force_override=ptrace";
+    let mut e = iso("tails.iso", BootRecipe::LiveBoot, false);
+    e.extra_cmdline = Some(tails.into());
+    let cfg = generate(&manifest(vec![e]), &opts(true)).expect("generate");
+    assert_parses("extra-cmdline", &cfg);
+    assert!(cfg.contains("module=Tails"), "{cfg}");
+    // Tails passes nopersistence; the recipe passed persistence. The kernel takes the
+    // last one, which is why the extra parameters are appended rather than prepended.
+    // Tails passes nopersistence; the recipe passes persistence on the persistent
+    // entry. The kernel takes the last occurrence, which is why the image's own
+    // parameters are appended rather than prepended -- prepend them and Tails would
+    // come up with persistence enabled, which is the opposite of what it asks for.
+    let persistent = cfg
+        .lines()
+        .find(|l| l.contains("linux (loop)") && l.contains(" persistence "))
+        .expect("a kernel line for the persistent entry");
+    assert!(
+        persistent.find(" persistence ").unwrap() < persistent.find("nopersistence").unwrap(),
+        "{persistent}"
     );
 }
 

@@ -152,31 +152,49 @@ network, then switch back with Alt+F1. A missing network is not a dead end: the
 "use an image you already have" box takes a path to an ISO on any disk the machine can
 read, which is also how you install something not in the catalog.
 
-**On the catalog.** Thirty-eight systems are on offer, grouped by initramfs family —
-the Ubuntu family (Ubuntu and its flavors, Linux Mint), the Debian family (Debian's
-seven desktops, Kali, Parrot OS, LMDE, Devuan), the Fedora family (Workstation and ten
-spins) and Arch. The filter box above the list matches on name, desktop and family, so
-typing `kde` or `debian family` narrows it. Everything that boots from an ISO file at
-all belongs to one of those four families; see [the boot chain](BOOT-CHAIN.md) for why.
+**On the catalog.** 57 systems are on offer, 505 MB to 8.7 GB, grouped by initramfs
+family: 26 in the Ubuntu family, 18 in the Debian family, 11 Fedora and 2 Arch.
+Everything that boots from an ISO file at all belongs to one of those four; see
+[the boot chain](BOOT-CHAIN.md) for why that is the division that matters.
 
-Each is pinned to an exact version with the SHA-256 its publisher recorded. That means
-the list goes stale: when a distribution makes a point release, the URL starts
+Two ways to narrow the list. The buttons above it filter by what a system is for —
+Security, Forensics, Rescue, Privacy, Lightweight, Libre and so on, and pressing two
+asks for either. The box beside them matches text in a name, a description, a desktop
+or a family name, and two words ask for both. So `kde` finds three, Rescue finds seven,
+and `lightweight debian` finds the small Debian-family images.
+
+Each entry is pinned to an exact version with the SHA-256 its publisher recorded. That
+means the list goes stale: when a distribution makes a point release, the URL starts
 returning a different file and the download is rejected. That is the intended behavior,
 not a bug — the digest is the only thing standing between a hostile mirror and a booted
 image. Use your own ISO, or pass a newer catalog with
 `oubliette-installer --catalog mine.toml`.
 
-Two entries are worth knowing about before you pick them:
+Four entries are worth knowing about before you pick them:
 
 - **Parrot OS** publishes no SHA-256 for its images, only MD5. Those two entries carry
   a note saying so, shown on the card: the digest was computed from a download whose
   MD5 matched Parrot's own `signed-hashes.txt`. That is a weaker check than every other
-  entry here and a stronger one than Parrot's instructions give you.
+  entry here and a stronger one than Parrot's own instructions give you.
 - **Kali Linux** is pinned to 2025.3, which is the last release Kali published over
   HTTPS — newer ones are distributed by BitTorrent only, and nothing here downloads
   torrents. It is a live system with `apt`, so it updates itself once booted. If you
   want the current release, fetch the torrent yourself and use the "image you already
   have" box.
+- **Tails** runs here with no persistence at all. Tails keeps its own encrypted
+  Persistent Storage on the stick it was installed to, and that cannot exist on this
+  layout, so it boots amnesic every time — which is Tails' own default and its safest
+  mode. It also boots with Tails' own kernel hardening parameters, copied from the boot
+  configuration inside its ISO, rather than with the generic ones for its family. Worth
+  knowing: Tails' own FAQ discourages sharing a USB stick with other live systems.
+- **Ubuntu MATE** is pinned to 24.04.5 rather than 26.04, because Ubuntu MATE published
+  no 26.04 image.
+
+**Checking the catalog yourself.** `python3 scripts/verify-catalog.py` fetches each
+publisher's checksum file and compares every entry against it — digest and size, 57 for
+57 the last time it ran. `--deep` additionally streams the two Parrot images and redoes
+the MD5 check their note describes, and streams any entry that records an OpenPGP
+signature and verifies it. It needs the network, so it is not part of the build.
 
 **On passphrases.** One per container, and they must all differ. Unlocking tries every
 vault slot and takes the first that opens, so two containers sharing a passphrase
