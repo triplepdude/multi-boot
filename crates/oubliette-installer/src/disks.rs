@@ -140,9 +140,10 @@ fn disks_in_use(sys: &Path, mounts: &str) -> Vec<(String, String)> {
         if !source.starts_with("/dev/") {
             continue;
         }
-        let Some(disk) = parent_disk(sys, source.trim_start_matches("/dev/")) else {
+        let disks = backing_disks(sys, source.trim_start_matches("/dev/"));
+        if disks.is_empty() {
             continue;
-        };
+        }
         // The live medium gets the specific message, because that is the one a user
         // needs explained. live-boot mounts it at /run/live/medium; dracut's
         // dmsquash-live at /run/initramfs/live.
@@ -153,17 +154,87 @@ fn disks_in_use(sys: &Path, mounts: &str) -> Vec<(String, String)> {
         } else {
             format!("in use: something is mounted from it at {target}")
         };
-        if let Some(existing) = out.iter_mut().find(|(d, _)| *d == disk) {
-            // The live-medium reason wins over a generic one, whichever order the
-            // mounts appear in.
-            if why.starts_with("this is the disk") {
-                existing.1 = why;
+        for disk in disks {
+            if let Some(existing) = out.iter_mut().find(|(d, _)| *d == disk) {
+                // The live-medium reason wins over a generic one, whichever order the
+                // mounts appear in.
+                if why.starts_with("this is the disk") {
+                    existing.1 = why.clone();
+                }
+            } else {
+                out.push((disk, why.clone()));
             }
-        } else {
-            out.push((disk, why));
         }
     }
     out
+}
+
+/// Every whole disk that `dev` ultimately rests on.
+///
+/// A mount source is not always a partition of a disk. On a machine whose root is on
+/// LUKS or LVM it is `/dev/mapper/<name>`, and on one with software RAID it is
+/// `/dev/mdN`; in both cases the physical disks are one or more levels below. Asking
+/// [`parent_disk`] about those names returns nothing, because sysfs knows a mapper
+/// device as `dm-N` and has never heard of `<name>`, so the disks underneath were not
+/// blocked and the installer offered the running system as somewhere to install to.
+/// Wiping it is the one mistake this program must not help anyone make.
+///
+/// Resolution is through `slaves/`, which both device-mapper and md populate, and it
+/// recurses: LUKS on top of LVM on top of two partitions reaches both disks. `dm-N` is
+/// found from a `/dev/mapper/<name>` source by matching sysfs's own `dm/name`, so
+/// nothing here needs to read /dev.
+fn backing_disks(sys: &Path, dev: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_backing(sys, dev, &mut out, 0);
+    out
+}
+
+/// Depth is bounded because sysfs is a filesystem and a cycle, however unlikely, would
+/// otherwise be an infinite loop in the one code path that decides what may be erased.
+fn collect_backing(sys: &Path, dev: &str, out: &mut Vec<String>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let name = match dev.split('/').next_back() {
+        Some(n) => n,
+        None => return,
+    };
+    // `mapper/<name>` and other aliases: find the dm device whose own name matches.
+    let kernel_name = resolve_dm_alias(sys, dev).unwrap_or_else(|| name.to_string());
+
+    let slaves = sys.join("block").join(&kernel_name).join("slaves");
+    if let Ok(entries) = std::fs::read_dir(&slaves) {
+        let mut any = false;
+        for e in entries.flatten() {
+            any = true;
+            collect_backing(sys, &e.file_name().to_string_lossy(), out, depth + 1);
+        }
+        if any {
+            return;
+        }
+    }
+    if let Some(disk) = parent_disk(sys, &kernel_name) {
+        if !out.contains(&disk) {
+            out.push(disk);
+        }
+    }
+}
+
+/// Turn a `/dev/mapper/<name>`-style source into the `dm-N` sysfs knows it by.
+///
+/// Matched on sysfs's `dm/name` rather than by following the symlink in /dev, so this
+/// stays testable against a fixture and needs no access to the real device tree.
+fn resolve_dm_alias(sys: &Path, dev: &str) -> Option<String> {
+    let name = dev.strip_prefix("mapper/")?;
+    for e in std::fs::read_dir(sys.join("block")).ok()?.flatten() {
+        let dm_name = e.path().join("dm/name");
+        if let Ok(found) = std::fs::read_to_string(&dm_name) {
+            if found.trim() == name {
+                return Some(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
 }
 
 /// The whole-disk name a kernel device name belongs to.
@@ -234,6 +305,31 @@ mod tests {
             self
         }
 
+        /// A device-mapper device: sysfs knows it as `dm-N` and records the name
+        /// that /dev/mapper uses in `dm/name`.
+        fn dm(&self, kernel: &str, dm_name: &str, slaves: &[&str]) -> &Self {
+            let d = self.root.join("block").join(kernel);
+            std::fs::create_dir_all(d.join("dm")).unwrap();
+            std::fs::write(d.join("dm/name"), format!("{dm_name}\n")).unwrap();
+            std::fs::create_dir_all(d.join("slaves")).unwrap();
+            for s in slaves {
+                std::fs::create_dir_all(d.join("slaves").join(s)).unwrap();
+            }
+            let _ = std::os::unix::fs::symlink(&d, self.root.join("class/block").join(kernel));
+            self
+        }
+
+        /// A software RAID device, which populates `slaves/` the same way.
+        fn md(&self, name: &str, slaves: &[&str]) -> &Self {
+            let d = self.root.join("block").join(name);
+            std::fs::create_dir_all(d.join("slaves")).unwrap();
+            for s in slaves {
+                std::fs::create_dir_all(d.join("slaves").join(s)).unwrap();
+            }
+            let _ = std::os::unix::fs::symlink(&d, self.root.join("class/block").join(name));
+            self
+        }
+
         fn partition(&self, disk: &str, part: &str) -> &Self {
             let p = self.root.join("block").join(disk).join(part);
             std::fs::create_dir_all(&p).unwrap();
@@ -241,6 +337,83 @@ mod tests {
             let _ = std::os::unix::fs::symlink(&p, self.root.join("class/block").join(part));
             self
         }
+    }
+
+    #[test]
+    fn a_luks_or_lvm_root_blocks_the_disk_underneath_it() {
+        // The mount source on such a machine is /dev/mapper/<name>, which sysfs calls
+        // dm-0. Looking for /sys/block/vg-root found nothing, so nothing was blocked
+        // and the installer offered the running system's disk as a target. Encrypting
+        // the root disk is an option in Ubuntu's installer and the default shape of
+        // most RHEL installs, so this is the common case, not an exotic one.
+        let f = Fixture::new("dm-root");
+        f.disk("sda", 500 * 1024 * 1024, false, "SystemDisk");
+        f.partition("sda", "sda3");
+        f.disk("sdb", 2 * 1024 * 1024, true, "Cruzer");
+        f.dm("dm-0", "vg-root", &["sda3"]);
+
+        let disks = enumerate(&f.root, "/dev/mapper/vg-root / ext4 rw 0 0\n");
+        let sda = disks.iter().find(|d| d.name == "sda").expect("sda listed");
+        assert!(
+            !sda.usable(),
+            "the disk under a mounted LUKS/LVM root must be refused"
+        );
+        assert!(
+            sda.blocked.as_deref().unwrap_or("").contains("in use"),
+            "{:?}",
+            sda.blocked
+        );
+        let sdb = disks.iter().find(|d| d.name == "sdb").expect("sdb listed");
+        assert!(sdb.usable(), "an unrelated disk must still be offered");
+    }
+
+    #[test]
+    fn a_raid_array_blocks_every_member_disk() {
+        // md populates slaves/ too, and blocking md0 itself was never the point: the
+        // install rewrites a partition table, and the tables that matter belong to the
+        // physical members.
+        let f = Fixture::new("md-root");
+        f.disk("sda", 500 * 1024 * 1024, false, "Member1");
+        f.partition("sda", "sda1");
+        f.disk("sdb", 500 * 1024 * 1024, false, "Member2");
+        f.partition("sdb", "sdb1");
+        f.disk("sdc", 2 * 1024 * 1024, true, "Cruzer");
+        f.md("md0", &["sda1", "sdb1"]);
+
+        let disks = enumerate(&f.root, "/dev/md0 / ext4 rw 0 0\n");
+        for member in ["sda", "sdb"] {
+            let d = disks.iter().find(|d| d.name == member).expect("listed");
+            assert!(
+                !d.usable(),
+                "{member} backs a mounted array and must be refused"
+            );
+        }
+        assert!(
+            disks
+                .iter()
+                .find(|d| d.name == "sdc")
+                .expect("listed")
+                .usable(),
+            "an unrelated disk must still be offered"
+        );
+    }
+
+    #[test]
+    fn stacked_mappings_reach_the_disk_at_the_bottom() {
+        // LUKS on top of LVM: dm-1 is the crypt device, its slave is dm-0, whose slave
+        // is the partition. Resolution has to recurse or the bottom disk is missed.
+        let f = Fixture::new("dm-stack");
+        f.disk("nvme0n1", 500 * 1024 * 1024, false, "Stacked");
+        f.partition("nvme0n1", "nvme0n1p3");
+        f.dm("dm-0", "vg-root", &["nvme0n1p3"]);
+        f.dm("dm-1", "root-crypt", &["dm-0"]);
+
+        let disks = enumerate(&f.root, "/dev/mapper/root-crypt / ext4 rw 0 0\n");
+        let d = disks
+            .iter()
+            .find(|d| d.name == "nvme0n1")
+            .expect("nvme0n1 listed");
+        assert!(!d.usable(), "a two-level mapping must still reach the disk");
     }
 
     #[test]

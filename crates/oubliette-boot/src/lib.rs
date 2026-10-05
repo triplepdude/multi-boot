@@ -191,6 +191,20 @@ pub enum BootError {
         /// What is wrong with it, named so the message is actionable.
         what: &'static str,
     },
+    /// An image's own volume identifier cannot survive a kernel command line.
+    #[error(
+        "image volume identifier {volume_id:?} contains {what}, which cannot survive \
+         the kernel command line: dracut images are told which image to boot with \
+         root=live:CDLABEL=<id>, and the kernel splits that line on whitespace.\n  \
+         This identifier is recorded inside the image, so it cannot be changed from \
+         here; the image cannot be booted by this route."
+    )]
+    UnusableVolumeId {
+        /// The offending identifier.
+        volume_id: String,
+        /// What is wrong with it.
+        what: &'static str,
+    },
     /// A dracut image had no volume identifier recorded.
     #[error(
         "image {0:?} needs a volume identifier for root=live:CDLABEL=, but none was \
@@ -230,17 +244,47 @@ fn grub_single_quote(s: &str) -> Result<String, BootError> {
 /// so both answer the same question. The command-line tool calls it when a name is
 /// chosen, so the refusal arrives at `catalog-add` rather than at `boot-install`.
 pub fn check_path_usable(path: &str) -> Result<(), BootError> {
-    let what = if path.contains(|c: char| c.is_whitespace()) {
-        "whitespace"
-    } else if path.contains(|c: char| c.is_control()) {
-        "a control character"
+    match offending_character(path) {
+        None => Ok(()),
+        Some(what) => Err(BootError::UnusablePath {
+            path: path.to_string(),
+            what,
+        }),
+    }
+}
+
+/// What in `s` cannot be carried on a kernel command line, if anything.
+fn offending_character(s: &str) -> Option<&'static str> {
+    if s.contains(|c: char| c.is_whitespace()) {
+        Some("whitespace")
+    } else if s.contains(|c: char| c.is_control()) {
+        Some("a control character")
     } else {
-        return Ok(());
-    };
-    Err(BootError::UnusablePath {
-        path: path.to_string(),
-        what,
-    })
+        None
+    }
+}
+
+/// Reject a volume identifier that cannot be carried on a kernel command line.
+///
+/// dracut is told which image to use with `root=live:CDLABEL=<id>`, and the identifier
+/// is whatever the image recorded in its primary volume descriptor. ISO9660 pads that
+/// field with spaces and the parser trims the padding, but an identifier with a space
+/// inside it survives -- the standard restricts the field to A-Z, 0-9 and underscore,
+/// and real images ignore that routinely. One such identifier splits the kernel line
+/// and dracut is asked for a label that is a prefix of the real one.
+///
+/// Unlike an image's name, this is not something the person running the tool chose, so
+/// there is nothing for them to rename. Refusing still beats generating an entry that
+/// cannot boot: the failure arrives here, with a reason, instead of on the machine the
+/// stick was carried to.
+fn check_volume_id_usable(volume_id: &str) -> Result<(), BootError> {
+    match offending_character(volume_id) {
+        None => Ok(()),
+        Some(what) => Err(BootError::UnusableVolumeId {
+            volume_id: volume_id.to_string(),
+            what,
+        }),
+    }
 }
 
 /// A menu entry title, with characters GRUB would mis-parse replaced.
@@ -276,9 +320,6 @@ fn candidates_for(recipe: BootRecipe) -> Option<&'static KernelCandidates> {
 /// Build the family's kernel command line, excluding the kernel path itself.
 fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String, BootError> {
     let iso_path = opts.payload.iso_path(&iso.path);
-    // Checked here, where the path becomes a kernel parameter rather than a quoted
-    // GRUB string. Every recipe below that boots a kernel puts it on that line.
-    check_path_usable(&iso_path)?;
     let mut args: Vec<String> = Vec::new();
 
     match iso.recipe {
@@ -300,6 +341,7 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
                 .volume_id
                 .as_deref()
                 .ok_or_else(|| BootError::MissingVolumeId(iso.path.clone()))?;
+            check_volume_id_usable(label)?;
             args.push(format!("iso-scan/filename={iso_path}"));
             args.push(format!("root=live:CDLABEL={label}"));
             args.push("rd.live.image".into());
@@ -349,6 +391,12 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
 fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String, BootError> {
     let iso_path = opts.payload.iso_path(&iso.path);
     let quoted = grub_single_quote(&iso_path)?;
+    // Here rather than in cmdline(), which is the kernel-booting path only. Every
+    // recipe -- including an image with its own loopback.cfg, and EFI chainload --
+    // emits `loopback loop $iso_path` below, and GRUB word-splits a variable when it
+    // expands it, so a spaced path breaks those two as well. Checking in cmdline()
+    // covered the families that build a kernel line and missed the two that do not.
+    check_path_usable(&iso_path)?;
     let label = entry_label(iso);
     let suffix = if persistent { " (persistent)" } else { "" };
     let mut out = String::new();
@@ -834,6 +882,55 @@ mod tests {
             &opts(),
         )
         .expect("a safe name must still work");
+    }
+
+    #[test]
+    fn the_path_check_covers_the_recipes_that_build_no_kernel_line() {
+        // The check started out in cmdline(), which only the kernel-booting families
+        // reach. An image with its own loopback.cfg, and EFI chainload, skipped it --
+        // and both still emit `loopback loop $iso_path`, which GRUB word-splits when it
+        // expands the variable. So the check lives in entry() now, and this asserts the
+        // two that used to slip past.
+        let mut with_cfg = iso("Ubuntu 24.04.iso", BootRecipe::Casper);
+        with_cfg.has_loopback_cfg = true;
+        assert!(
+            matches!(
+                generate(&manifest(vec![with_cfg]), &opts()),
+                Err(BootError::UnusablePath { .. })
+            ),
+            "an image with its own loopback.cfg must be checked too"
+        );
+
+        assert!(
+            matches!(
+                generate(
+                    &manifest(vec![iso("Some Installer.iso", BootRecipe::EfiChainload)]),
+                    &opts()
+                ),
+                Err(BootError::UnusablePath { .. })
+            ),
+            "EFI chainload must be checked too"
+        );
+    }
+
+    #[test]
+    fn a_volume_id_with_a_space_is_refused_for_dracut() {
+        // dracut is told which image to boot with root=live:CDLABEL=<id>, and the id
+        // comes from inside the image. ISO9660 pads the field with spaces and the
+        // parser trims the padding, but a space inside survives -- so the kernel line
+        // split and dracut was asked for a prefix of the real label.
+        let mut spaced = iso("fedora.iso", BootRecipe::Dracut);
+        spaced.volume_id = Some("Fedora WS Live 43".into());
+        let err = generate(&manifest(vec![spaced]), &opts())
+            .expect_err("a volume id the kernel line cannot carry must be refused");
+        assert!(matches!(err, BootError::UnusableVolumeId { .. }), "{err:?}");
+        // It has to say the identifier is inside the image, since renaming the file
+        // will not help.
+        assert!(err.to_string().contains("inside the image"), "{err}");
+
+        let mut fine = iso("fedora.iso", BootRecipe::Dracut);
+        fine.volume_id = Some("Fedora-WS-Live-43".into());
+        generate(&manifest(vec![fine]), &opts()).expect("a usable volume id still works");
     }
 
     #[test]

@@ -460,9 +460,6 @@ pub enum VaultError {
     /// A decrypted slot carried an unrecognized role byte.
     #[error("decrypted slot carries unknown role byte {0}")]
     UnknownRole(u8),
-    /// A decrypted slot's declared header length does not fit in the slot.
-    #[error("decrypted slot declares a {0}-byte header, which does not fit the slot")]
-    CorruptSlotLength(u32),
     /// An empty passphrase was supplied.
     #[error("refusing to use an empty passphrase")]
     EmptyPassphrase,
@@ -686,11 +683,35 @@ pub fn try_slot(
     if preamble[8] != SLOT_FORMAT_VERSION {
         return Ok(None);
     }
-    let role = Role::from_u8(preamble[9])?;
+    // Every remaining check on the decrypted preamble returns Ok(None), exactly like
+    // the magic and version checks above. None of them may report an error, and the
+    // reason is the whole point of the vault.
+    //
+    // The magic check gates this code: it compares plaintext after decryption, so it
+    // only matches when the candidate passphrase owns this slot. Everything below is
+    // therefore reached ONLY on a key match. The slot body is a raw stream cipher with
+    // no MAC -- deliberately, see the note at the top of this file -- so it is
+    // bit-for-bit malleable: an adversary can flip a bit of the length field, or the
+    // role byte, or the extent, while leaving the magic and version intact.
+    //
+    // While these arms returned Err, that gave a per-slot passphrase oracle. Flip one
+    // bit of slot i's length field and the tool answers differently depending on who
+    // typed: the holder of slot i's passphrase gets "decrypted slot declares a
+    // 2149089280-byte header", everybody else gets silence. oubliette-unlock prints
+    // the error and says nothing for Ok(None), on purpose, so the distinction reaches
+    // the screen. That tells an examiner which passphrase owns which slot, which is the
+    // count-deniability this vault exists to provide.
+    //
+    // The cost is that genuine corruption now reads as "no match". That is already
+    // true of a scrubbed slot by construction, so it is a cost the design had accepted
+    // before this code was written.
+    let Ok(role) = Role::from_u8(preamble[9]) else {
+        return Ok(None);
+    };
     let len = u32::from_le_bytes([preamble[12], preamble[13], preamble[14], preamble[15]]);
     let len_usize = len as usize;
     if len_usize == 0 || len_usize > MAX_HEADER_LEN {
-        return Err(VaultError::CorruptSlotLength(len));
+        return Ok(None);
     }
     let offset = u64::from_le_bytes(
         preamble[16..24]
@@ -702,7 +723,9 @@ pub fn try_slot(
             .try_into()
             .unwrap_or_else(|_| unreachable!("8-byte slice")),
     );
-    let extent = DataExtent::new(offset, length)?;
+    let Ok(extent) = DataExtent::new(offset, length) else {
+        return Ok(None);
+    };
 
     // Step two: only now, and only the header itself.
     let wanted = PREAMBLE_LEN + len_usize;
@@ -833,6 +856,89 @@ mod tests {
             h[16384..16384 + 6].copy_from_slice(b"SKUL\xba\xbe");
         }
         h
+    }
+
+    #[test]
+    fn a_tampered_slot_is_silent_rather_than_naming_its_owner() {
+        // The slot body is a raw stream cipher with no MAC, deliberately, so it is
+        // bit-for-bit malleable. The magic check gates every later check and only
+        // matches for the passphrase that owns the slot, so anything after it that
+        // reported an error answered the question "does this passphrase own slot i?"
+        // for anyone who could write one byte of the partition.
+        //
+        // Measured before the fix, flipping bit 7 of slot 1's length field:
+        //   decoy -> Err("decrypted slot declares a 2149089280-byte header ...")
+        //   real  -> Ok(Some(slot 2))
+        //   wrong -> Ok(None)
+        // oubliette-unlock prints the error and stays silent for Ok(None) by design,
+        // so that difference reached the screen and identified the slot's owner.
+        let kdf = KdfParams {
+            m_cost_kib: 32,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let salt = generate_vault_salt();
+        let keying = Keying::new(&salt, kdf).expect("keying");
+        let u = |p: &[u8]| Unlocker::derive(p, keying).expect("derive");
+
+        let header = vec![0x11u8; LUKS2_HEADER_SIZE];
+        let mut vault = create_vault(4).expect("vault");
+        seal_slot(
+            &mut vault,
+            1,
+            &u(b"decoy"),
+            Role::Decoy,
+            &header,
+            DataExtent::new(16 * 1024 * 1024, 4096).expect("extent"),
+        )
+        .expect("seal decoy");
+        seal_slot(
+            &mut vault,
+            2,
+            &u(b"real"),
+            Role::Normal,
+            &header,
+            DataExtent::new(32 * 1024 * 1024, 4096).expect("extent"),
+        )
+        .expect("seal real");
+
+        let slot1 = SLOT_SIZE + SLOT_BODY_OFFSET;
+
+        // The role byte and the declared length: one flipped bit each is enough to
+        // reach the arms that used to return Err.
+        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+        for offset in [9usize, 15] {
+            let mut t = vault.clone();
+            t[slot1 + offset] ^= 0x80;
+            cases.push((format!("bit 7 of preamble byte {offset}"), t));
+        }
+
+        // The extent, reached deliberately rather than hopefully. A single flipped bit
+        // in the offset or length usually yields a different but still valid extent,
+        // which opens as before and so distinguishes nothing. Zeroing the length is
+        // what reaches DataExtent's rejection, and a keystream with no MAC lets an
+        // adversary set a known plaintext to any value: XOR the ciphertext with
+        // (old ^ new). The length sealed above is 4096, so XOR-ing 4096 in makes it 0.
+        let mut t = vault.clone();
+        for (i, b) in 4096u64.to_le_bytes().iter().enumerate() {
+            t[slot1 + 24 + i] ^= b;
+        }
+        cases.push(("a zeroed extent length".into(), t));
+
+        for (what, tampered) in cases {
+            let owner = probe_all(&tampered, &u(b"decoy"));
+            assert!(
+                matches!(owner, Ok(None)),
+                "{what} let slot 1's own passphrase be distinguished: {owner:?}"
+            );
+            let stranger = probe_all(&tampered, &u(b"wrong"));
+            assert!(matches!(stranger, Ok(None)), "{what}: {stranger:?}");
+
+            // Silence by refusing one slot, not by breaking the vault: the untouched
+            // slot still opens.
+            let other = probe_all(&tampered, &u(b"real")).expect("probe");
+            assert_eq!(other.expect("slot 2 still opens").slot, 2, "{what}");
+        }
     }
 
     #[test]

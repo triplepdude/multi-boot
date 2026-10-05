@@ -601,7 +601,13 @@ impl<R: Runner> Sys<R> {
             .arg(device)
             .arg(mapper_name);
         if read_only {
-            inv = inv.arg("--read-only");
+            // `--readonly`, one word. losetup spells the same idea `--read-only` and
+            // this code used that spelling for both, so cryptsetup rejected the option
+            // and printed its usage: every read-only unlock failed, including the one a
+            // read-only container role asks for. The two tools genuinely differ --
+            // `losetup --help` says `-r, --read-only`, `cryptsetup --help` says
+            // `-r, --readonly` -- so this is not a typo to tidy up later.
+            inv = inv.arg("--readonly");
         }
         self.checked(inv.arg("-").with_stdin_secret(passphrase.to_vec()))?;
         Ok(PathBuf::from(format!("/dev/mapper/{mapper_name}")))
@@ -948,6 +954,7 @@ mod tests {
         let mut sys = dry();
         sys.loop_attach(Path::new("/dev/sdx4"), 0, 1024, true)
             .expect("dry run");
+        // losetup: hyphenated.
         assert!(sys.runner().recorded[0].redacted().contains("--read-only"));
 
         let mut sys = dry();
@@ -959,7 +966,15 @@ mod tests {
             true,
         )
         .expect("dry run");
-        assert!(sys.runner().recorded[0].redacted().contains("--read-only"));
+        // cryptsetup: one word. This assertion used to read "--read-only" and so
+        // confirmed the bug instead of catching it -- cryptsetup rejects that spelling
+        // and prints its usage, which the dry runner never sees because it does not run
+        // the command. Asserted exactly, not with contains("readonly"), because
+        // "--read-only" contains neither "--readonly" nor the reverse and the point is
+        // to pin the one cryptsetup accepts.
+        let line = sys.runner().recorded[0].redacted();
+        assert!(line.contains("--readonly"), "{line}");
+        assert!(!line.contains("--read-only"), "{line}");
     }
 
     #[test]
