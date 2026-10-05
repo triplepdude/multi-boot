@@ -64,6 +64,32 @@ underscore, so Omarchy's kernel is recorded as `VMLINUZ_LINUX_T2.` --- which is 
 path GRUB opens. GRUB reads the Rock Ridge `NM` entry from the directory record's
 system use area, so that is what the catalog was checked against.
 
+### A directory name is not a family
+
+The probe decides an image's family from paths inside it, and two of those paths were
+too loose to carry the claim.
+
+`/LiveOS` was read as dracut. **Artix Linux** puts its live system there too and is not
+dracut: `artix-plasma-openrc-20260813-x86_64.iso` has `/LiveOS/livefs.img` and
+`/LiveOS/rootfs.img`, a `.artix` marker at the top level, no `/arch`, and its own GRUB
+config asks for `label=ARTIX_202608 overlay=livefs` --- artools, a fifth family, which
+knows nothing of `root=live:CDLABEL=` or `rd.live.image`. Fedora 44, AlmaLinux 10.2 and
+Rocky 10.2 all have `/LiveOS/squashfs.img` and nothing else there. So the marker is now
+that file: it is what dmsquash-live actually opens, which makes the marker claim exactly
+what the recipe needs rather than something weaker that happens to correlate.
+
+`/images/pxeboot` was read as dracut on its own, which made every Fedora and RHEL
+*installer* a live image. `Fedora-Server-netinst-x86_64-44-1.7.iso` has
+`.discinfo EFI/ boot/ images/` at the top level, `/images/{eltorito.img, install.img,
+pxeboot/}` below it, and no `/LiveOS` anywhere; Anaconda's initrd wants `inst.stage2=`,
+so the dracut line could never have booted it. That marker is gone. Such an image now
+falls through to an EFI chainload, which starts the installer --- which is what it is
+for. `/images/pxeboot/vmlinuz` stays in the dracut *kernel* candidates, because
+AlmaLinux's and Nobara's live images really do keep their kernel there.
+
+Both of these failed the same way, and it is the expensive way: a menu entry that looks
+right and does not boot, on a machine the stick was carried to.
+
 So the plan for Linux is: `loopback` the ISO in GRUB, `source` the image's own
 `loopback.cfg` where it has one, otherwise generate a per-family command line. No
 patched GRUB, no custom modules, no rewriting of ISO9660 directory records.

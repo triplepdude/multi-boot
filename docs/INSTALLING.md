@@ -152,16 +152,17 @@ network, then switch back with Alt+F1. A missing network is not a dead end: the
 "use an image you already have" box takes a path to an ISO on any disk the machine can
 read, which is also how you install something not in the catalog.
 
-**On the catalog.** 57 systems are on offer, 505 MB to 8.7 GB, grouped by initramfs
-family: 26 in the Ubuntu family, 18 in the Debian family, 11 Fedora and 2 Arch.
-Everything that boots from an ISO file at all belongs to one of those four; see
+**On the catalog.** 72 systems are on offer, 505 MB to 8.7 GB, grouped by initramfs
+family: 26 in the Ubuntu family, 22 in the Debian family, 20 Fedora and RHEL, and 4
+Arch. Everything that boots from an ISO file at all belongs to one of those four; see
 [the boot chain](BOOT-CHAIN.md) for why that is the division that matters.
 
 Two ways to narrow the list. The buttons above it filter by what a system is for —
-Security, Forensics, Rescue, Privacy, Lightweight, Libre and so on, and pressing two
-asks for either. The box beside them matches text in a name, a description, a desktop
-or a family name, and two words ask for both. So `kde` finds three, Rescue finds seven,
-and `lightweight debian` finds the small Debian-family images.
+Security, Forensics, Rescue, Privacy, Lightweight, Libre, Gaming, Education and so on,
+and pressing two asks for either. The box beside them matches text in a name, a
+description, a desktop or a family name, and two words ask for both. So Rescue finds
+nine, `kde` finds the Plasma editions across all four families, and
+`lightweight debian` finds the small Debian-family images.
 
 Each entry is pinned to an exact version with the SHA-256 its publisher recorded. That
 means the list goes stale: when a distribution makes a point release, the URL starts
@@ -191,8 +192,8 @@ Four entries are worth knowing about before you pick them:
   no 26.04 image.
 
 **Checking the catalog yourself.** `python3 scripts/verify-catalog.py` fetches each
-publisher's checksum file and compares every entry against it — digest and size, 57 for
-57 the last time it ran. `--deep` additionally streams the two Parrot images and redoes
+publisher's checksum file and compares every entry against it — digest and size, 72 for
+72 the last time it ran. `--deep` additionally streams the two Parrot images and redoes
 the MD5 check their note describes, and streams any entry that records an OpenPGP
 signature and verifies it. It needs the network, so it is not part of the build.
 

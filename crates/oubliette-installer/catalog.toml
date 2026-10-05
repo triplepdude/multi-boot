@@ -57,12 +57,20 @@
 #   HTTP after 2025.3 --- every mirror and its own `ls-lR` index carry only the
 #   `.torrent` --- so the entry below is 2025.3, the last one that can be fetched. It
 #   is a live system with `apt`, so it updates itself once booted.
-# - **Images whose family we cannot boot.** SystemRescue, for one: it is archiso-derived
-#   but keeps its files under `/sysresccd` rather than `/arch`, so the archiso command
-#   line here would not find them.
+# - **Images whose family we cannot boot.** SystemRescue is archiso-derived but keeps
+#   its files under `/sysresccd` rather than `/arch`. Manjaro and Garuda build with
+#   `miso`, which wants `misobasedir` rather than archiso's `archisobasedir`. BlackArch
+#   keeps its files under `/blackarch`. antiX and MX Linux use their own live system
+#   under `/antiX`. Artix is the interesting one and is why the dracut marker is now
+#   the `squashfs.img` file rather than a directory named `LiveOS`: Artix puts its live
+#   system in `/LiveOS` too, with `livefs.img` and `rootfs.img` instead, and boots
+#   through artools with `overlay=livefs`. It used to be classified as dracut, which
+#   produced a menu entry that looked confident and could not boot.
 # - **Installer-only images.** Kali's and Debian's `installer` ISOs boot an installer
 #   that writes to the machine's internal disk, which is the opposite of what this
-#   stick is for.
+#   stick is for. So do Fedora's Silverblue, Kinoite, Onyx and Sericea, CentOS Stream,
+#   Oracle Linux and Qubes OS --- none of them has a `/LiveOS/squashfs.img`, which is
+#   exactly the distinction the probe now draws.
 # - **Anything published from Iran, China, Russia, Belarus or North Korea.** A stick is
 #   a supply chain: whoever builds the image chooses what boots, and the digest here
 #   only proves the file has not changed since it was written down --- it says nothing
@@ -480,6 +488,18 @@ released = "2026-09"
 tags = ["desktop", "lightweight"]
 
 [[os]]
+id = "debian-13.7-junior"
+name = "Debian 13.7 Junior"
+description = "Stable Debian with the Debian Junior selection of software for children."
+recipe = "live-boot"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-debian-junior.iso"
+bytes = 4470165504
+sha256 = "5ff7acd3348e719982cc2faed941dd524ec4e05e0de0b1275e89f4975c6cf33c"
+website = "https://www.debian.org/CD/live/"
+released = "2026-09"
+tags = ["desktop", "education"]
+
+[[os]]
 id = "debian-13.7-standard"
 name = "Debian 13.7 (no desktop)"
 description = "A console-only rescue and recovery system. 2 GB rather than 4."
@@ -623,6 +643,42 @@ released = "2026-01"
 tags = ["desktop", "no-systemd"]
 
 [[os]]
+id = "devuan-6.1.1-minimal-live"
+name = "Devuan 6.1.1 Minimal"
+description = "Devuan with no desktop at all: a 919 MB console rescue system running sysvinit."
+recipe = "live-boot"
+url = "https://files.devuan.org/devuan_excalibur/minimal-live/devuan_excalibur_6.1.1_amd64_minimal-live.iso"
+bytes = 919601152
+sha256 = "392032e530b6c03b1e92431401de734fc7746342ae883df486d4a3a4fe403805"
+website = "https://www.devuan.org/get-devuan"
+released = "2026-01"
+tags = ["rescue", "lightweight", "no-systemd"]
+
+[[os]]
+id = "refracta-13.3-xfce"
+name = "Refracta 13.3 Xfce"
+description = "The same with Xfce. 1.6 GB, and no systemd."
+recipe = "live-boot"
+url = "https://get.refracta.org/files/stable/refracta_13.3_xfce_amd64-20260501_1208.iso"
+bytes = 1607467008
+sha256 = "a1b1d5059619ddc189abfd0b0265ed41996eac6fe1fd2367ae0da91043dfd47c"
+website = "https://refracta.org/"
+released = "2026-05"
+tags = ["desktop", "lightweight", "no-systemd"]
+
+[[os]]
+id = "refracta-13.3-nox"
+name = "Refracta 13.3 (no desktop)"
+description = "A Devuan-based console system whose point is its own installer and snapshot tools. 711 MB."
+recipe = "live-boot"
+url = "https://get.refracta.org/files/stable/refracta_13.3_nox_amd64-20260501_1521.iso"
+bytes = 710934528
+sha256 = "9c58aaa5db4251ba1ad6fb276197b77db99ac109b49fda2f2e5b815be67da8d7"
+website = "https://refracta.org/"
+released = "2026-05"
+tags = ["rescue", "lightweight", "no-systemd"]
+
+[[os]]
 id = "fedora-44-workstation"
 name = "Fedora Workstation 44"
 description = "GNOME, close to upstream. The reference image for the dracut family."
@@ -755,6 +811,122 @@ released = "2026-10"
 tags = ["desktop", "lightweight"]
 
 [[os]]
+id = "fedora-44-soas"
+name = "Fedora Sugar on a Stick 44"
+description = "The Sugar learning environment rather than a conventional desktop, for primary education."
+recipe = "dracut"
+url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-SoaS-Live-44-1.7.x86_64.iso"
+bytes = 2331164672
+sha256 = "9d622e01331e992c7819d43c934a642f8e3f8a2e8dc00864d32e5de1b8cc75a7"
+website = "https://fedoraproject.org/spins/soas/"
+released = "2026-04"
+tags = ["education", "desktop"]
+
+[[os]]
+id = "almalinux-10.2-gnome"
+name = "AlmaLinux 10.2 GNOME"
+description = "A live session of the RHEL-compatible enterprise distribution. Useful for testing against what a server will actually run."
+recipe = "dracut"
+url = "https://repo.almalinux.org/almalinux/10.2/live/x86_64/AlmaLinux-10.2-x86_64-Live-GNOME.iso"
+bytes = 1930422272
+sha256 = "ecc22a40ecbf919721f69e3831752188e1642ad20d9ce8db3a0ec4696fae77b5"
+website = "https://almalinux.org/"
+released = "2026-05"
+tags = ["desktop"]
+checksum_url = "https://repo.almalinux.org/almalinux/10.2/live/x86_64/CHECKSUM"
+
+[[os]]
+id = "almalinux-10.2-kde"
+name = "AlmaLinux 10.2 KDE"
+description = "The same with KDE Plasma."
+recipe = "dracut"
+url = "https://repo.almalinux.org/almalinux/10.2/live/x86_64/AlmaLinux-10.2-x86_64-Live-KDE.iso"
+bytes = 2644930560
+sha256 = "ff3f9c16614abeb672415ba45aaceb358b7765e327961a80ddf69e7c7c3bdf2a"
+website = "https://almalinux.org/"
+released = "2026-05"
+tags = ["desktop"]
+checksum_url = "https://repo.almalinux.org/almalinux/10.2/live/x86_64/CHECKSUM"
+
+[[os]]
+id = "almalinux-9.8-xfce"
+name = "AlmaLinux 9.8 Xfce"
+description = "The previous major release, with Xfce. For matching a machine still on EL9."
+recipe = "dracut"
+url = "https://repo.almalinux.org/almalinux/9.8/live/x86_64/AlmaLinux-9.8-x86_64-Live-XFCE.iso"
+bytes = 2612133888
+sha256 = "bd3a970c614266fc95b34acc383f137f2d5b9914ef4e8a2e01dab7446454f5da"
+website = "https://almalinux.org/"
+released = "2026-05"
+tags = ["desktop", "lightweight"]
+checksum_url = "https://repo.almalinux.org/almalinux/9.8/live/x86_64/CHECKSUM"
+
+[[os]]
+id = "rocky-10.2-workstation"
+name = "Rocky Linux 10.2 Workstation"
+description = "The other RHEL-compatible rebuild, as a live desktop."
+recipe = "dracut"
+url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/Rocky-10.2-Workstation-x86_64-20260525.0.iso"
+bytes = 1815683072
+sha256 = "9a8241ce991398841ab15a1af2e7d66d51a7c675cab639d9b4463e94ec8aa11a"
+website = "https://rockylinux.org/"
+released = "2026-05"
+tags = ["desktop"]
+checksum_url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/CHECKSUM"
+
+[[os]]
+id = "rocky-10.2-workstation-lite"
+name = "Rocky Linux 10.2 Workstation Lite"
+description = "The same with fewer applications. 1.7 GB."
+recipe = "dracut"
+url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/Rocky-10.2-Workstation-Lite-x86_64-20260525.0.iso"
+bytes = 1758703616
+sha256 = "1ce4e942695ca93e8c96ddd878305474f41cf229a5ee86fbc4a5f39091ac95e8"
+website = "https://rockylinux.org/"
+released = "2026-05"
+tags = ["desktop", "lightweight"]
+checksum_url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/CHECKSUM"
+
+[[os]]
+id = "rocky-10.2-kde"
+name = "Rocky Linux 10.2 KDE"
+description = "Rocky with KDE Plasma."
+recipe = "dracut"
+url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/Rocky-10.2-KDE-x86_64-20260525.0.iso"
+bytes = 3470096384
+sha256 = "78f1208c4c836e51570fc0daccbebf8fa51bb7782de36cf64fb1f760fae16eea"
+website = "https://rockylinux.org/"
+released = "2026-05"
+tags = ["desktop"]
+checksum_url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/CHECKSUM"
+
+[[os]]
+id = "nobara-44-official"
+name = "Nobara 44 Official"
+description = "Fedora with media codecs, driver fixes and gaming tooling already set up. 7.9 GB."
+recipe = "dracut"
+url = "https://nobara-images.nobaraproject.org/Nobara-44-Official-2026-09-02.iso"
+bytes = 7870967808
+sha256 = "a2dda79fd7f805b683134d16ae4644c12f76d95abad3f2cc61b57d4fe40e6871"
+website = "https://nobaraproject.org/"
+released = "2026-09"
+tags = ["desktop", "gaming", "creative"]
+checksum_url = "https://nobara-images.nobaraproject.org/Nobara-44-Official-2026-09-02.iso.sha256sum"
+
+[[os]]
+id = "nobara-44-kde"
+name = "Nobara 44 KDE"
+description = "The same with KDE Plasma. 7.8 GB."
+recipe = "dracut"
+url = "https://nobara-images.nobaraproject.org/Nobara-44-KDE-2026-09-02.iso"
+bytes = 7836184576
+sha256 = "7cfb83c09b7c1026233235e909b77726b004ea89b42a1a990e2e5c3e9060e859"
+website = "https://nobaraproject.org/"
+released = "2026-09"
+tags = ["desktop", "gaming"]
+checksum_url = "https://nobara-images.nobaraproject.org/Nobara-44-KDE-2026-09-02.iso.sha256sum"
+
+[[os]]
 id = "arch-2026.10.01"
 name = "Arch Linux 2026.10.01"
 description = "The monthly installation image. Booted with img_dev and img_loop."
@@ -777,3 +949,29 @@ sha256 = "ddeded2758c48318d201dfdac905ecb28f570441883f0c052ea3cd5d05acf92d"
 website = "https://omarchy.org/"
 released = "2026-09"
 tags = ["desktop"]
+
+[[os]]
+id = "cachyos-desktop-260809"
+name = "CachyOS 260809"
+description = "Arch with a performance-tuned kernel and scheduler, and an installer. Ships linux-cachyos rather than linux."
+recipe = "archiso"
+url = "https://cdn77.cachyos.org/ISO/desktop/260809/cachyos-desktop-linux-260809.iso"
+bytes = 3188850688
+sha256 = "959f6577f45e25ee9fd8c220fd221b08e4ea79412c7315c0f922dd6d86d5e33c"
+website = "https://cachyos.org/"
+released = "2026-08"
+tags = ["desktop"]
+checksum_url = "https://cdn77.cachyos.org/ISO/desktop/260809/cachyos-desktop-linux-260809.iso.sha256"
+
+[[os]]
+id = "cachyos-handheld-260628"
+name = "CachyOS Handheld 260628"
+description = "The handheld edition, for gaming devices with a controller rather than a keyboard."
+recipe = "archiso"
+url = "https://cdn77.cachyos.org/ISO/handheld/260628/cachyos-handheld-linux-260628.iso"
+bytes = 2664595456
+sha256 = "0567c61f21622e5b4b482a874c41076beeb9bd8c00f046fa40e5c8cfbe34d15f"
+website = "https://cachyos.org/"
+released = "2026-06"
+tags = ["desktop", "gaming"]
+checksum_url = "https://cdn77.cachyos.org/ISO/handheld/260628/cachyos-handheld-linux-260628.iso.sha256"
