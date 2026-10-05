@@ -344,7 +344,10 @@ they were code is worse than no document.
   on an empty trust list. What does not exist yet is a published key, so
   `TRUSTED_CATALOG_KEYS` is empty and a supplied catalog is refused unless the user
   pins a key or accepts the risk explicitly. That is a release step, not a code gap.
-- **Builds are not reproducible byte for byte.** [OPENNESS.md](OPENNESS.md) says what
-  is and is not true.
+- **Package versions in the image are not pinned.** The image itself is byte-for-byte
+  reproducible from a given root filesystem, and `scripts/check-reproducible.sh`
+  measures it, but the root filesystem depends on what Debian's archive serves that
+  day. `OUBLIETTE_MIRROR` can point at a snapshot.debian.org timestamp; it is not the
+  default. [OPENNESS.md](OPENNESS.md) says what is and is not true.
 - **Legacy BIOS is out of scope**, and so is a Secure Boot bypass. Both are decisions
   rather than omissions; [BOOT-CHAIN.md](BOOT-CHAIN.md) argues each.

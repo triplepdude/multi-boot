@@ -86,7 +86,7 @@ on laptops. Three things keep it from being quiet about it:
 | `OUBLIETTE_SKIP_GROUPS` | *(none)* | comma-separated groups from `packages.list` to leave out |
 | `OUBLIETTE_COMPRESSION` | `zstd` | squashfs compressor |
 | `OUBLIETTE_KEEP_WORK` | `0` | keep the chroot and staging tree for inspection |
-| `SOURCE_DATE_EPOCH` | last commit | timestamp baked into the squashfs and ISO |
+| `SOURCE_DATE_EPOCH` | last commit | every date recorded in the image: squashfs, ISO, ESP |
 
 ### Archive keys
 
@@ -103,13 +103,28 @@ warning. Pass `OUBLIETTE_KEYRING=/path/to/keyring.gpg` to supply your own instea
 
 ## Reproducibility
 
-`SOURCE_DATE_EPOCH` is honored by `mksquashfs` and `xorriso`, and defaults to the
-last commit's timestamp, so two builds from the same commit with the same package
-versions produce the same image. Pinning the package versions themselves needs
-`OUBLIETTE_MIRROR` pointed at a snapshot.debian.org timestamp.
+Given the same root filesystem, two builds of this image are **byte-for-byte
+identical**. `scripts/check-reproducible.sh` builds it twice and compares the digests,
+so that is measured on every CI run rather than asserted.
 
-Byte-for-byte reproducibility is **not** claimed yet;
-[docs/OPENNESS.md](../docs/OPENNESS.md) records what is and is not true today.
+`SOURCE_DATE_EPOCH` defaults to the last commit's timestamp, and getting every
+recorded date to follow it took more than setting the variable. `mksquashfs` clamps
+to it and `mcopy` overrides each file's mtime with it, but two tools needed help:
+
+- `xorriso` applies it to the volume dates only. Each file's ISO9660 directory record
+  carries that file's own mtime, so every file this script generates would otherwise
+  record the moment the build reached it. The staging tree is touched to
+  `SOURCE_DATE_EPOCH` before the image is assembled.
+- `mkfs.vfat` does not read it at all, and gets it wrong twice. It invents a volume
+  serial per run from the clock, which is pinned here with `-i`; and `-n` would add a
+  volume *label* entry to the root directory stamped with the clock, which no option
+  and no later `mlabel` can pin — so the ESP is deliberately built without a label.
+  Nothing looks it up by name: firmware finds it by GPT type GUID.
+
+What is still not pinned is the root filesystem itself: Debian's archive does not
+promise the same package versions tomorrow. Point `OUBLIETTE_MIRROR` at a
+snapshot.debian.org timestamp to fix those too.
+[docs/OPENNESS.md](../docs/OPENNESS.md) records the split.
 
 ## Nothing prebuilt
 

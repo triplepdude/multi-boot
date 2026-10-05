@@ -170,7 +170,10 @@ about 500 lines written here rather than taken from a crate, which is what keeps
 graphical installer from multiplying that graph several times over.
 
 [docs/OPENNESS.md](docs/OPENNESS.md) records what is enforced mechanically and what is
-still missing — reproducible builds above all.
+still missing. The installer image is byte-for-byte reproducible from a given root
+filesystem, and `scripts/check-reproducible.sh` builds it twice to prove it; pinning
+the Debian package versions that root filesystem is made of is the part still
+outstanding.
 
 ## Layout of the repository
 

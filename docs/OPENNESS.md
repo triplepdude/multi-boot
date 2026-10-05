@@ -123,10 +123,14 @@ What is true of it:
 - **Every build records what went into it.** A `*.packages` file is written next to
   the image with the exact name, version and section of all 370-odd packages, so an
   image can be audited without being unpacked.
-- **The build is deterministic given the same inputs.** `SOURCE_DATE_EPOCH` defaults
-  to the last commit and is honored by `mksquashfs` and `xorriso`. Pinning the
-  package *versions* needs `OUBLIETTE_MIRROR` pointed at a snapshot.debian.org timestamp,
-  which the build supports but does not default to.
+- **The image is byte-for-byte reproducible from the same root filesystem, and this
+  is measured.** `scripts/check-reproducible.sh` builds it twice and compares digests;
+  CI fails if they differ. Getting there meant finding the places `SOURCE_DATE_EPOCH`
+  does not reach on its own — per-file ISO9660 directory dates, the FAT volume serial,
+  and a FAT volume label entry that no tool can pin — each of which the measurement
+  found and reasoning had not. Pinning the package *versions* needs `OUBLIETTE_MIRROR`
+  pointed at a snapshot.debian.org timestamp, which the build supports but does not
+  default to.
 - **The archive keys are pinned by fingerprint.** A build host whose keyring does not
   cover the suite fetches Debian's keys over HTTPS, and then checks them against
   fingerprints recorded in `image/build.sh`. TLS alone would mean trusting whatever
@@ -152,19 +156,19 @@ And the part that is not:
 
 Honest about what is not done:
 
-- **Reproducible builds, fully.** Half of this is now measured rather than claimed.
-  `scripts/check-reproducible.sh` builds the installer image twice from one
-  bootstrapped root filesystem and compares the digests, which is the part
-  `image/build.sh` is answerable for: `mksquashfs`, `grub-mkimage`, `mkfs.vfat` and
-  `xorriso` all have to emit the same bytes twice, with no embedded timestamp, no
-  per-run UUID and no dependence on directory order.
+- **Reproducible builds, fully.** The half that `image/build.sh` is answerable for
+  now passes: given one bootstrapped root filesystem, two builds produce an identical
+  digest, and `scripts/check-reproducible.sh` measures that on every CI run rather
+  than taking it on trust.
 
-  The other half is the root filesystem itself, and that needs Debian's archive to
-  serve the same package versions — which it does not promise, by design. Pinning it
+  The half that remains is the root filesystem itself, and that needs Debian's archive
+  to serve the same package versions — which it does not promise, by design. Pinning it
   means pointing `OUBLIETTE_MIRROR` at a snapshot.debian.org timestamp, which the
   build supports but does not default to. The script deliberately does not conflate
   the two: a failure in the part we control must not be able to hide behind a change
-  in the part we do not.
+  in the part we do not. Until the default is a pinned snapshot, "reproducible" here
+  means "reproducible from the same packages", which is a weaker claim than it sounds
+  and is why this entry is still on this list.
 - **`cargo-vet` review records.** `cargo-deny` checks licenses, sources and advisories;
   it does not establish that a human has *read* anything. `cargo-vet` tracks exactly
   that, and importing the Mozilla and Google audit sets would cover much of this graph.
