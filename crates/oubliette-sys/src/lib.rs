@@ -448,6 +448,23 @@ impl<R: Runner> Sys<R> {
                 )?;
                 Ok(())
             }
+            Filesystem::Ext4 => {
+                // -F because the target is a dm-crypt mapping over a bounded loop
+                // device, which mkfs.ext4 does not recognize as a whole disk and would
+                // otherwise stop to ask about. -q because its default output is a
+                // geometry report nobody reads, and provisioning has its own progress.
+                //
+                // No -m 0 and no -O tuning: a container's filesystem is the user's to
+                // live in, and the defaults are what their distribution's fsck and
+                // kernel were built against.
+                self.checked(
+                    Invocation::new("mkfs.ext4", "create the filesystem inside a container")
+                        .args(["-F", "-q", "-L"])
+                        .arg(label)
+                        .arg(partition_device),
+                )?;
+                Ok(())
+            }
         }
     }
 

@@ -42,7 +42,9 @@ MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <pw> <self> | in
 if [ "$MODE" = "outside" ]; then
     R="${2:?root}"
     ARCHIVE="${3:?archive}"
-    PW="${4:?passphrase file}"
+    # Empty when there is no provisioned stick: see the note in
+    # tests/initramfs_archive.sh about device-mapper.
+    PW="${4-}"
     SELF="${5:?path to this script}"
 
     mkdir -p "$R"
@@ -89,7 +91,9 @@ if [ "$MODE" = "outside" ]; then
     # distribution's own initramfs: relative paths, from the root.
     (cd "$R" && cpio -idm --quiet < "$ARCHIVE")
 
-    cp "$PW" "$R/etc/test-pw"
+    if [ -n "$PW" ] && [ -r "$PW" ]; then
+        cp "$PW" "$R/etc/test-pw"
+    fi
     cp "$SELF" "$R/sandbox.sh"
     chmod 0755 "$R/sandbox.sh"
 
@@ -125,9 +129,19 @@ PROMPT_TEXT="Passphrase for encrypted persistence"
 MAPPER=$(grep '^OUBLIETTE_MAPPER=' "$CONF" | cut -d= -f2)
 [ -n "$MAPPER" ] || fail "boot.conf names no mapper"
 
-WORK_PASS=$(sed -n 1p /etc/test-pw)
-COVER_PASS=$(sed -n 2p /etc/test-pw)
-PANIC_PASS=$(sed -n 3p /etc/test-pw)
+# Present only when a stick was provisioned. Without one, everything up to and
+# including the hook's plumbing still runs; only the checks that need a real vault are
+# left out, and the end of this script says which.
+HAVE_STICK=no
+WORK_PASS=""
+COVER_PASS=""
+PANIC_PASS=""
+if [ -r /etc/test-pw ]; then
+    HAVE_STICK=yes
+    WORK_PASS=$(sed -n 1p /etc/test-pw)
+    COVER_PASS=$(sed -n 2p /etc/test-pw)
+    PANIC_PASS=$(sed -n 3p /etc/test-pw)
+fi
 
 # How many times the person was asked for a passphrase during the last run.
 prompts() { grep -c "$PROMPT_TEXT" /tmp/err 2> /dev/null || true; }
@@ -334,8 +348,16 @@ chmod 0755 "$HELPER"
 
 # --- the real helper, against the real vault ---------------------------------------
 #
-# No device-mapper needed: --print-role recovers the header from the vault and
-# validates the passphrase against it without mapping anything.
+# No device-mapper needed for this part: --print-role recovers the header from the
+# vault and validates the passphrase against it without mapping anything. It does need
+# a stick to have been provisioned, which needs device-mapper, so both tiers below stop
+# here together.
+
+if [ "$HAVE_STICK" = "no" ]; then
+    echo "  -- no provisioned stick, so the vault and mapping checks are skipped"
+    echo "  ($checks in-sandbox checks passed)"
+    exit 0
+fi
 
 [ "$(role_of "$WORK_PASS")" = "normal" ] ||
     fail "the work passphrase does not report 'normal' through the unpacked helper"
@@ -373,12 +395,39 @@ ok "the right passphrase opens the container at /dev/mapper/$MAPPER"
 
 # casper finds the overlay through /dev/disk/by-label/writable and accepts any block
 # device it finds there, which is why no part of casper needs patching. The label has to
-# be right for that to work.
+# be right for that to work. live-boot is told to look for the same one, because casper
+# has no override and live-boot does.
 label=$(blkid -s LABEL -o value "/dev/mapper/$MAPPER" 2> /dev/null || true)
 [ "$label" = "writable" ] ||
     fail "the unlocked filesystem is labeled '$label', but casper's find_cow_device \
 looks for /dev/disk/by-label/writable"
 ok "the unlocked filesystem carries the label casper looks for"
+
+# And what each family needs to find *inside* it. None of the three creates any of
+# this: dracut's do_live_overlay() falls back to a RAM overlay when the overlay
+# directory and its ovlwork sibling are not already there, and live-boot closes an
+# overlay it found if there is no readable persistence.conf. So provisioning puts them
+# there, and this is the check that it did.
+mkdir -p /tmp/furnished
+mount -t ext4 "/dev/mapper/$MAPPER" /tmp/furnished ||
+    fail "could not mount the unlocked container"
+inside_ok=yes
+[ -d /tmp/furnished/overlayfs ] || { echo "  missing /overlayfs" >&2; inside_ok=no; }
+[ -d /tmp/furnished/ovlwork ] || { echo "  missing /ovlwork" >&2; inside_ok=no; }
+[ -r /tmp/furnished/persistence.conf ] || { echo "  missing /persistence.conf" >&2; inside_ok=no; }
+conf=$(cat /tmp/furnished/persistence.conf 2> /dev/null || true)
+umount /tmp/furnished || true
+[ "$inside_ok" = "yes" ] ||
+    fail "the container's filesystem is missing what the initramfs families look for"
+ok "the container carries the overlay directory, its work directory and persistence.conf"
+
+# `/ union` is live-boot's spelling for "make the whole root persistent". Anything else
+# there and live-boot mounts the overlay and then persists nothing in particular.
+case "$conf" in
+*"/ union"*) ;;
+*) fail "persistence.conf says [$conf], but live-boot needs a '/ union' line" ;;
+esac
+ok "persistence.conf asks live-boot to union the whole root"
 
 # Already open: the hook must notice and return without asking for anything.
 run_hook < /tmp/three

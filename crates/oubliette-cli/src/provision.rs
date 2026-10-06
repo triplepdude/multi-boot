@@ -7,8 +7,9 @@
 //! 3. Fill the **entire** persistence partition with CSPRNG output. This is the slow
 //!    step and it is not optional — see `oubliette_layout`'s module docs.
 //! 4. For each container: attach a bounded loop device over its extent, format a LUKS2
-//!    container with a detached header into RAM, then seal that header into its vault
-//!    slot together with its role and extent.
+//!    container with a detached header into RAM, create the filesystem the initramfs
+//!    families expect *inside* it, then seal that header into its vault slot together
+//!    with its role and extent.
 //! 5. Write the vault over the start of the persistence partition.
 //! 6. Write the public manifest.
 //!
@@ -33,6 +34,15 @@ pub enum ProvisionError {
     /// The recipe was rejected.
     #[error("recipe: {0}")]
     Manifest(#[from] oubliette_manifest::ManifestError),
+    /// device-mapper is unavailable, so no container's filesystem can be created.
+    #[error(
+        "device-mapper is not available on this machine, and each container needs a \
+         filesystem created inside it before any live system can use it as \
+         persistence. /proc/devices lists no `device-mapper` entry, which usually \
+         means the dm_mod module is not loaded (try: modprobe dm_mod) or that this is \
+         a container without it. Nothing has been written to the device."
+    )]
+    NoDeviceMapper,
     /// The layout could not be planned.
     #[error("layout: {0}")]
     Layout(#[from] oubliette_layout::LayoutError),
@@ -321,6 +331,14 @@ pub fn run<R: Runner>(
         }
     }
 
+    // Device-mapper, before the wipe rather than after it. Each container needs a
+    // filesystem created inside it, which can only be done through the mapping, and
+    // that happens at the very end -- long after the disk has been repartitioned.
+    // Finding out then would mean a wiped disk and nothing to show for it.
+    if sys.runner().is_live() {
+        check_device_mapper()?;
+    }
+
     // sgdisk speaks in sectors, so find out how big one is on this device rather
     // than assuming 512.
     let sector_size = if sys.runner().is_live() {
@@ -355,6 +373,8 @@ pub fn run<R: Runner>(
         let label = match part.filesystem {
             Filesystem::Fat32 => "OUBL-ESP",
             Filesystem::ExFat => "OUBL-DATA",
+            // No partition on this layout carries one; it goes inside a container.
+            Filesystem::Ext4 => unreachable!("no partition is formatted ext4"),
             Filesystem::None => unreachable!("skipped above"),
         };
         (opts.progress)(&format!(
@@ -439,9 +459,32 @@ pub fn run<R: Runner>(
             opts.keyslot_cost.parallel,
         );
 
+        // The filesystem inside the container, while the bounded loop device and the
+        // header are both still to hand. Done here rather than left to the user
+        // because an unlocked container with no filesystem in it is not persistence:
+        // every one of the three families looks for a POSIX filesystem and none of
+        // them will create one, so the result is a live session that silently saves
+        // nothing. See furnish_container.
+        let furnish_result = if format_result.is_ok() {
+            // The fields are passed individually rather than as `opts`: `secret`
+            // borrows `opts.secrets` and is still needed below, so handing the whole
+            // struct over mutably here would not borrow-check.
+            furnish_container(
+                sys,
+                header_file.path(),
+                &loop_dev,
+                &secret.passphrase,
+                opts.scratch,
+                opts.progress,
+            )
+        } else {
+            Ok(())
+        };
+
         // Detach before propagating, or a failure leaks a loop device.
         let detach = sys.loop_detach(&loop_dev);
         format_result?;
+        furnish_result?;
         detach?;
 
         let header = if sys.runner().is_live() {
@@ -517,6 +560,126 @@ pub fn run<R: Runner>(
         payload_uuid,
         grub_cfg,
     })
+}
+
+/// Refuse early if device-mapper is not available.
+///
+/// `/proc/devices` is where the kernel says so, and it is read rather than discovered
+/// by running `cryptsetup` and reading its complaint: the complaint arrives on stderr
+/// in prose ("Cannot initialize device-mapper. Is dm_mod kernel module loaded?") and
+/// matching prose is how a check stops working on the next release.
+///
+/// Containers almost always have no device-mapper, which is why the rest of this
+/// project's tests go out of their way to avoid needing it. Provisioning cannot: see
+/// [`furnish_container`].
+fn check_device_mapper() -> Result<(), ProvisionError> {
+    let devices = std::fs::read_to_string("/proc/devices").unwrap_or_default();
+    if devices.split_whitespace().any(|w| w == "device-mapper") {
+        return Ok(());
+    }
+    Err(ProvisionError::NoDeviceMapper)
+}
+
+/// The mapper name used only while provisioning furnishes a container.
+///
+/// Distinct from the one `boot.conf` names, so that running `provision` on one stick
+/// cannot collide with a container the operator already has open from another.
+const FURNISH_MAPPER: &str = "oubliette-provision";
+
+/// Create and populate the filesystem inside a freshly formatted container.
+///
+/// ## Why this is provisioning's job
+///
+/// None of the three initramfs families creates anything. Each was read rather than
+/// assumed, and each wants something different in the same filesystem:
+///
+/// - **casper** accepts any block device at `/dev/disk/by-label/writable` and uses the
+///   filesystem's root as the overlay. It has no parameter for the label.
+/// - **dracut** is pointed at the device by name, but `do_live_overlay()` requires the
+///   overlay to exist already -- a writable regular file, or a directory with a sibling
+///   `ovlwork`. If neither is there it warns "All root filesystem changes will be lost
+///   on shutdown" and uses RAM.
+/// - **live-boot** matches the label (told to look for `writable` rather than its
+///   default) and then wants a readable `persistence.conf`, or it closes the overlay it
+///   just found.
+///
+/// So one ext4 labeled [`oubliette_boot::PERSISTENCE_LABEL`] carrying an overlay
+/// directory, its work directory, and a `persistence.conf` satisfies all three. The
+/// alternative is a stick that unlocks correctly and saves nothing, which is the
+/// failure this project goes out of its way not to ship.
+///
+/// ## What this costs
+///
+/// Device-mapper, on the machine doing the provisioning. There is no way around it: a
+/// filesystem can only be written into a LUKS container through the mapping, so
+/// "usable encrypted persistence" and "provisioning needs device-mapper" are the same
+/// statement. `check_device_mapper` says so before anything is written.
+///
+/// The mapping and the mount are torn down whatever happens, and in that order.
+fn furnish_container<R: Runner>(
+    sys: &mut Sys<R>,
+    header: &Path,
+    loop_dev: &Path,
+    passphrase: &[u8],
+    scratch: &crate::scratch::Scratch,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), ProvisionError> {
+    progress("  creating the filesystem inside it");
+    let mapper = sys.luks_open(header, loop_dev, FURNISH_MAPPER, passphrase, false)?;
+
+    let result = furnish_open_container(sys, &mapper, scratch);
+
+    // Close whatever happened above. A leaked mapping holds the loop device open, so
+    // the detach that follows this call would fail too and the error reported would be
+    // about a loop device rather than about whatever actually went wrong.
+    let closed = sys.luks_close(FURNISH_MAPPER);
+    result?;
+    closed?;
+    Ok(())
+}
+
+/// The part that runs with the container mapped: format, populate, unmount.
+fn furnish_open_container<R: Runner>(
+    sys: &mut Sys<R>,
+    mapper: &Path,
+    scratch: &crate::scratch::Scratch,
+) -> Result<(), ProvisionError> {
+    sys.make_filesystem(mapper, Filesystem::Ext4, oubliette_boot::PERSISTENCE_LABEL)?;
+
+    // Under a dry runner nothing was formatted, so there is nothing to mount and the
+    // recorded command list is the point. Mounting would fail on a path that does not
+    // exist and tell us nothing.
+    if !sys.runner().is_live() {
+        return Ok(());
+    }
+
+    let mountpoint = scratch.dir().join("furnish");
+    std::fs::create_dir_all(&mountpoint).map_err(ProvisionError::Scratch)?;
+    sys.mount(mapper, &mountpoint, "ext4")?;
+
+    let populated = populate_container(&mountpoint);
+    let unmounted = sys.unmount(&mountpoint);
+    let _ = std::fs::remove_dir(&mountpoint);
+    populated?;
+    unmounted?;
+    Ok(())
+}
+
+/// Write what each family looks for into a mounted container filesystem.
+fn populate_container(root: &Path) -> Result<(), ProvisionError> {
+    // Trailing-slash-free join: the constants carry a leading slash because that is how
+    // dracut's parameter spells them, and Path::join would treat them as absolute.
+    let overlay = root.join(oubliette_boot::OVERLAY_DIR.trim_start_matches('/'));
+    let work = root.join(oubliette_boot::OVERLAY_WORK_DIR.trim_start_matches('/'));
+    for dir in [&overlay, &work] {
+        std::fs::create_dir_all(dir).map_err(ProvisionError::Scratch)?;
+    }
+    std::fs::write(
+        root.join(oubliette_boot::PERSISTENCE_CONF),
+        oubliette_boot::PERSISTENCE_CONF_BODY,
+    )
+    .map_err(ProvisionError::Scratch)?;
+    Ok(())
 }
 
 fn role_name(r: RoleSpec) -> &'static str {
@@ -613,6 +776,83 @@ mod tests {
         drop(helper);
         std::fs::remove_dir_all(scratch.dir()).ok();
         (lines, out)
+    }
+
+    #[test]
+    fn every_container_gets_a_filesystem_inside_it() {
+        // Without one there is nothing for a live system to use as persistence: all
+        // three initramfs families look for a POSIX filesystem on the unlocked device
+        // and none of them creates one. The symptom is a stick that asks for a
+        // passphrase, accepts it, and then saves nothing.
+        let r = recipe();
+        let (lines, _) = dry_run(&r, true);
+        let mkfs: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("mkfs.ext4"))
+            .collect();
+        assert_eq!(
+            mkfs.len(),
+            r.containers.len(),
+            "expected one ext4 per container, got {mkfs:?}"
+        );
+        for line in &mkfs {
+            assert!(
+                line.contains(&format!("-L {}", oubliette_boot::PERSISTENCE_LABEL)),
+                "casper finds the overlay by label and has no parameter to change it: \
+                 {line}"
+            );
+            assert!(
+                line.contains(&format!("/dev/mapper/{FURNISH_MAPPER}")),
+                "the filesystem must go inside the mapping, not onto the raw extent: \
+                 {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_container_opened_for_formatting_is_closed_again() {
+        // A leaked mapping holds the bounded loop device open, so the detach that
+        // follows fails too and the error reported is about a loop device rather than
+        // about whatever actually went wrong.
+        let (lines, _) = dry_run(&recipe(), true);
+        let opens = lines
+            .iter()
+            .filter(|l| l.starts_with("cryptsetup open"))
+            .count();
+        let closes = lines
+            .iter()
+            .filter(|l| l.starts_with("cryptsetup close"))
+            .count();
+        assert_eq!(
+            opens, closes,
+            "{opens} opens and {closes} closes:\n{lines:#?}"
+        );
+        assert!(opens > 0, "nothing was opened at all:\n{lines:#?}");
+    }
+
+    #[test]
+    fn a_container_is_formatted_while_its_loop_device_is_still_bounded() {
+        // The mapping has to sit on the bounded loop device, not on the whole
+        // partition: a detached header's data segment is "whole device", so a mapping
+        // made after the detach would reach into the next container.
+        let (lines, _) = dry_run(&recipe(), true);
+        let first_attach = lines
+            .iter()
+            .position(|l| l.starts_with("losetup"))
+            .expect("a losetup");
+        let first_open = lines
+            .iter()
+            .position(|l| l.starts_with("cryptsetup open"))
+            .expect("a cryptsetup open");
+        let first_detach = lines
+            .iter()
+            .position(|l| l.contains("losetup") && l.contains("--detach"))
+            .expect("a detach");
+        assert!(
+            first_attach < first_open && first_open < first_detach,
+            "attach at {first_attach}, open at {first_open}, detach at \
+             {first_detach}:\n{lines:#?}"
+        );
     }
 
     #[test]

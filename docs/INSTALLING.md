@@ -352,11 +352,16 @@ initrd from the ESP alongside the distribution's, which the kernel concatenates 
 as it does CPU microcode, and which carries the unlock helper and a hook for each
 initramfs family. The ISO itself is never touched or modified.
 
-Two things worth knowing:
+Three things worth knowing:
 
 - **Getting it wrong costs the session's persistence, not the session.** Three wrong
   passphrases and the system boots as a plain live session. Nothing is destroyed and
   nothing is revealed; you can reboot and try again.
+- **The container already has a filesystem in it**, created by the installer, labeled
+  `writable` and carrying what each live-system family looks for. You do not have to
+  format anything. This is also why provisioning needs device-mapper on the machine
+  doing it: a filesystem can only be written into an encrypted container through the
+  mapping. If it is missing, provisioning says so and stops before touching the disk.
 - **A persistence entry refuses to boot if that second initrd is missing from the
   stick.** This is deliberate and it is the less friendly of two options: a live system
   that cannot find its overlay quietly falls back to one in RAM, which looks exactly

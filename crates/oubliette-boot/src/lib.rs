@@ -48,6 +48,60 @@ pub mod initramfs;
 
 use oubliette_manifest::{BootRecipe, IsoEntry, PublicManifest};
 
+/// The filesystem label a container's inner filesystem carries.
+///
+/// All three families have to find the same filesystem, and only one of them can be
+/// told where to look, so the label is what they agree on. Read out of each one's
+/// source rather than chosen:
+///
+/// - **casper** has no override. `find_cow_device()` in `scripts/casper-helpers` checks
+///   `/dev/disk/by-label/<label>` and the label is fixed at `writable`, so that is the
+///   one everything else has to accommodate.
+/// - **live-boot** defaults to `persistence` -- `custom_overlay_label="persistence"` in
+///   `components/0001-init-vars.sh` -- and takes `persistence-label=`, which [`cmdline`]
+///   passes.
+/// - **dracut** finds the device by name from `rd.live.overlay=`, so the label does not
+///   matter to it.
+pub const PERSISTENCE_LABEL: &str = "writable";
+
+/// The overlay directory dracut is pointed at, inside the container's filesystem.
+///
+/// `do_live_overlay()` in dracut's `90dmsquash-live/dmsquash-live-root.sh` **never
+/// creates an overlay**; it takes one of two forms that already exist, and falls back
+/// to a RAM overlay otherwise:
+///
+/// ```text
+/// if [ -f /run/initramfs/overlayfs$pathspec -a -w /run/initramfs/overlayfs$pathspec ]; then
+///     ...                     # a regular file, loop-mounted
+/// elif [ -d /run/initramfs/overlayfs$pathspec ] ///     && [ -d /run/initramfs/overlayfs$pathspec/../ovlwork ]; then
+///     ...                     # a directory, with a sibling ovlwork
+/// ```
+///
+/// The directory form is the one used here. The file form is a fixed-size dm-snapshot
+/// COW device that silently stops accepting writes when it fills; a directory grows
+/// with the container and needs no size decided at provisioning time.
+pub const OVERLAY_DIR: &str = "/overlayfs";
+
+/// The work directory overlayfs requires beside [`OVERLAY_DIR`].
+///
+/// Named by dracut, not by us: the `elif` above tests `$pathspec/../ovlwork`, so with
+/// an overlay directory at the root of the container it has to be exactly `/ovlwork`.
+pub const OVERLAY_WORK_DIR: &str = "/ovlwork";
+
+/// live-boot's manifest of what to make persistent, inside the container's filesystem.
+///
+/// `persistence_list="persistence.conf"` in `components/0001-init-vars.sh`. Without a
+/// readable one, live-boot finds the overlay and then closes it again -- its own
+/// comment says "Close unused overlays (e.g. due to missing $persistence_list)".
+pub const PERSISTENCE_CONF: &str = "persistence.conf";
+
+/// What goes in [`PERSISTENCE_CONF`].
+///
+/// `/ union` is live-boot's own spelling for "make the whole root persistent through
+/// the union mount", which is what the other two families do by default.
+pub const PERSISTENCE_CONF_BODY: &str = "/ union
+";
+
 /// Candidate kernel and initrd paths for a family, tried in order at boot.
 struct KernelCandidates {
     /// `(kernel, initrd)` pairs, most current first.
@@ -223,7 +277,7 @@ impl Default for MenuOptions {
             timeout: 10,
             offer_persistence: false,
             mapper_name: "oubliette".into(),
-            overlay_path: "/overlay.img".into(),
+            overlay_path: OVERLAY_DIR.into(),
             offer_verification: false,
         }
     }
@@ -496,6 +550,10 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
             args.push(format!("findiso={iso_path}"));
             if persistent {
                 args.push("persistence".into());
+                // live-boot looks for a filesystem labeled `persistence` by default,
+                // and the container's is labeled `writable` because casper has no
+                // override and insists on that one. See PERSISTENCE_LABEL.
+                args.push(format!("persistence-label={PERSISTENCE_LABEL}"));
             }
             args.push("quiet".into());
         }
@@ -965,6 +1023,31 @@ mod tests {
     }
 
     #[test]
+    fn live_boot_is_told_which_label_to_look_for() {
+        // live-boot's default overlay label is `persistence`
+        // (custom_overlay_label="persistence" in components/0001-init-vars.sh), and the
+        // container's filesystem is labeled `writable` because casper insists on that
+        // one and has no override. Without this parameter live-boot scans every device,
+        // matches nothing, and boots with no persistence and no complaint.
+        let mut o = opts();
+        o.offer_persistence = true;
+        let cfg = generate(&manifest(vec![iso("debian.iso", BootRecipe::LiveBoot)]), &o)
+            .expect("generate");
+        assert!(
+            cfg.contains(&format!("persistence-label={PERSISTENCE_LABEL}")),
+            "{cfg}"
+        );
+        // Only on the persistence entry: a plain live boot must not be told to go
+        // looking for an overlay.
+        let plain = generate(
+            &manifest(vec![iso("debian.iso", BootRecipe::LiveBoot)]),
+            &opts(),
+        )
+        .expect("generate");
+        assert!(!plain.contains("persistence-label="), "{plain}");
+    }
+
+    #[test]
     fn dracut_persistence_uses_the_old_parameter_names() {
         // dracut-ng 110 renamed rd.live.overlay to rd.overlay, but the NEW names do
         // not work on <110, and Fedora 43 ships 107 while RHEL 9 ships 057. The old
@@ -976,7 +1059,9 @@ mod tests {
         let cfg =
             generate(&manifest(vec![iso("fedora.iso", BootRecipe::Dracut)]), &o).expect("generate");
         assert!(
-            cfg.contains("rd.live.overlay=/dev/mapper/oubliette:/overlay.img"),
+            cfg.contains(&format!(
+                "rd.live.overlay=/dev/mapper/oubliette:{OVERLAY_DIR}"
+            )),
             "{cfg}"
         );
         assert!(
