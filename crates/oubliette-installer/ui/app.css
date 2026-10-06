@@ -8,6 +8,29 @@
  * is loaded from disk; the stack falls back to the system UI font anywhere else.
  */
 
+/* The `hidden` attribute has to actually hide.
+ *
+ * A browser's own stylesheet carries `[hidden] { display: none }`, and that is an
+ * author-level-losing rule: any rule here that sets `display` on the same element
+ * beats it, whatever the order. `.panel`, `.net`, `.bar-wrap` and the done card all
+ * set `display`, and all four are toggled with `hidden` by app.js -- so every one of
+ * them rendered regardless.
+ *
+ * On the panels that meant the whole six-step flow was on screen at once, squeezed
+ * into six columns, with the first step pushed out of view and the "Erase and
+ * install" confirmation visible from the first paint. Nothing caught it: the unit
+ * tests check that app.js and index.html agree about element ids, and the image boot
+ * test checks that the server answers, but nothing rendered the page until someone
+ * took a screenshot of it.
+ *
+ * `!important` is the right tool here and not a shortcut: this is a utility that must
+ * outrank every component rule, and the HTML specification recommends exactly this
+ * declaration for authors who set `display` on elements that can be hidden.
+ */
+[hidden] {
+  display: none !important;
+}
+
 :root {
   --bg: #0b0d11;
   --bg-raised: #13161d;

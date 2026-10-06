@@ -198,7 +198,12 @@ Honest about what is not done:
 
 ## Policy
 
-1. No binary artifacts in the repository. Enforced in CI. Test fixtures are generated.
+1. No *executable* binary artifacts in the repository. Enforced in CI, which rejects a
+   committed `.efi`, `.exe`, `.so`, `.a`, `.bin`, `.img`, `.iso` or `.ko`. Test
+   fixtures needing binary input are generated at test time rather than committed. The
+   one exception is the four PNGs in `docs/screenshots`, which are documentation rather
+   than anything that runs, and which `scripts/screenshots.sh` regenerates byte for
+   byte from the installer itself.
 2. Permissive licenses only. Enforced by `cargo-deny`.
 3. crates.io only, no git dependencies. Enforced by `cargo-deny`.
 4. All cryptographic primitives from established, permissively-licensed libraries.
