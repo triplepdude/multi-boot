@@ -22,6 +22,13 @@ The working name for the tool is **oubliette**. It is a placeholder; the crate p
 > step is the one worth having, because the menu entry it prints comes from inside the
 > image — which is what proves the hand-off worked.
 >
+> **Encrypted persistence unlocks at boot.** A container sealed into the vault has no
+> LUKS2 header on the medium, so nothing a distribution ships can find it. The menu
+> loads a second initrd — the kernel concatenates it, exactly as it does CPU microcode
+> — carrying a statically linked `oubliette-unlock`, a passphrase prompt, and a hook
+> for dracut, casper and live-boot. The image on the stick is not touched. Three wrong
+> passphrases cost the session's persistence, not the session.
+>
 > **There is an installer.** `image/build.sh` produces a bootable Debian live image
 > that comes up into a graphical installer: pick operating systems, choose how each is
 > encrypted, confirm, done.

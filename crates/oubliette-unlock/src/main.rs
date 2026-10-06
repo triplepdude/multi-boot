@@ -192,28 +192,27 @@ fn run(args: &Args) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Action::ExecuteDuress => {
-            if found.role != Role::Duress {
-                // Not a duress passphrase: nothing to do, and say nothing.
-                return Ok(ExitCode::SUCCESS);
-            }
-            let slot_count = oubliette_vault::slot_count(&vault).map_err(|e| e.to_string())?;
-            for i in 0..slot_count {
-                if i == found.slot {
-                    // The slot that opened must survive, or the coercion visibly
-                    // fails, which tells the person applying it that they found
-                    // something.
-                    continue;
-                }
-                oubliette_vault::scrub_slot(&mut vault, i).map_err(|e| e.to_string())?;
-            }
-            // Written and fsync'd. Whether that succeeded is the most a host can know
-            // about an erase; on flash the old blocks may survive regardless. It is
-            // deliberately not reported, because a duress unlock must look exactly like
-            // a normal one.
-            let _ = device::write_at(&persistence, 0, &vault);
+            execute_duress(&mut vault, &persistence, &found)?;
             Ok(ExitCode::SUCCESS)
         }
         Action::Open => {
+            // Duress first, and unconditionally, because `--open` is the whole of what
+            // the initramfs hooks call.
+            //
+            // This used to be absent, and the hooks' own comments said it was here --
+            // "it is responsible for the duress policy too, so this hook stays a thin
+            // caller". It was not. A duress passphrase typed at the boot prompt opened
+            // the container it was sealed to and scrubbed nothing, so on the one path
+            // that an actual user reaches, the duress passphrase was an ordinary
+            // passphrase. The askpass diversion did it correctly, but that only runs
+            // where the *distribution* prompts for a LUKS passphrase, which is not
+            // this.
+            //
+            // Scrub before opening rather than after. An interruption between the two
+            // -- a yanked stick, a reset -- must leave the revocation done rather than
+            // leave it undone with the container open.
+            execute_duress(&mut vault, &persistence, &found)?;
+
             let mapper = args.mapper.clone().unwrap_or_else(|| cfg.mapper.clone());
             let read_only = args.read_only || found.role == Role::ReadOnly;
             device::open_container(
@@ -229,6 +228,34 @@ fn run(args: &Args) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Scrub every vault slot but the one that opened, if this was a duress passphrase.
+///
+/// A no-op for any other role, silently: "nothing happened" and "something happened"
+/// must be indistinguishable to anyone watching the screen.
+fn execute_duress(
+    vault: &mut [u8],
+    persistence: &std::path::Path,
+    found: &oubliette_vault::Unsealed,
+) -> Result<(), String> {
+    if found.role != Role::Duress {
+        return Ok(());
+    }
+    let slot_count = oubliette_vault::slot_count(vault).map_err(|e| e.to_string())?;
+    for i in 0..slot_count {
+        if i == found.slot {
+            // The slot that opened must survive, or the coercion visibly fails, which
+            // tells the person applying it that they found something.
+            continue;
+        }
+        oubliette_vault::scrub_slot(vault, i).map_err(|e| e.to_string())?;
+    }
+    // Written and fsync'd. Whether that succeeded is the most a host can know about an
+    // erase; on flash the old blocks may survive regardless. It is deliberately not
+    // reported, because a duress unlock must look exactly like a normal one.
+    let _ = device::write_at(persistence, 0, vault);
+    Ok(())
 }
 
 #[cfg(test)]

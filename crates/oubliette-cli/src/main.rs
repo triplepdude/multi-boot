@@ -59,6 +59,12 @@ enum Command {
         /// says so, loudly, every time.
         #[arg(long)]
         no_random_fill: bool,
+        /// Statically linked oubliette-unlock, for the initramfs archive.
+        ///
+        /// See `boot-install --help`. Provisioning refuses rather than writing a stick
+        /// whose persistence entries cannot unlock anything.
+        #[arg(long, value_name = "PATH")]
+        unlock_helper: Option<PathBuf>,
     },
     /// Unlock a container. The role sealed with the passphrase decides what happens.
     Unlock {
@@ -195,6 +201,16 @@ enum Command {
         /// Print what would happen and exit.
         #[arg(long)]
         dry_run: bool,
+        /// Statically linked oubliette-unlock, for the initramfs archive.
+        ///
+        /// The persistence entries append this archive to the distribution's own
+        /// initrd, and that is what makes encrypted persistence unlock at boot --- a
+        /// oubliette container has no LUKS2 header on the medium, so nothing in the
+        /// distribution's initramfs can find one. Defaults to
+        /// /usr/lib/oubliette/oubliette-unlock, then to the path cargo writes for
+        /// `--profile initramfs --target x86_64-unknown-linux-musl`.
+        #[arg(long, value_name = "PATH")]
+        unlock_helper: Option<PathBuf>,
     },
     /// Write a starter recipe to stdout.
     Init {
@@ -310,6 +326,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             yes,
             passphrase_file,
             no_random_fill,
+            unlock_helper,
         } => cmd_provision(
             &recipe,
             device,
@@ -317,6 +334,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             yes,
             passphrase_file,
             !no_random_fill,
+            unlock_helper,
         ),
         Command::Unlock {
             device,
@@ -362,7 +380,8 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             recipe,
             device,
             dry_run,
-        } => cmd_boot_install(&recipe, device, dry_run),
+            unlock_helper,
+        } => cmd_boot_install(&recipe, device, dry_run, unlock_helper),
     }
 }
 
@@ -649,7 +668,12 @@ fn cmd_boot_menu(
     Ok(())
 }
 
-fn cmd_boot_install(recipe_path: &PathBuf, device: PathBuf, dry_run: bool) -> Result<(), CliError> {
+fn cmd_boot_install(
+    recipe_path: &PathBuf,
+    device: PathBuf,
+    dry_run: bool,
+    unlock_helper: Option<PathBuf>,
+) -> Result<(), CliError> {
     let mut recipe = load_recipe(recipe_path, None)?;
     if recipe.vault_salt.is_none() {
         recipe.vault_salt = Some("0".repeat(64));
@@ -672,6 +696,7 @@ fn cmd_boot_install(recipe_path: &PathBuf, device: PathBuf, dry_run: bool) -> Re
             &uuid,
             provision::DEFAULT_ISO_DIR,
             layout.persistence().number,
+            unlock_helper.as_deref(),
             &scratch,
             &mut say,
         )?;
@@ -691,6 +716,7 @@ fn cmd_boot_install(recipe_path: &PathBuf, device: PathBuf, dry_run: bool) -> Re
             &uuid,
             provision::DEFAULT_ISO_DIR,
             layout.persistence().number,
+            unlock_helper.as_deref(),
             &scratch,
             &mut say,
         )?;
@@ -878,6 +904,7 @@ fn cmd_provision(
     yes: bool,
     passphrase_file: Option<PathBuf>,
     fill: bool,
+    unlock_helper: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let mut recipe = load_recipe(recipe_path, None)?;
     if !dry_run && !yes {
@@ -994,6 +1021,7 @@ fn cmd_provision(
         scratch: &scratch,
         progress: &mut say,
         fill_persistence: fill,
+        unlock_helper,
     };
 
     let result = if dry_run {
@@ -1370,6 +1398,7 @@ alignment = {align}
             false,
             None,
             true,
+            None,
         )
         .expect_err("should refuse without --yes");
         assert!(

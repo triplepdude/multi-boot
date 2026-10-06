@@ -1,0 +1,300 @@
+#!/bin/sh
+# The initramfs archive: read by GNU cpio, then driven against a real stick.
+#
+# Three things are checked here, and none of them can be checked by a unit test.
+#
+# 1. **GNU cpio agrees with our writer.** The unit tests in `oubliette-boot/src/cpio.rs`
+#    parse the archive with a second parser written beside the first, which catches a
+#    self-inconsistent writer but not a shared misreading of the `newc` format. GNU
+#    cpio is a third implementation, and the one the kernel's own unpacker was written
+#    against.
+#
+# 2. **The ORDER rewrite actually makes the hook run.** initramfs-tools does not glob
+#    its hook directories: `run_scripts()` sources `ORDER` and nothing else, so a hook
+#    present in the directory but absent from ORDER never runs and never warns. The
+#    whole casper and live-boot path therefore rests on `/conf/conf.d/oubliette`
+#    rewriting that file, which is shell operating on absolute paths and cannot be
+#    unit-tested at all.
+#
+# 3. **The hook unlocks a real container.** Which is the bug this feature shipped with
+#    and nearly shipped again: the hooks used to call the helper with no stdin, so it
+#    read end-of-file, treated it as an empty passphrase, and reported that persistence
+#    could not be unlocked while nothing at all was wrong with the vault.
+#
+# Checks 2 and 3 run inside a chroot built by tests/initramfs_sandbox.sh, because the
+# hooks use the absolute paths they will have at boot and there is no honest way to test
+# them other than to give them those paths.
+#
+# Check 1 needs only cpio. Checks 2 and 3 need root (loop devices, mounts, sgdisk) and
+# the provisioning tools, and skip otherwise unless OUBLIETTE_REQUIRE_E2E=1.
+
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUBLIETTE="${OUBLIETTE:-$ROOT/target/debug/oubliette}"
+UNLOCK="${UNLOCK:-$ROOT/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock}"
+
+require() {
+    if [ "${OUBLIETTE_REQUIRE_E2E:-}" = "1" ]; then
+        echo "FAIL: OUBLIETTE_REQUIRE_E2E=1 but $1" >&2
+        exit 1
+    fi
+    echo "skipping: $1" >&2
+    exit 0
+}
+
+# Ask cargo whether a binary is current, rather than comparing timestamps: cargo knows
+# the real dependency graph, and the first version of this check in tests/duress_e2e.sh
+# declared the helper stale whenever any unrelated crate was touched. Idempotent and
+# silent when there is nothing to do. $1 is the binary; the rest is the cargo command.
+ensure_current() {
+    binary="$1"
+    shift
+    if command -v cargo > /dev/null 2>&1; then
+        (cd "$ROOT" && cargo "$@" > /dev/null 2>&1) || true
+    fi
+    [ -x "$binary" ]
+}
+
+command -v cpio > /dev/null 2>&1 || require "cpio is not installed"
+if ! ensure_current "$UNLOCK" build -p oubliette-unlock --profile initramfs \
+    --target x86_64-unknown-linux-musl; then
+    echo "FAIL: $UNLOCK is missing or could not be rebuilt." >&2
+    echo "      Run: cargo build -p oubliette-unlock --profile initramfs \\" >&2
+    echo "             --target x86_64-unknown-linux-musl" >&2
+    exit 1
+fi
+
+WORK=$(mktemp -d)
+LOOP=""
+LOOPS_BEFORE=""
+cleanup() {
+    # The sandbox lives inside a mount namespace that dies with the unshare, so there
+    # is nothing to unmount here. What does outlive it: the loop devices the helper
+    # attached for the container extents, the stick's own loop device, and the
+    # /dev/disk/by-uuid link stood up for it.
+    if [ -n "$LOOPS_BEFORE" ]; then
+        for dev in $(losetup -a 2> /dev/null | cut -d: -f1); do
+            case " $LOOPS_BEFORE " in
+            *" $dev "*) ;;
+            *) losetup -d "$dev" 2> /dev/null || true ;;
+            esac
+        done
+    fi
+    if [ -n "$LOOP" ]; then
+        losetup -d "$LOOP" 2> /dev/null || true
+    fi
+    if [ -n "${UUID:-}" ]; then
+        rm -f "/dev/disk/by-uuid/$UUID" 2> /dev/null || true
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+checks=0
+ok() {
+    checks=$((checks + 1))
+    echo "ok - $1"
+}
+fail() {
+    echo "FAIL: $1" >&2
+    exit 1
+}
+
+# --- 1. GNU cpio reads what we wrote -----------------------------------------------
+
+# A placeholder configuration: the archive builder only requires it to be non-blank,
+# and the real one from a provisioned stick is used for the checks below that need it.
+printf 'OUBLIETTE_PAYLOAD_UUID=1A2B-3C4D\n' > "$WORK/placeholder.conf"
+
+dump_archive() {
+    (cd "$ROOT" && cargo run --quiet -p oubliette-boot --example dump_archive -- \
+        "$UNLOCK" "$1") > "$2"
+}
+
+dump_archive "$WORK/placeholder.conf" "$WORK/first.img" ||
+    fail "building the archive failed"
+[ -s "$WORK/first.img" ] || fail "the archive is empty"
+ok "the archive builds"
+
+size=$(wc -c < "$WORK/first.img" | tr -d ' ')
+[ $((size % 512)) -eq 0 ] ||
+    fail "the archive is $size bytes, which is not a multiple of 512. A concatenated \
+archive that does not end four-byte aligned costs the kernel the start of the next one."
+ok "the archive ends on a 512-byte boundary, so it can be concatenated"
+
+dump_archive "$WORK/placeholder.conf" "$WORK/second.img"
+cmp -s "$WORK/first.img" "$WORK/second.img" ||
+    fail "two builds over the same inputs produced different bytes"
+ok "two builds produce identical bytes"
+
+# `cpio -t` is the point of this section: a different implementation of the format,
+# and the one the kernel's unpacker was written against.
+cpio -t < "$WORK/first.img" > "$WORK/listing" 2> "$WORK/listing.err" ||
+    fail "cpio could not list the archive: $(cat "$WORK/listing.err")"
+grep -qi 'premature\|error\|corrupt' "$WORK/listing.err" &&
+    fail "cpio complained: $(cat "$WORK/listing.err")"
+ok "GNU cpio lists the archive without complaint"
+
+sort -o "$WORK/listing" "$WORK/listing"
+cat > "$WORK/expected" << 'EOF'
+conf
+conf/conf.d
+conf/conf.d/oubliette
+etc
+etc/oubliette
+etc/oubliette/boot.conf
+scripts
+scripts/casper-premount
+scripts/casper-premount/05oubliette
+scripts/live-premount
+scripts/live-premount/05oubliette
+usr
+usr/lib
+usr/lib/dracut
+usr/lib/dracut/hooks
+usr/lib/dracut/hooks/pre-mount
+usr/lib/dracut/hooks/pre-mount/05-oubliette.sh
+usr/lib/oubliette
+usr/lib/oubliette/oubliette-unlock
+usr/lib/oubliette/prompt.sh
+EOF
+sort -o "$WORK/expected" "$WORK/expected"
+diff -u "$WORK/expected" "$WORK/listing" > "$WORK/listing.diff" 2>&1 ||
+    fail "the archive does not contain exactly the expected paths:
+$(cat "$WORK/listing.diff")"
+ok "the archive contains exactly the expected paths and nothing else"
+
+mkdir -p "$WORK/unpacked"
+(cd "$WORK/unpacked" && cpio -idm --quiet < "$WORK/first.img") 2> "$WORK/unpack.err" ||
+    fail "cpio could not unpack the archive: $(cat "$WORK/unpack.err")"
+ok "GNU cpio unpacks the archive"
+
+mode_of() { stat -c '%a' "$WORK/unpacked/$1"; }
+for entry in \
+    'usr/lib/oubliette/oubliette-unlock 755' \
+    'usr/lib/oubliette/prompt.sh 644' \
+    'usr/lib/dracut/hooks/pre-mount/05-oubliette.sh 755' \
+    'etc/oubliette/boot.conf 644' \
+    'scripts/casper-premount/05oubliette 755' \
+    'scripts/live-premount/05oubliette 755' \
+    'conf/conf.d/oubliette 644'; do
+    path=${entry% *}
+    want=${entry#* }
+    got=$(mode_of "$path")
+    [ "$got" = "$want" ] || fail "$path unpacked as mode $got, expected $want"
+done
+ok "every file unpacks with the mode it was written with"
+
+cmp -s "$UNLOCK" "$WORK/unpacked/usr/lib/oubliette/oubliette-unlock" ||
+    fail "the helper did not survive the round trip byte for byte"
+ok "the helper round-trips byte for byte"
+
+# What is in the archive has to parse as POSIX sh. A syntax error in a hook is a boot
+# with no persistence and no explanation.
+for script in \
+    "$WORK/unpacked/usr/lib/oubliette/prompt.sh" \
+    "$WORK/unpacked/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh" \
+    "$WORK/unpacked/scripts/casper-premount/05oubliette" \
+    "$WORK/unpacked/conf/conf.d/oubliette"; do
+    sh -n "$script" || fail "$script does not parse as POSIX sh"
+done
+ok "every script in the archive parses as POSIX sh"
+
+# --- 2 and 3 need root and a real stick --------------------------------------------
+
+[ "$(id -u)" = "0" ] || require "not root, so the hooks cannot be run in a sandbox"
+for t in unshare chroot losetup sgdisk mkfs.vfat mkfs.exfat cryptsetup blkid; do
+    command -v "$t" > /dev/null 2>&1 || require "$t is not installed"
+done
+mountpoint=$(command -v mount || true)
+[ -n "$mountpoint" ] || require "mount is not available"
+if ! ensure_current "$OUBLIETTE" build -p oubliette-cli; then
+    echo "FAIL: $OUBLIETTE is missing or could not be rebuilt." >&2
+    echo "      Run: cargo build -p oubliette-cli" >&2
+    exit 1
+fi
+
+MIB=$((1024 * 1024))
+cat > "$WORK/recipe.toml" << EOF
+format_version = 1
+name = "initramfs-archive"
+vault_slots = 8
+
+[layout]
+device_bytes = $((1024 * MIB))
+esp_bytes = $((64 * MIB))
+legacy_bios = false
+alignment = $((4 * MIB))
+
+[kdf]
+m_cost_kib = 16384
+t_cost = 2
+p_cost = 1
+
+[[container]]
+name = "work"
+bytes = $((64 * MIB))
+slot = 3
+role = "normal"
+
+[[container]]
+name = "cover"
+bytes = $((64 * MIB))
+slot = 0
+role = "decoy"
+
+[[container]]
+name = "panic"
+bytes = $((64 * MIB))
+slot = 7
+role = "duress"
+EOF
+
+printf 'work-passphrase\ncover-passphrase\npanic-passphrase\n' > "$WORK/pw.txt"
+
+LOOPS_BEFORE=$(losetup -a 2> /dev/null | cut -d: -f1 | tr '\n' ' ')
+truncate -s $((1024 * MIB)) "$WORK/stick.img"
+LOOP=$(losetup -fP --show "$WORK/stick.img")
+"$OUBLIETTE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \
+    --passphrase-file "$WORK/pw.txt" --unlock-helper "$UNLOCK" \
+    > "$WORK/provision.log" 2>&1 ||
+    {
+        cat "$WORK/provision.log" >&2
+        fail "provisioning failed"
+    }
+ok "provisioned a stick, passing the helper with --unlock-helper"
+
+# The real configuration, off the stick rather than written by this script: the archive
+# the hooks are about to use must be the one provisioning would have installed.
+MTOOLS_SKIP_CHECK=1 mtype -i "${LOOP}p1" ::/EFI/oubliette/boot.conf > "$WORK/boot.conf" \
+    2> /dev/null || fail "boot.conf was not installed on the ESP"
+[ -s "$WORK/boot.conf" ] || fail "boot.conf is empty"
+
+# And the archive provisioning installed, read back off the ESP rather than rebuilt, so
+# what the sandbox unpacks is the bytes a machine would load.
+MTOOLS_SKIP_CHECK=1 mtype -i "${LOOP}p1" ::/EFI/oubliette/oubliette.img \
+    > "$WORK/stick.img.cpio" 2> /dev/null ||
+    fail "the initramfs archive was not installed on the ESP"
+[ -s "$WORK/stick.img.cpio" ] || fail "the installed archive is empty"
+ok "the archive provisioning installed is readable off the ESP"
+
+UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$WORK/boot.conf" | cut -d= -f2)
+[ -n "$UUID" ] || fail "boot.conf has no payload UUID"
+# The helper finds the stick through /dev/disk/by-uuid, which udev does not populate
+# for a loop device here, so stand the link up ourselves. The sandbox shares this
+# devtmpfs, so doing it out here is enough.
+mkdir -p /dev/disk/by-uuid
+ln -sf "${LOOP}p2" "/dev/disk/by-uuid/$UUID"
+
+cp "$WORK/pw.txt" "$WORK/test-pw"
+if unshare -m sh "$ROOT/tests/initramfs_sandbox.sh" outside \
+    "$WORK/sandbox" "$WORK/stick.img.cpio" "$WORK/test-pw" \
+    "$ROOT/tests/initramfs_sandbox.sh"; then
+    ok "the hooks behave in a sandbox built from the installed archive"
+else
+    fail "the in-sandbox checks failed (their own output is above)"
+fi
+
+echo
+echo "$checks checks passed"

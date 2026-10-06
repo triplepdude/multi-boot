@@ -1,0 +1,417 @@
+#!/bin/sh
+# A chroot faithful enough to run the initramfs hooks in, and the checks that need it.
+#
+# Called by tests/initramfs_archive.sh, never on its own. Two modes:
+#
+#   outside <root> <archive> <passphrase-file> <self>
+#       Builds the sandbox, unpacks the archive into it, and re-runs itself inside.
+#       Must already be in a mount namespace -- the caller supplies `unshare -m`.
+#   inside
+#       The checks. Absolute paths throughout, because that is the point.
+#
+# # Why a chroot rather than a rewritten copy of the hooks
+#
+# Every path the hooks use is absolute and fixed at boot: /etc/oubliette/boot.conf,
+# /usr/lib/oubliette/oubliette-unlock, /scripts/casper-premount/ORDER, /proc/cmdline. A
+# test that rewrote those to point into a temporary directory would be testing a
+# different script. So the sandbox gives them the paths they will really have.
+#
+# The pieces worth explaining:
+#
+# - **/dev is devtmpfs**, which is what an initramfs has, and it creates the loop and
+#   device-mapper nodes the helper needs as they appear. Made rprivate first, so the
+#   /dev/console shadow below cannot propagate back to the host's /dev.
+# - **/dev/console is shadowed by a read-only bind.** prompt.sh prefers /dev/console
+#   and falls back to stdin when it is not both readable and writable -- the fallback
+#   exists for exactly this case, a harness with no console of its own. `test -w`
+#   consults the mount, not just the mode bits, so a read-only bind makes it false even
+#   for root. Writing a prompt to the real console and reading the answer back off it
+#   needs a pty; the fallback path is the same read, and it is testable.
+# - **/usr/lib is a real directory in the tmpfs** with the host's arch library directory
+#   bound inside it, rather than a bind of the whole of /usr. The archive installs
+#   /usr/lib/oubliette, and a bind of /usr would have put that on the host.
+
+# shellcheck shell=sh
+
+set -eu
+
+MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <pw> <self> | inside}"
+
+# --- building the sandbox ----------------------------------------------------------
+
+if [ "$MODE" = "outside" ]; then
+    R="${2:?root}"
+    ARCHIVE="${3:?archive}"
+    PW="${4:?passphrase file}"
+    SELF="${5:?path to this script}"
+
+    mkdir -p "$R"
+    mount -t tmpfs tmpfs "$R"
+    mkdir -p "$R/usr/bin" "$R/usr/sbin" "$R/usr/lib" "$R/usr/lib64" "$R/usr/share" \
+        "$R/etc" "$R/dev" "$R/proc" "$R/run" "$R/tmp"
+    # A merged-/usr layout, as every distribution this can boot on now has.
+    ln -s usr/bin "$R/bin"
+    ln -s usr/lib "$R/lib"
+    ln -s usr/lib64 "$R/lib64"
+    ln -s usr/sbin "$R/sbin"
+
+    mount --bind -o ro /usr/bin "$R/usr/bin"
+    mount --bind -o ro /usr/sbin "$R/usr/sbin"
+    mount --bind -o ro /usr/share "$R/usr/share"
+    [ -d /usr/lib64 ] && mount --bind -o ro /usr/lib64 "$R/usr/lib64"
+    # Whatever the host calls its arch library directory: Debian's multiarch name, or
+    # lib64 on a Fedora-shaped host, or neither on a musl one.
+    for libdir in /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu; do
+        if [ -d "$libdir" ]; then
+            mkdir -p "$R$libdir"
+            mount --bind -o ro "$libdir" "$R$libdir"
+        fi
+    done
+    # The dynamic loader reads this, and the bound-in binaries are dynamically linked.
+    # The helper itself is static and needs none of it.
+    [ -r /etc/ld.so.cache ] && cp /etc/ld.so.cache "$R/etc/ld.so.cache"
+
+    mount -t devtmpfs devtmpfs "$R/dev"
+    mount --make-rprivate "$R/dev"
+    mount -t proc proc "$R/proc"
+
+    # /proc/cmdline, shadowed by a file the checks rewrite between runs. The bind
+    # follows the inode, so rewriting the file changes what the hooks read.
+    echo "BOOT_IMAGE=/casper/vmlinuz boot=casper quiet" > "$R/etc/fake-cmdline"
+    mount --bind "$R/etc/fake-cmdline" "$R/proc/cmdline"
+
+    # See the header: read-only, so prompt.sh takes its stdin fallback.
+    echo "no console in a sandbox" > "$R/etc/no-console"
+    mount --bind "$R/etc/no-console" "$R/dev/console"
+    mount -o remount,bind,ro "$R/dev/console"
+
+    # The archive, unpacked exactly as the kernel would unpack it over the
+    # distribution's own initramfs: relative paths, from the root.
+    (cd "$R" && cpio -idm --quiet < "$ARCHIVE")
+
+    cp "$PW" "$R/etc/test-pw"
+    cp "$SELF" "$R/sandbox.sh"
+    chmod 0755 "$R/sandbox.sh"
+
+    exec chroot "$R" /bin/sh /sandbox.sh inside
+fi
+
+if [ "$MODE" != "inside" ]; then
+    echo "FAIL: unknown mode $MODE" >&2
+    exit 1
+fi
+
+# --- the checks --------------------------------------------------------------------
+
+checks=0
+ok() {
+    checks=$((checks + 1))
+    echo "  ok - $1"
+}
+fail() {
+    echo "  FAIL: $1" >&2
+    exit 1
+}
+
+HOOK=/scripts/casper-premount/05oubliette
+CONF=/etc/oubliette/boot.conf
+HELPER=/usr/lib/oubliette/oubliette-unlock
+
+[ -x "$HOOK" ] || fail "$HOOK did not unpack, or did not unpack executable"
+[ -r "$CONF" ] || fail "$CONF did not unpack"
+[ -x "$HELPER" ] || fail "$HELPER did not unpack, or did not unpack executable"
+
+PROMPT_TEXT="Passphrase for encrypted persistence"
+MAPPER=$(grep '^OUBLIETTE_MAPPER=' "$CONF" | cut -d= -f2)
+[ -n "$MAPPER" ] || fail "boot.conf names no mapper"
+
+WORK_PASS=$(sed -n 1p /etc/test-pw)
+COVER_PASS=$(sed -n 2p /etc/test-pw)
+PANIC_PASS=$(sed -n 3p /etc/test-pw)
+
+# How many times the person was asked for a passphrase during the last run.
+prompts() { grep -c "$PROMPT_TEXT" /tmp/err 2> /dev/null || true; }
+
+# Run the hook with whatever is on stdin, capturing both streams. Never fails the
+# script: the exit status is what several checks below are about.
+run_hook() {
+    set +e
+    "$HOOK" > /tmp/out 2> /tmp/err
+    hook_status=$?
+    set -e
+}
+
+role_of() {
+    printf '%s' "$1" | "$HELPER" --config "$CONF" --print-role 2> /dev/null || true
+}
+
+# --- the ORDER rewrite -------------------------------------------------------------
+#
+# The mechanism the whole casper and live-boot path rests on. Done with stubs so the
+# check is about ORDER and the sourcing, not about unlocking; the real hook is put back
+# afterwards.
+
+cp "$HOOK" /tmp/real-hook
+cat > /scripts/casper-premount/ORDER << 'EOF'
+/scripts/casper-premount/20iso_scan "$@"
+[ -e /conf/param.conf ] && . /conf/param.conf
+/scripts/casper-premount/30driver_updates "$@"
+[ -e /conf/param.conf ] && . /conf/param.conf
+EOF
+for stub in 05oubliette 20iso_scan 30driver_updates; do
+    printf '#!/bin/sh\necho %s >> /tmp/ran\n' "$stub" > "/scripts/casper-premount/$stub"
+    chmod 0755 "/scripts/casper-premount/$stub"
+done
+# live-premount deliberately has no ORDER: a hook directory without one belongs to a
+# release that has no such stage, and must be left alone rather than given one.
+rm -f /scripts/live-premount/ORDER
+
+# As initramfs-tools' init sources it, early, long before the premount stage.
+# shellcheck disable=SC1091  # it exists only inside the archive.
+. /conf/conf.d/oubliette
+
+[ "$(sed -n 1p /scripts/casper-premount/ORDER)" = '/scripts/casper-premount/05oubliette "$@"' ] ||
+    fail "the hook is not first in ORDER:
+$(cat /scripts/casper-premount/ORDER)"
+[ "$(sed -n 2p /scripts/casper-premount/ORDER)" = '[ -e /conf/param.conf ] && . /conf/param.conf' ] ||
+    fail "the param.conf line initramfs-tools writes after every entry is missing"
+ok "the hook is prepended to ORDER, with the param.conf line after it"
+
+grep -q '20iso_scan' /scripts/casper-premount/ORDER ||
+    fail "rewriting ORDER dropped casper's own iso_scan entry"
+grep -q '30driver_updates' /scripts/casper-premount/ORDER ||
+    fail "rewriting ORDER dropped casper's own driver_updates entry"
+[ "$(wc -l < /scripts/casper-premount/ORDER | tr -d ' ')" = "6" ] ||
+    fail "ORDER should have six lines after the rewrite, has $(wc -l < /scripts/casper-premount/ORDER)"
+ok "the entries the release already had survive, in their original order"
+
+[ ! -e /scripts/live-premount/ORDER ] ||
+    fail "a hook directory with no ORDER was given one"
+ok "a hook directory with no ORDER is left alone"
+
+cp /scripts/casper-premount/ORDER /tmp/order-once
+# shellcheck disable=SC1091
+. /conf/conf.d/oubliette
+cmp -s /tmp/order-once /scripts/casper-premount/ORDER ||
+    fail "sourcing /conf/conf.d/oubliette twice changed ORDER a second time"
+ok "sourcing it again is a no-op"
+
+# And the part that matters: run_scripts() sources ORDER, so this is what boot does.
+#
+# Without errexit, as initramfs-tools' init runs: every ORDER entry is followed by
+# `[ -e /conf/param.conf ] && . /conf/param.conf`, which is false whenever no boot
+# script has written parameters -- so the last line of a freshly generated ORDER
+# returns 1, and sourcing it under `set -e` would abort. That is not a fault in ORDER;
+# it is why init does not use errexit.
+rm -f /tmp/ran
+set +e
+# shellcheck disable=SC1091
+. /scripts/casper-premount/ORDER
+set -e
+[ "$(sed -n 1p /tmp/ran)" = "05oubliette" ] ||
+    fail "sourcing ORDER did not run the hook first:
+$(cat /tmp/ran 2> /dev/null || echo '(nothing ran)')"
+[ "$(wc -l < /tmp/ran | tr -d ' ')" = "3" ] ||
+    fail "sourcing ORDER ran $(wc -l < /tmp/ran) scripts, expected 3"
+ok "sourcing ORDER the way run_scripts does runs the hook, first, and the rest after"
+
+cp /tmp/real-hook "$HOOK"
+chmod 0755 "$HOOK"
+rm -f /scripts/casper-premount/20iso_scan /scripts/casper-premount/30driver_updates
+
+# --- the hook's plumbing, with the helper stubbed out ------------------------------
+#
+# This tier needs no device-mapper, so it runs everywhere, and it is where the bug this
+# feature shipped with would have been caught: the hooks used to invoke the helper with
+# no stdin at all, so it read end-of-file, took that for an empty passphrase, and
+# reported that persistence could not be unlocked while nothing was wrong with the
+# vault. What has to be checked is that the passphrase a person types arrives on the
+# helper's stdin, intact, and nowhere else -- never in argv, which is world-readable
+# through /proc.
+
+cp "$HELPER" /tmp/real-helper
+cat > "$HELPER" << 'STUB'
+#!/bin/sh
+# Stands in for oubliette-unlock: records its arguments and what arrived on stdin, and
+# exits with whatever /tmp/stub-status says, so the retry loop can be driven.
+printf '%s\n' "$*" >> /tmp/stub-argv
+cat >> /tmp/stub-stdin
+printf '\n' >> /tmp/stub-stdin
+exit "$(cat /tmp/stub-status)"
+STUB
+chmod 0755 "$HELPER"
+
+reset_stub() {
+    echo "$1" > /tmp/stub-status
+    : > /tmp/stub-argv
+    : > /tmp/stub-stdin
+}
+
+# Nothing asked for persistence. The hook must not prompt, must not call the helper, and
+# must not fail: one file is the hook for casper and for live-boot, and on a plain live
+# boot it has no business doing anything at all.
+echo "BOOT_IMAGE=/casper/vmlinuz boot=casper quiet" > /etc/fake-cmdline
+reset_stub 0
+run_hook < /dev/null
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status on a non-persistent boot"
+[ "$(prompts)" = "0" ] || fail "the hook prompted on a boot that asked for no persistence"
+[ ! -s /tmp/stub-argv ] || fail "the hook called the helper on a non-persistent boot"
+ok "a boot that asks for no persistence is left alone"
+
+# live-boot spells the parameter `persistence`; casper spells it `persistent`. The same
+# file is installed as a hook for both, so both have to be recognized.
+for spelling in persistent persistence; do
+    echo "BOOT_IMAGE=/casper/vmlinuz boot=casper $spelling quiet" > /etc/fake-cmdline
+    reset_stub 0
+    printf 'a passphrase\n' > /tmp/typed
+    run_hook < /tmp/typed
+    [ -s /tmp/stub-argv ] || fail "the hook ignored a boot that asked for '$spelling'"
+done
+ok "both spellings of the parameter are recognized"
+
+# The passphrase itself. Deliberately awkward: spaces, a dollar sign and quotes, so
+# that word splitting or an unquoted expansion anywhere along the way shows up here.
+# shellcheck disable=SC2016  # the dollar sign is literal on purpose.
+AWKWARD='a pass phrase with $dollar and "quotes"'
+echo "BOOT_IMAGE=/casper/vmlinuz boot=casper persistent quiet" > /etc/fake-cmdline
+reset_stub 0
+printf '%s\n' "$AWKWARD" > /tmp/typed
+run_hook < /tmp/typed
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status although the unlock succeeded"
+[ "$(prompts)" = "1" ] || fail "a successful unlock drew $(prompts) prompts, expected 1"
+[ "$(wc -l < /tmp/stub-argv | tr -d ' ')" = "1" ] ||
+    fail "a successful unlock called the helper $(wc -l < /tmp/stub-argv) times, expected 1"
+got=$(sed -n 1p /tmp/stub-stdin)
+[ "$got" = "$AWKWARD" ] ||
+    fail "the helper was handed [$got] on stdin, but [$AWKWARD] was typed"
+ok "the passphrase reaches the helper on stdin, byte for byte"
+
+argv=$(sed -n 1p /tmp/stub-argv)
+case "$argv" in
+*"--config $CONF"*) ;;
+*) fail "the helper was not told which configuration to use: [$argv]" ;;
+esac
+case "$argv" in
+*--open*) ;;
+*) fail "the helper was not asked to open anything: [$argv]" ;;
+esac
+case "$argv" in
+*"--mapper $MAPPER"*) ;;
+*) fail "the helper was not told the mapper name from boot.conf: [$argv]" ;;
+esac
+case "$argv" in
+*"$AWKWARD"*)
+    fail "the passphrase appeared in the helper's arguments, which are world-readable \
+through /proc: [$argv]"
+    ;;
+*) ;;
+esac
+ok "the helper is invoked with the configuration, the mapper and no passphrase in argv"
+
+# A helper that refuses: three attempts, then the boot continues without persistence.
+reset_stub 1
+printf 'one\ntwo\nthree\nfour\n' > /tmp/three
+run_hook < /tmp/three
+[ "$hook_status" = "0" ] ||
+    fail "the hook exited $hook_status after three refusals. A premount hook that exits \
+non-zero takes the boot with it, and failing to unlock persistence must cost the \
+session's persistence, not the session."
+[ "$(prompts)" = "3" ] || fail "three refusals drew $(prompts) prompts, expected 3"
+[ "$(wc -l < /tmp/stub-argv | tr -d ' ')" = "3" ] ||
+    fail "three refusals called the helper $(wc -l < /tmp/stub-argv) times, expected 3"
+[ "$(sed -n 1p /tmp/stub-stdin)" = "one" ] || fail "the first attempt sent the wrong line"
+[ "$(sed -n 3p /tmp/stub-stdin)" = "three" ] || fail "the third attempt sent the wrong line"
+ok "a refused passphrase is retried three times, each with the next line typed"
+
+# And a helper that is missing entirely must not take the boot down either.
+mv "$HELPER" /tmp/stub-helper
+run_hook < /dev/null
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status with no helper installed"
+ok "a missing helper costs persistence, not the boot"
+
+cp /tmp/real-helper "$HELPER"
+chmod 0755 "$HELPER"
+
+# --- the real helper, against the real vault ---------------------------------------
+#
+# No device-mapper needed: --print-role recovers the header from the vault and
+# validates the passphrase against it without mapping anything.
+
+[ "$(role_of "$WORK_PASS")" = "normal" ] ||
+    fail "the work passphrase does not report 'normal' through the unpacked helper"
+[ "$(role_of "$COVER_PASS")" = "decoy" ] ||
+    fail "the cover passphrase does not report 'decoy' through the unpacked helper"
+[ "$(role_of "$PANIC_PASS")" = "duress" ] ||
+    fail "the panic passphrase does not report 'duress' through the unpacked helper"
+[ -z "$(role_of 'definitely-not-a-passphrase')" ] ||
+    fail "a wrong passphrase reported a role"
+ok "the helper from the archive opens every role of the stick it was installed for"
+
+# --- the real unlock, where device-mapper exists -----------------------------------
+#
+# `cryptsetup open` needs device-mapper, which a container usually does not have, and
+# /proc/devices is where it says so. The project's other end-to-end tests avoid mapping
+# for the same reason. Which tier ran is printed rather than left implicit, so a skipped
+# check never reads like a passed one.
+
+if ! grep -qw device-mapper /proc/devices; then
+    echo "  -- no device-mapper in /proc/devices, so the mapping checks are skipped"
+    echo "  ($checks in-sandbox checks passed)"
+    exit 0
+fi
+echo "  -- device-mapper is available, so the mapping checks run too"
+
+echo "BOOT_IMAGE=/casper/vmlinuz boot=casper persistent quiet" > /etc/fake-cmdline
+printf '%s\n' "$WORK_PASS" > /tmp/right
+run_hook < /tmp/right
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status with the right passphrase:
+$(cat /tmp/err)"
+[ -b "/dev/mapper/$MAPPER" ] ||
+    fail "/dev/mapper/$MAPPER is not a block device after a correct passphrase:
+$(cat /tmp/err)"
+ok "the right passphrase opens the container at /dev/mapper/$MAPPER"
+
+# casper finds the overlay through /dev/disk/by-label/writable and accepts any block
+# device it finds there, which is why no part of casper needs patching. The label has to
+# be right for that to work.
+label=$(blkid -s LABEL -o value "/dev/mapper/$MAPPER" 2> /dev/null || true)
+[ "$label" = "writable" ] ||
+    fail "the unlocked filesystem is labeled '$label', but casper's find_cow_device \
+looks for /dev/disk/by-label/writable"
+ok "the unlocked filesystem carries the label casper looks for"
+
+# Already open: the hook must notice and return without asking for anything.
+run_hook < /tmp/three
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status when the mapper already existed"
+[ "$(prompts)" = "0" ] ||
+    fail "the hook prompted again although /dev/mapper/$MAPPER was already open"
+ok "an already-open container is left alone, with no second prompt"
+
+cryptsetup close "$MAPPER" || fail "could not close $MAPPER"
+
+# Duress, at the boot prompt. --open applies the policy itself, before it opens
+# anything, so that nothing in this readable hook behaves differently for a duress
+# passphrase -- which is the point, because anything that did would advertise the
+# feature to whoever reads the stick.
+printf '%s\n' "$PANIC_PASS" > /tmp/panic
+run_hook < /tmp/panic
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status for a duress passphrase:
+$(cat /tmp/err)"
+[ -b "/dev/mapper/$MAPPER" ] ||
+    fail "the duress passphrase did not open a container. It has to look exactly like \
+an ordinary unlock, or entering it under duress announces what it is."
+ok "the duress passphrase unlocks like any other, at the boot prompt"
+
+[ -z "$(role_of "$WORK_PASS")" ] ||
+    fail "the real passphrase still opens a slot after a duress unlock at the prompt"
+[ -z "$(role_of "$COVER_PASS")" ] ||
+    fail "the decoy passphrase still opens a slot after a duress unlock at the prompt"
+ok "the other passphrases open nothing afterwards"
+
+[ "$(role_of "$PANIC_PASS")" = "duress" ] ||
+    fail "the duress passphrase stopped working, so repeating it would look abnormal"
+ok "the duress passphrase still works, so repeating it looks unremarkable"
+
+cryptsetup close "$MAPPER" 2> /dev/null || true
+
+echo "  ($checks in-sandbox checks passed)"

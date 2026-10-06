@@ -288,6 +288,41 @@ would reveal how persistence is divided.
 Publishing `vault_slots` is deliberate: it states capacity, which a 16 MiB region of
 random bytes already implies, and says nothing about occupancy.
 
+## Getting the unlock into someone else's initramfs
+
+A container's LUKS2 header is in the vault, not on the medium, so `rd.luks.uuid=` has
+nothing to find and no distribution's own initramfs can unlock one. Something has to
+recover the header first, which raises the question of how a binary gets *into* an
+initramfs built by a distribution we are not running.
+
+Three approaches were rejected before the fourth. Rebuilding the initramfs means
+running the distribution's tooling, which means running the distribution. Injecting
+into the ISO means rewriting an ISO9660 directory record to point at an appended region
+— exactly the machinery this project set out to avoid. Patching GRUB means shipping a
+bootloader binary nobody can reproduce.
+
+The fourth is already a supported kernel feature. `initrd` in GRUB takes more than one
+file, and the kernel unpacks each concatenated cpio archive in turn, with a later
+entry at the same path replacing an earlier one. That is how every distribution ships
+CPU microcode. So the menu loads the distribution's initrd and then a 523 KiB archive
+of ours from the ESP (measured; almost all of it the statically linked helper), and the image on the payload partition is never touched — it
+stays a byte-for-byte copy of what its publisher signed, which is also what lets
+`hashsum` verify it on the stick.
+
+What goes in the archive, and the four details that cost a boot if got wrong, are in
+[BOOT-CHAIN.md](BOOT-CHAIN.md#what-the-archive-actually-contains). Two consequences
+belong here, because they are design decisions rather than mechanism:
+
+- **The archive is written by a deterministic cpio writer of our own**, not by GNU
+  cpio. GNU cpio stamps each entry with the source file's mtime and the inode numbers
+  the filesystem handed out, so two runs over the same tree differ — and the rest of
+  this project is reproducible and measured to be.
+- **A persistence entry refuses to boot when the archive is absent.** The friendlier
+  behavior would be to boot anyway, and it is the wrong one: `dmsquash-live` swallows a
+  failed overlay mount with `|| :` and falls back to an overlay in RAM, and
+  `rd.live.overlay.nouserconfirmprompt=1` means it does not even ask. The session then
+  looks exactly like working persistence until the next boot throws the work away.
+
 ## Everything privileged goes through one trait
 
 `oubliette_sys::Runner` has two implementations: `Live` executes, `DryRun` records. That buys

@@ -46,7 +46,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cryptsetup-bin dosfstools exfatprogs exfat-fuse gdisk parted xorriso \
-            grub-common grub2-common grub-efi-amd64-bin mtools \
+            grub-common grub2-common grub-efi-amd64-bin mtools cpio \
             qemu-system-x86 ovmf
       - name: how exFAT will be mounted
         # exfatprogs supplies mkfs and fsck; neither mounts anything. The hosted
@@ -91,6 +91,13 @@ jobs:
           ls -l target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock
       - name: the whole duress chain, through the static helper
         run: sudo -E env "PATH=$PATH" ./tests/duress_e2e.sh
+      - name: the initramfs archive, through GNU cpio and the real hooks
+        # Hands the archive to a third implementation of the cpio format, then unpacks
+        # it into a chroot and runs the casper hook there with the absolute paths it
+        # will have at boot. The hook's own `cryptsetup open` needs device-mapper and
+        # the script says in its output whether the runner had it; everything up to the
+        # mapping runs either way.
+        run: sudo -E env "PATH=$PATH" ./tests/initramfs_archive.sh
       - name: copy images onto a stick and read them back
         # The command-line path's last mile, and the one part of it that mounts
         # anything. The runners have no exFAT kernel module -- which is what the
