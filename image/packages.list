@@ -86,6 +86,10 @@ gdisk
 parted
 dosfstools
 exfatprogs
+# mkfs.ext4, for the filesystem inside each persistence container. Debian marks
+# e2fsprogs Priority: required so the base system has it anyway, but it is named here
+# because provisioning fails without it and this list is where that is recorded.
+e2fsprogs
 mtools
 # GRUB is built from these modules onto the target stick by `grub-mkimage`. Nothing
 # prebuilt is copied: the bootloader the user ends up with is compiled during the

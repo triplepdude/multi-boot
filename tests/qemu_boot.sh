@@ -40,10 +40,17 @@ require() {
 }
 
 [ "$(id -u)" = "0" ] || require "not root"
-for t in qemu-system-x86_64 losetup sgdisk mkfs.vfat mkfs.exfat cryptsetup blkid \
+for t in qemu-system-x86_64 losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 cryptsetup blkid \
     grub-mkimage mcopy mmd xorriso partprobe; do
     command -v "$t" >/dev/null 2>&1 || require "$t is not installed"
 done
+
+# Provisioning creates a filesystem inside every container, which can only be written
+# through the device-mapper mapping. A container usually has no device-mapper, so this
+# is a skip like the others rather than a failure.
+if ! grep -qw device-mapper /proc/devices 2> /dev/null; then
+    require "no device-mapper in /proc/devices (try: modprobe dm_mod)"
+fi
 [ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
 [ -r "$OVMF_VARS" ] || require "$OVMF_VARS is not readable (install ovmf)"
 [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"

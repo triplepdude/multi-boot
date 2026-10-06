@@ -41,9 +41,16 @@ require() {
 }
 
 [ "$(id -u)" = "0" ] || require "not root"
-for t in losetup sgdisk mkfs.vfat mkfs.exfat blkid partprobe xorriso; do
+for t in losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 cryptsetup blkid partprobe xorriso; do
     command -v "$t" >/dev/null 2>&1 || require "$t is not installed"
 done
+
+# Provisioning creates a filesystem inside every container, which can only be written
+# through the device-mapper mapping. A container usually has no device-mapper, so this
+# is a skip like the others rather than a failure.
+if ! grep -qw device-mapper /proc/devices 2> /dev/null; then
+    require "no device-mapper in /proc/devices (try: modprobe dm_mod)"
+fi
 [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
 
 # A binary older than its sources fails deep and describes the symptom rather than the
