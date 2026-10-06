@@ -190,6 +190,14 @@ fn secrets() -> Vec<provision::ContainerSecret> {
 
 fn provision_stick(loop_dev: &LoopDevice, r: &Recipe, tag: &str) -> provision::Provisioned {
     let scratch = scratch::Scratch::namespaced(tag).expect("scratch");
+    // A stand-in for the statically linked unlock helper. Provisioning refuses without
+    // one, because a stick whose persistence entries cannot unlock anything is not a
+    // stick anyone should be handed. Enough of an ELF file to satisfy the check in
+    // oubliette_boot::initramfs; nothing here executes it, and what these tests are
+    // about is the medium -- the partition table, the containers, the vault and the ESP.
+    let helper = scratch
+        .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+        .expect("fake helper");
     let mut log = Vec::new();
     let out = {
         let mut say = |s: &str| log.push(s.to_string());
@@ -205,6 +213,7 @@ fn provision_stick(loop_dev: &LoopDevice, r: &Recipe, tag: &str) -> provision::P
             scratch: &scratch,
             progress: &mut say,
             fill_persistence: true,
+            unlock_helper: Some(helper.path().to_path_buf()),
         };
         let mut sys = Sys::new(Live);
         // Partition nodes have to exist before mkfs; provisioning creates the table
@@ -216,6 +225,7 @@ fn provision_stick(loop_dev: &LoopDevice, r: &Recipe, tag: &str) -> provision::P
             Err(e) => panic!("provisioning failed: {e}\nlog:\n{}", log.join("\n")),
         }
     };
+    drop(helper);
     loop_dev.rescan();
     out
 }
@@ -420,6 +430,41 @@ fn provisioning_installs_a_bootable_esp() {
     assert!(
         cfg_text.contains(&format!("--set=payload {}", provisioned.payload_uuid)),
         "the menu must search for the payload UUID provisioning reported:\n{cfg_text}"
+    );
+
+    // The initramfs archive that carries the unlock helper has to be on the ESP, at
+    // exactly the path the generated menu names in its initrd line. If it is not, every
+    // persistence entry refuses to boot -- deliberately, because dmsquash-live swallows
+    // a failed overlay mount and the session then looks like working persistence until
+    // the next boot throws the work away.
+    let archive_path = oubliette_boot::initramfs::ARCHIVE_ESP_PATH;
+    assert!(
+        cfg_text.contains(&format!("($esp){archive_path}")),
+        "the menu does not append the unlock archive to any initrd:\n{cfg_text}"
+    );
+    let img = Command::new("mtype")
+        .env("MTOOLS_SKIP_CHECK", "1")
+        .args(["-i", esp.to_str().expect("utf-8")])
+        .arg(format!("::{archive_path}"))
+        .output()
+        .expect("run mtype");
+    assert!(
+        img.status.success(),
+        "no {archive_path} on the ESP, so the persistence entries cannot unlock anything"
+    );
+    // `070701` is the newc magic the kernel's initramfs unpacker looks for, and the
+    // helper's path has to appear as a filename inside it.
+    assert_eq!(
+        &img.stdout[..6],
+        b"070701",
+        "{archive_path} is not a newc cpio archive"
+    );
+    let bytes = img.stdout.clone();
+    let needle = oubliette_boot::initramfs::HELPER_PATH.as_bytes();
+    assert!(
+        bytes.windows(needle.len()).any(|w| w == needle),
+        "{archive_path} does not contain {}",
+        oubliette_boot::initramfs::HELPER_PATH
     );
 
     if have("grub-script-check") {

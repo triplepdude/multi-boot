@@ -333,6 +333,24 @@ fn run(
         ));
     }
 
+    // The unlock helper, resolved here rather than left to the boot-chain step.
+    //
+    // It is needed at the very end of provisioning, long after the disk has been
+    // repartitioned, and without it the boot chain refuses to write persistence
+    // entries at all. Finding out then would mean a wiped disk and no stick to show
+    // for it, so it is resolved while nothing has been written -- the one thing a
+    // person cannot undo is the wipe.
+    let unlock_helper = oubliette_cli::boot::find_unlock_helper().ok_or_else(|| {
+        format!(
+            "the oubliette-unlock helper is missing from this installer image, and              encrypted persistence cannot boot without it. It is expected at {}.              Nothing was written to the disk.",
+            oubliette_cli::boot::HELPER_SEARCH
+                .first()
+                .copied()
+                .unwrap_or("/usr/lib/oubliette/oubliette-unlock")
+        )
+    })?;
+    job.say(format!("unlock helper: {}", unlock_helper.display()));
+
     if recipe.vault_salt.is_none() {
         // Minted here rather than left to provisioning so it is recorded in the log
         // before anything destructive happens. It is public, but it is also required
@@ -362,6 +380,7 @@ fn run(
             scratch: &scratch,
             progress: &mut say,
             fill_persistence: true,
+            unlock_helper: Some(unlock_helper),
         };
         oubliette_cli::provision::run(&mut sys, &recipe, &mut opts)
             .map_err(|e| format!("provisioning failed: {e}"))?

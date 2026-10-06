@@ -11,6 +11,7 @@
 #   3. GRUB locates the payload partition by UUID      -> no "not found" for the image
 #   4. GRUB loopback-mounts the unmodified ISO         -> ...
 #   5. GRUB sources the image's own loopback.cfg       -> the ISO's OWN entry appears
+#   6. $esp still names the ESP after $root is repointed -> the unlock archive is found
 #
 # Step 5 is the one worth having. The entry title comes from inside the ISO, so seeing
 # it proves the loopback hand-off worked -- and that hand-off is the whole mechanism
@@ -25,6 +26,7 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUBLIETTE="${OUBLIETTE:-$ROOT/target/debug/oubliette}"
+UNLOCK="${UNLOCK:-$ROOT/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 
@@ -45,6 +47,9 @@ done
 [ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
 [ -r "$OVMF_VARS" ] || require "$OVMF_VARS is not readable (install ovmf)"
 [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
+# Passed explicitly below rather than left to be found relative to the working
+# directory, because the boot chain now refuses to write persistence entries without it.
+[ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl)"
 
 WORK=$(mktemp -d)
 LOOP=""
@@ -123,7 +128,8 @@ ok "cataloged the image as casper with its own loopback.cfg"
 truncate -s $((1024 * MIB)) "$WORK/stick.img"
 LOOP=$(losetup -fP --show "$WORK/stick.img")
 "$OUBLIETTE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \
-    --passphrase-file "$WORK/pw.txt" > "$WORK/provision.log" 2>&1 ||
+    --passphrase-file "$WORK/pw.txt" --unlock-helper "$UNLOCK" \
+    > "$WORK/provision.log" 2>&1 ||
     { cat "$WORK/provision.log" >&2; fail "provisioning failed"; }
 ok "provisioned the stick"
 
@@ -143,9 +149,40 @@ MTOOLS_SKIP_CHECK=1 mmd -i "${LOOP}p2" ::/isos 2>/dev/null || true
 MTOOLS_SKIP_CHECK=1 mcopy -o -i "${LOOP}p2" "$WORK/test.iso" ::/isos/test.iso 2>/dev/null ||
     fail "could not copy the image onto the payload"
 "$OUBLIETTE" boot-install --recipe "$WORK/recipe.toml" --device "$LOOP" \
-    > "$WORK/bootinstall.log" 2>&1 ||
+    --unlock-helper "$UNLOCK" > "$WORK/bootinstall.log" 2>&1 ||
     { cat "$WORK/bootinstall.log" >&2; fail "boot-install failed"; }
 ok "placed the image and reinstalled the boot chain"
+
+# Step 6. The persistence entries load the unlock archive from `($esp)`, a variable the
+# generated config sets from $root at parse time because that is the only moment $root
+# names the partition grub.cfg was read from -- a few lines later it is repointed at the
+# payload, and `initrd` resolves a bare path against whatever $root is then. Whether
+# that capture actually works is a question about real GRUB, not about the generator:
+# `configfile` was already found to reset $prefix in its new environment context, which
+# is the same class of surprise.
+#
+# Checked by appending a probe to the installed config rather than by selecting a
+# persistence entry from the menu, which would mean driving GRUB's cursor over a serial
+# line and depending on how many entries precede it. The probe runs at parse time, in
+# exactly the state the persistence entries see: after `set esp=$root`, and after $root
+# has been repointed. `set esp` itself is the generator's own line, unmodified.
+MTOOLS_SKIP_CHECK=1 mtype -i "${LOOP}p1" ::/EFI/oubliette/grub.cfg > "$WORK/grub.cfg" \
+    2>/dev/null || fail "could not read grub.cfg back off the ESP"
+# shellcheck disable=SC2016  # matching the literal text GRUB will read.
+grep -q '^set esp=\$root' "$WORK/grub.cfg" ||
+    fail "the generated config does not capture the ESP into \$esp"
+cat >> "$WORK/grub.cfg" <<'PROBE'
+
+# Appended by tests/qemu_boot.sh. Not part of the generated config.
+echo "OUBLIETTE-ESP-IS [$esp] ROOT-IS [$root]"
+if [ -f ($esp)/EFI/oubliette/oubliette.img ]; then
+    echo "OUBLIETTE-ARCHIVE-FOUND"
+else
+    echo "OUBLIETTE-ARCHIVE-NOT-FOUND"
+fi
+PROBE
+MTOOLS_SKIP_CHECK=1 mcopy -o -i "${LOOP}p1" "$WORK/grub.cfg" ::/EFI/oubliette/grub.cfg \
+    2>/dev/null || fail "could not write the probe back to the ESP"
 
 losetup -d "$LOOP"
 LOOP=""
@@ -181,6 +218,11 @@ ok "GRUB located the payload partition by filesystem UUID and found the image"
 grep -q "OUBLIETTE-LOOPBACK-REACHED" "$WORK/console.txt" ||
     fail "the ISO's own loopback.cfg was never sourced: the loopback hand-off failed"
 ok "GRUB loopback-mounted the unmodified ISO and sourced its own loopback.cfg"
+
+grep -q "OUBLIETTE-ARCHIVE-FOUND" "$WORK/console.txt" ||
+    fail "GRUB could not find the unlock archive at (\$esp)/EFI/oubliette/oubliette.img, so every encrypted-persistence entry would refuse to boot. What the firmware saw:
+$(grep -o 'OUBLIETTE-ESP-IS .\{0,40\}' "$WORK/console.txt" | head -1)"
+ok "\$esp still names the ESP after \$root is repointed, and the unlock archive is there"
 
 if grep -q "error:" "$WORK/console.txt"; then
     echo "note: the console contains an error line:" >&2

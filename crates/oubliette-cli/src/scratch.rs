@@ -136,6 +136,28 @@ impl Scratch {
             len: expected_len,
         }
     }
+
+    /// A directory no other caller shares, for a test that needs a real file on disk.
+    ///
+    /// `cargo test` runs its cases in parallel threads of one process, and a
+    /// [`TransientFile`] scrubs and unlinks its path on drop. Two tests that build a
+    /// `Scratch` at the same directory therefore write the same filename, and whichever
+    /// finishes first deletes the other's file mid-run. That is not hypothetical: six
+    /// tests sharing one directory is how it was found, and the symptom was a
+    /// `No such file or directory` from a path the test had just written.
+    ///
+    /// The process id is in the name as well as the counter, because two `cargo test`
+    /// binaries run at once -- which is the normal case for a workspace -- are separate
+    /// processes and their counters both start at zero.
+    #[cfg(test)]
+    pub fn unique_for_test(label: &str) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("oubliette-{label}-{}-{n}", std::process::id()));
+        Self::at(dir, false)
+    }
 }
 
 /// Reduce an arbitrary tag to a single safe path component.

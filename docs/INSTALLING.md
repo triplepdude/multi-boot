@@ -324,7 +324,8 @@ sudo $O unlock --device /dev/sdX
 ## Booting the finished stick
 
 Same as above: firmware boot menu, Secure Boot off. The generated menu lists each
-image, and an entry for unlocking persistence.
+image, an entry per image for unlocking its encrypted persistence, and an entry that
+verifies every image on the stick.
 
 Which images boot and by what mechanism is in [BOOT-CHAIN.md](BOOT-CHAIN.md). In
 short, four initramfs families work without any modification to the image:
@@ -338,6 +339,33 @@ short, four initramfs families work without any modification to the image:
 
 An image from outside those is still copied onto the stick and still listed, but
 labeled as unrecognized rather than guessed at.
+
+### Unlocking persistence at boot
+
+Pick an operating system's **(encrypted persistence)** entry and the boot stops to ask
+for a passphrase before the system starts. Type the one for the container you want;
+three tries, then the boot carries on *without* persistence rather than failing.
+
+The container's LUKS2 header is not on the stick — that is what the vault is for — so
+no distribution's own initramfs can find it. The menu therefore loads a small second
+initrd from the ESP alongside the distribution's, which the kernel concatenates exactly
+as it does CPU microcode, and which carries the unlock helper and a hook for each
+initramfs family. The ISO itself is never touched or modified.
+
+Two things worth knowing:
+
+- **Getting it wrong costs the session's persistence, not the session.** Three wrong
+  passphrases and the system boots as a plain live session. Nothing is destroyed and
+  nothing is revealed; you can reboot and try again.
+- **A persistence entry refuses to boot if that second initrd is missing from the
+  stick.** This is deliberate and it is the less friendly of two options: a live system
+  that cannot find its overlay quietly falls back to one in RAM, which looks exactly
+  like working persistence until the next boot throws the work away. Refusing says so
+  while there is still time to do something about it. If you see that message, the
+  stick was written by a build without the unlock helper; write it again.
+
+The duress passphrase works at this prompt exactly as it does anywhere else, and looks
+exactly like any other unlock. [DURESS.md](DURESS.md) is the whole of it.
 
 ### Checking the images on a finished stick
 
@@ -366,6 +394,7 @@ verified.
 ```sh
 cargo test --workspace                                  # the whole suite
 sudo ./tests/duress_e2e.sh                              # the duress chain, real device
+sudo ./tests/initramfs_archive.sh                       # the boot-time unlock, in a chroot
 sudo ./tests/payload_e2e.sh                             # copy images on, read them back
 sudo ./tests/qemu_boot.sh                               # boots a stick under UEFI firmware
 sudo ./tests/image_boot.sh                              # boots the installer image
