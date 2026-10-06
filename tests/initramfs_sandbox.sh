@@ -173,8 +173,14 @@ fi
 # the end, leaving a mapping over a loop device whose backing file the parent then
 # deleted -- and the next run saw that stale mapper, returned without unlocking the new
 # stick, and failed somewhere unrelated. The trap closes it on every exit path.
+#
+# Only one this script opened, though. $MAPPER is the production name from boot.conf,
+# so an unconditional close would tear down a container the operator happens to have
+# unlocked under that name on the machine running the tests -- which is their data,
+# not ours to unmap. WE_OPENED_MAPPER is set only after a hook here actually opens it.
+WE_OPENED_MAPPER=no
 close_mapper() {
-    if [ -n "${MAPPER:-}" ] && [ -e "/dev/mapper/$MAPPER" ]; then
+    if [ "$WE_OPENED_MAPPER" = "yes" ] && [ -e "/dev/mapper/${MAPPER:-}" ]; then
         umount /tmp/furnished 2> /dev/null || true
         cryptsetup close "$MAPPER" 2> /dev/null || true
     fi
@@ -411,10 +417,13 @@ ok "the helper from the archive opens every role of the stick it was installed f
 #
 # `cryptsetup open` needs device-mapper, which a container usually cannot do. Tested by
 # opening /dev/mapper/control rather than by grepping /proc/devices, for the reasons in
-# tests/lib-device-mapper.sh: the two disagree in both directions. Which tier ran is
-# printed rather than left implicit, so a skipped check never reads like a passed one.
+# tests/lib-device-mapper.sh: the two disagree in both directions. Read-only and guarded
+# by `-c`, also for the reason given there -- the read-write form creates the node it is
+# testing for. This file cannot source that library: it runs inside a chroot that holds
+# only what the archive unpacked. Which tier ran is printed rather than left implicit,
+# so a skipped check never reads like a passed one.
 
-if ! (exec 3<> /dev/mapper/control) 2> /dev/null; then
+if ! { [ -c /dev/mapper/control ] && (exec 3< /dev/mapper/control) 2> /dev/null; }; then
     echo "  -- /dev/mapper/control cannot be opened, so the mapping checks are skipped"
     echo "  ($checks in-sandbox checks passed)"
     exit 0
@@ -429,6 +438,7 @@ $(cat /tmp/err)"
 [ -b "/dev/mapper/$MAPPER" ] ||
     fail "/dev/mapper/$MAPPER is not a block device after a correct passphrase:
 $(cat /tmp/err)"
+WE_OPENED_MAPPER=yes
 ok "the right passphrase opens the container at /dev/mapper/$MAPPER"
 
 # casper finds the overlay through /dev/disk/by-label/writable and accepts any block

@@ -609,14 +609,26 @@ pub fn run<R: Runner>(
 /// development container, where the node exists, `/proc/devices` is silent, and the
 /// open fails with `ENODEV`.
 fn check_device_mapper() -> Result<(), ProvisionError> {
-    // Read-write, which is how libdevmapper opens it, and the mode the autoload hinges
-    // on. No `create`: a missing node must stay missing rather than become a regular
-    // file that the next run would happily open.
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(DM_CONTROL)
-    {
+    // A character device, specifically. Opening a path that happens to exist is not the
+    // question: a regular file at /dev/mapper/control opens perfectly and means
+    // device-mapper is broken, not present. An earlier version of the shell probe in
+    // tests/lib-device-mapper.sh created exactly such a file, so this is a shape a real
+    // machine can be in.
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::metadata(DM_CONTROL) {
+        Ok(m) if m.file_type().is_char_device() => {}
+        Ok(_) => {
+            return Err(ProvisionError::NoDeviceMapper(format!(
+                "{DM_CONTROL} exists but is not a character device"
+            )));
+        }
+        Err(e) => return Err(ProvisionError::NoDeviceMapper(e.to_string())),
+    }
+
+    // Then open it, which is what faults the module in on a host where nothing has
+    // needed device-mapper yet. No `create`: a missing node must stay missing rather
+    // than become a regular file that the next run would happily open.
+    match std::fs::OpenOptions::new().read(true).open(DM_CONTROL) {
         Ok(_) => Ok(()),
         Err(e) => Err(ProvisionError::NoDeviceMapper(e.to_string())),
     }
@@ -627,14 +639,21 @@ const DM_CONTROL: &str = "/dev/mapper/control";
 
 /// Every program provisioning will run, in the order it needs them.
 ///
-/// `udevadm` is absent on purpose: it is invoked best-effort to settle device nodes and
-/// provisioning works without it. So is `curl`, which belongs to the installer's
-/// download path rather than to this one. Everything here is run with `checked`, so a
-/// miss is fatal -- and `mkfs.ext4`, `mount` and `umount` are reached only at the very
-/// end, after the fill, which is why this list exists rather than just the dm check.
+/// `partprobe` and `udevadm` are absent on purpose, and that is not an oversight to
+/// tidy up: `Sys::reread_partition_table` runs both with `let _ = run(...)` rather than
+/// `checked`, and says why -- parted and systemd are not guaranteed to be installed,
+/// and the caller waits for the nodes and reports honestly if they do not appear. So
+/// requiring them would refuse to provision on a host the code is written to cope with.
+/// `curl` is absent because it belongs to the installer's download path, not this one.
+///
+/// Everything that remains is run with `checked`, so a miss is fatal -- and
+/// `mkfs.ext4`, `mount` and `umount` are reached only at the very end, after the fill,
+/// which is why this list exists rather than just the device-mapper check.
+///
+/// [`tests::the_pre_flight_covers_every_program_provisioning_runs`] checks this against
+/// the plan a dry run actually produces, in both directions.
 const REQUIRED_TOOLS: &[&str] = &[
     "sgdisk",
-    "partprobe",
     "mkfs.vfat",
     "mkfs.exfat",
     "mkfs.ext4",
@@ -673,13 +692,20 @@ fn missing_tool(paths: &[PathBuf]) -> Option<&'static str> {
 
 /// A container mapped for furnishing, closed when it goes out of scope.
 ///
-/// The guard exists because the name is machine-global while the mapping is not
-/// transactional. Without it, a Ctrl-C or an OOM kill between the open and the close
-/// leaves the mapping live, and then *every* later run gets as far as the wipe and the
-/// fill before failing with "name is invalid or still in use" -- a second destroyed
-/// disk, reported in terms of an internal mapper name the operator has never seen.
-/// `crate::payload::PayloadMount` already does this for its mount; this is the same
-/// shape for a mapping.
+/// What it does and does not cover, because the difference matters:
+///
+/// - **Covered: an error or a panic between the open and the close.** Any `?` that
+///   returns early, and any unwind, runs this. That is the common case and the reason
+///   the guard is here. `crate::payload::PayloadMount` does the same for its mount.
+/// - **Not covered: a signal.** Rust destructors do not run on SIGINT or SIGKILL, and
+///   nothing in this repository installs a handler, so a Ctrl-C or an OOM kill between
+///   the open and the close still leaks the mapping. Saying otherwise would be worse
+///   than not having the guard, because it would stop someone looking.
+///
+/// What makes that residual leak survivable is [`furnish_mapper_name`], not this: the
+/// name is unique per container, process and run, so a leaked mapping collides with
+/// nothing and the next run is unaffected. `cryptsetup status` on it names the loop
+/// device, and `dmsetup ls` lists it; it costs a stale entry, not a destroyed disk.
 struct FurnishMapping {
     name: String,
     path: PathBuf,
@@ -761,6 +787,13 @@ fn furnish_mapper_name(container: &str) -> String {
                 '_'
             }
         })
+        // Bounded, because the prefix below is already around 30 characters and
+        // device-mapper's DM_NAME_LEN leaves 127 usable. Container names are checked
+        // for emptiness and duplication and nothing else, so a long one would
+        // otherwise fail `cryptsetup open` in the post-wipe window this whole function
+        // exists to keep clear. The name only has to be unique and recognizable, and
+        // the counter below is what makes it unique.
+        .take(64)
         .collect();
     format!("oubliette-furnish-{}-{n}-{safe}", std::process::id())
 }
@@ -1086,17 +1119,134 @@ mod tests {
         std::fs::remove_dir_all(scratch.dir()).ok();
     }
 
+    /// Upstream casper's first-boot migration, replayed over a directory.
+    ///
+    /// Transcribed from `scripts/casper`: if `upper/` is absent it is created and
+    /// everything else at the root is moved into it, except the five names casper
+    /// excludes. See [`oubliette_boot::CASPER_UPPER_DIR`] for the original.
+    fn replay_casper_migration(root: &std::path::Path) {
+        const EXCLUDED: &[&str] = &["lost+found", "upper", "log", "crash"];
+        if !root.join("upper").is_dir() {
+            std::fs::create_dir_all(root.join("upper")).expect("mkdir upper");
+            for entry in std::fs::read_dir(root).expect("read_dir").flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if EXCLUDED.contains(&name.as_str()) || name.starts_with("install-logs-") {
+                    continue;
+                }
+                std::fs::rename(entry.path(), root.join("upper").join(&name))
+                    .expect("the move casper does");
+            }
+        }
+        std::fs::create_dir_all(root.join("work")).expect("mkdir work");
+    }
+
+    #[test]
+    fn a_furnished_container_survives_caspers_first_boot() {
+        // The check for the bug this crate's furnishing was rewritten to fix, and the
+        // one that was missing: the only coverage was the sandbox's device-mapper
+        // tier, which needs root and a mappable kernel, so deleting casper's two
+        // directories from populate_container left `cargo test` entirely green on the
+        // machine most people would run it on.
+        //
+        // populate_container writes plain directories and one file, so it can be
+        // pointed at a scratch directory and the migration replayed over the result.
+        let scratch = crate::scratch::Scratch::unique_for_test("furnish-layout").expect("scratch");
+        let root = scratch.dir().join("container");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        populate_container(&root).expect("populate");
+
+        let needed = [
+            oubliette_boot::OVERLAY_DIR,
+            oubliette_boot::OVERLAY_WORK_DIR,
+            oubliette_boot::CASPER_UPPER_DIR,
+            oubliette_boot::CASPER_WORK_DIR,
+        ];
+        for dir in needed {
+            assert!(
+                root.join(dir.trim_start_matches('/')).is_dir(),
+                "{dir} is missing from a freshly furnished container"
+            );
+        }
+        let conf = std::fs::read_to_string(root.join(oubliette_boot::PERSISTENCE_CONF))
+            .expect("persistence.conf");
+        assert_eq!(conf, oubliette_boot::PERSISTENCE_CONF_BODY);
+
+        // Now the part that matters. casper moves everything at the root into upper/
+        // unless upper/ is already there, and its exclusion list does not cover the
+        // other two families' markers -- so without CASPER_UPPER_DIR this relocates
+        // them and dracut and live-boot find nothing on the next boot.
+        replay_casper_migration(&root);
+
+        for dir in [
+            oubliette_boot::OVERLAY_DIR,
+            oubliette_boot::OVERLAY_WORK_DIR,
+        ] {
+            assert!(
+                root.join(dir.trim_start_matches('/')).is_dir(),
+                "casper's migration moved {dir} into upper/, so dracut would fall back \
+                 to a RAM overlay and say nothing about it"
+            );
+        }
+        assert!(
+            root.join(oubliette_boot::PERSISTENCE_CONF).is_file(),
+            "casper's migration moved persistence.conf into upper/, so live-boot would \
+             close the overlay it just found"
+        );
+
+        std::fs::remove_dir_all(scratch.dir()).ok();
+    }
+
     #[test]
     fn the_pre_flight_covers_every_program_provisioning_runs() {
-        // A list that drifts from the code is worse than no list: it reads like a
-        // guarantee. Every tool named here must be one oubliette-sys actually invokes.
-        let sys_src = include_str!("../../oubliette-sys/src/lib.rs");
+        // Checked against the plan, in both directions.
+        //
+        // The first version of this test asserted only that each entry of
+        // REQUIRED_TOOLS appeared somewhere in oubliette-sys's source. That is the
+        // harmless direction: dropping a tool from the list -- the drift that costs
+        // somebody a disk, because the miss then surfaces after the fill -- left it
+        // green. It also could not tell a `checked` invocation from a best-effort one,
+        // and waved `partprobe` through for exactly that reason.
+        //
+        // A dry run records every command provisioning would issue, so the list can be
+        // compared against the real thing instead of against a substring search.
+        let (lines, _) = dry_run(&recipe(), true);
+        let mut ran: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        ran.sort_unstable();
+        ran.dedup();
+
+        // The two the plan contains that the pre-flight deliberately does not require.
+        // See REQUIRED_TOOLS: both are invoked with `let _ = run(...)`, so provisioning
+        // continues without them.
+        const BEST_EFFORT: &[&str] = &["partprobe", "udevadm"];
+
+        for program in &ran {
+            assert!(
+                REQUIRED_TOOLS.contains(program) || BEST_EFFORT.contains(program),
+                "{program} is in the plan but neither required nor listed as \
+                 best-effort, so a host without it loses its disk before finding out"
+            );
+        }
         for tool in REQUIRED_TOOLS {
             assert!(
-                sys_src.contains(&format!("Invocation::new(\n            \"{tool}\""))
-                    || sys_src.contains(&format!("Invocation::new(\"{tool}\""))
-                    || sys_src.contains(&format!("\"{tool}\",")),
-                "{tool} is in the pre-flight but oubliette-sys never runs it"
+                ran.contains(tool),
+                "{tool} is required up front but provisioning never runs it, so this \
+                 refuses on hosts that would have worked"
+            );
+        }
+
+        // And the best-effort two must stay out of the list. Without this the test
+        // passes when one is added back, because both directions above are satisfied
+        // by a program that is in the plan -- which is how `partprobe` came to be
+        // required, refusing on any host without parted for a command whose failure
+        // provisioning is written to shrug off.
+        for program in BEST_EFFORT {
+            assert!(
+                !REQUIRED_TOOLS.contains(program),
+                "{program} is invoked with `let _ = run(...)`, so requiring it up front \
+                 refuses on hosts that would have worked"
             );
         }
     }

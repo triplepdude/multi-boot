@@ -75,7 +75,11 @@ cleanup() {
     # it holds the loop device below open. Closing it first is what makes the detach
     # that follows actually work -- and what stops the next run of this script finding
     # a stale mapper over a loop device whose backing file has been deleted.
-    if [ -n "${SANDBOX_MAPPER:-}" ]; then
+    # Only a mapping over this test's own loop device. $SANDBOX_MAPPER is the
+    # production name from boot.conf, and closing it blind would tear down a container
+    # the operator has unlocked under that name on the machine running the tests.
+    if [ -n "${SANDBOX_MAPPER:-}" ] && [ -n "$LOOP" ] &&
+        cryptsetup status "$SANDBOX_MAPPER" 2> /dev/null | grep -q "$LOOP"; then
         cryptsetup close "$SANDBOX_MAPPER" 2> /dev/null || true
     fi
     # What else outlives it: the loop devices the helper attached for the container

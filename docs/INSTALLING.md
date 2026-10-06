@@ -262,9 +262,12 @@ it there. Inside a container it usually needs `--privileged`. The check is
 `/dev/mapper/control` being openable — not what `/proc/devices` says, which is wrong in
 both directions.
 
-`provision` verifies every program above and the device-mapper capability *before* it
-writes anything, because several of them are only reached at the very end, after the
-multi-gigabyte random fill. A missing one should cost you a message, not a disk.
+`provision` verifies the device-mapper capability and every program it *requires*
+before it writes anything, because several of them are only reached at the very end,
+after the multi-gigabyte random fill. A missing one should cost you a message, not a
+disk. `partprobe` and `udevadm` are the two exceptions: both are run best-effort to
+settle device nodes, provisioning waits for the nodes either way and says so honestly
+if they never appear, so neither is required and a host without them still works.
 
 `exfatprogs` supplies `mkfs.exfat`; it does not mount anything. If your kernel has no
 exFAT driver, add `exfat-fuse` as well — see [Put the images on it](#put-the-images-on-it).

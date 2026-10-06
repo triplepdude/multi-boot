@@ -262,9 +262,16 @@ detached header are both still to hand.
 **This is why provisioning needs device-mapper.** A filesystem can only be written into
 a LUKS container through the mapping, so "usable encrypted persistence" and
 "provisioning needs device-mapper" are the same statement; there is no version of this
-that avoids it. Provisioning reads `/proc/devices` and refuses *before* writing the
-partition table, because the formatting happens at the very end and finding out then
-would mean a wiped disk and nothing to show for it.
+that avoids it. Provisioning establishes it *before* writing the partition table,
+because the formatting happens at the very end and finding out then would mean a wiped
+disk and nothing to show for it.
+
+It checks by opening `/dev/mapper/control`, not by reading `/proc/devices`. The latter
+is wrong in both directions: silent on an ordinary host where nothing has faulted the
+module in yet, and affirmative inside a container on a device-mapper host, where it is
+global kernel state and the container still cannot map anything. The node is also
+required to be a character device, because a regular file at that path opens perfectly
+and means device-mapper is broken rather than present.
 
 ### What the archive actually contains
 
