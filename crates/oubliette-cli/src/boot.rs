@@ -17,7 +17,7 @@
 //! bootloader, no virtual CD-ROM driver and no initramfs rewriting is needed for the
 //! Linux families this supports.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oubliette_boot::{MenuOptions, PayloadLocation};
 use oubliette_manifest::PublicManifest;
@@ -58,6 +58,43 @@ pub enum BootInstallError {
         /// Underlying error.
         source: std::io::Error,
     },
+    /// The statically linked helper could not be found.
+    #[error(
+        "the oubliette-unlock helper was not found, and the persistence entries cannot \
+         boot without it. Build it with:\n  cargo build -p oubliette-unlock --profile \
+         initramfs --target x86_64-unknown-linux-musl\nor pass --unlock-helper <path>"
+    )]
+    NoUnlockHelper,
+    /// The archive could not be built from the helper and the configuration.
+    #[error("building the initramfs archive: {0}")]
+    Archive(String),
+}
+
+/// Where the statically linked helper is looked for when no path is given.
+///
+/// Two places, in order, because there are two ways this tool runs. Inside the
+/// installer image the helper is installed to the first by `image/build.sh`. On a
+/// developer's machine it is wherever cargo put it, and the second is the path the
+/// documented build command produces:
+///
+/// ```text
+/// cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
+/// ```
+pub const HELPER_SEARCH: &[&str] = &[
+    "/usr/lib/oubliette/oubliette-unlock",
+    "target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock",
+];
+
+/// Find the statically linked `oubliette-unlock`.
+///
+/// Returns the first candidate that exists. The caller decides what a miss means,
+/// which differs: an install that offers encrypted persistence cannot proceed without
+/// it, and one that does not never looks.
+pub fn find_unlock_helper() -> Option<PathBuf> {
+    HELPER_SEARCH
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
 }
 
 /// Install the boot chain onto `esp_device`.
@@ -77,6 +114,7 @@ pub fn install<R: Runner>(
     payload_fs_uuid: &str,
     iso_dir: &str,
     persistence_partition: u32,
+    unlock_helper: Option<&Path>,
     scratch: &crate::scratch::Scratch,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, BootInstallError> {
@@ -137,6 +175,42 @@ pub fn install<R: Runner>(
         })?;
     sys.fat_copy(esp_device, conf_file.path(), BOOT_CONF_PATH)?;
 
+    // The archive the persistence entries append to the distribution's initrd. Without
+    // it those entries refuse to boot, by design: see the comment in
+    // oubliette_boot::entry about why refusing beats a RAM overlay nobody is told
+    // about. So a missing helper is an error here rather than a warning.
+    let helper = match unlock_helper {
+        Some(path) => path.to_path_buf(),
+        None => find_unlock_helper().ok_or(BootInstallError::NoUnlockHelper)?,
+    };
+    progress(&format!(
+        "building the initramfs archive from {}",
+        helper.display()
+    ));
+    let helper_bytes = std::fs::read(&helper).map_err(|source| BootInstallError::Io {
+        what: helper.display().to_string(),
+        source,
+    })?;
+    let archive = oubliette_boot::initramfs::archive(&helper_bytes, &boot_conf)
+        .map_err(|e| BootInstallError::Archive(e.to_string()))?;
+    let archive_file =
+        scratch
+            .put("oubliette.img", &archive)
+            .map_err(|source| BootInstallError::Io {
+                what: "oubliette.img".into(),
+                source,
+            })?;
+    progress(&format!(
+        "installing {} ({} bytes)",
+        oubliette_boot::initramfs::ARCHIVE_ESP_PATH,
+        archive.len()
+    ));
+    sys.fat_copy(
+        esp_device,
+        archive_file.path(),
+        oubliette_boot::initramfs::ARCHIVE_ESP_PATH,
+    )?;
+
     Ok(cfg)
 }
 
@@ -176,8 +250,17 @@ mod tests {
     }
 
     fn run_dry() -> (Vec<String>, String) {
-        let dir = std::env::temp_dir().join("oubliette-boot-install-test");
-        let scratch = crate::scratch::Scratch::at(dir, false).expect("scratch");
+        // A directory of this call's own: see Scratch::unique_for_test. These cases run
+        // in parallel and the helper below is a real file that is unlinked on drop.
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("boot-install-test").expect("scratch");
+        // A stand-in for the statically linked helper. Enough of an ELF file to get
+        // past the check in oubliette_boot::initramfs, which is all this needs: what
+        // is being tested here is the argument vector, and the dry runner never
+        // executes anything.
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
         let mut log = Vec::new();
         let cfg = {
             let mut say = |s: &str| log.push(s.to_string());
@@ -189,12 +272,15 @@ mod tests {
                 "1A2B-3C4D",
                 "/isos",
                 3,
+                Some(helper.path()),
                 &scratch,
                 &mut say,
             )
             .expect("dry run");
             (sys.into_runner().lines(), cfg)
         };
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
         cfg
     }
 

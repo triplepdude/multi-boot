@@ -27,15 +27,24 @@
 //! a menu built from a catalog of all of them. A config that does not parse is a
 //! stick that drops to a rescue prompt, which is a miserable way to find a typo.
 //!
-//! # What is not here
+//! # How encrypted persistence gets unlocked
 //!
-//! Persistence entries are generated, but unlocking a container from the vault inside
-//! a distro's initramfs is unsolved. The entries emitted for
-//! an unencrypted overlay are usable today; the encrypted ones are marked and
-//! documented rather than silently broken.
+//! A container from the vault has no LUKS2 header on the medium, so nothing the
+//! distribution ships can find it. The menu therefore loads a second initrd -- the
+//! archive [`initramfs`] builds, which the kernel concatenates exactly as it does CPU
+//! microcode -- carrying `oubliette-unlock`, a passphrase prompt, and a hook for each
+//! of the three initramfs families. Nothing about the image on the stick is touched.
+//! That module explains the mechanism; `docs/BOOT-CHAIN.md` records what was measured.
+//!
+//! A persistence entry refuses to boot at all when that archive is missing from the
+//! ESP, rather than booting into something that looks like working persistence until
+//! the next boot throws the work away. The comment on that branch says why.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+mod cpio;
+pub mod initramfs;
 
 use oubliette_manifest::{BootRecipe, IsoEntry, PublicManifest};
 
@@ -615,26 +624,80 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
     // `initrd (loop)/casper/initrd`, a file that is not there, so the entry failed at
     // boot on someone else's machine while looking correct here. The pairs were written
     // to cover exactly that case and could not.
+    // A persistence entry loads a second initrd: our archive, which carries the helper
+    // that recovers the container's LUKS2 header from the vault. The kernel unpacks
+    // concatenated cpio archives in order, which is how microcode is shipped, so this
+    // needs nothing of GRUB beyond passing two paths to `initrd`.
+    let archive = if persistent {
+        format!(" ($esp){}", initramfs::ARCHIVE_ESP_PATH)
+    } else {
+        String::new()
+    };
+
+    let mut chain = String::new();
     for (i, (kernel, initrd)) in cands.pairs.iter().enumerate() {
         let keyword = if i == 0 { "if" } else { "elif" };
-        out.push_str(&format!(
-            "    {keyword} [ -f (loop){kernel} -a -f (loop){initrd} ]; then\n"
+        chain.push_str(&format!(
+            "{keyword} [ -f (loop){kernel} -a -f (loop){initrd} ]; then\n"
         ));
-        out.push_str(&format!("        linux (loop){kernel} {args}\n"));
-        out.push_str(&format!("        initrd (loop){initrd}\n"));
+        chain.push_str(&format!("    linux (loop){kernel} {args}\n"));
+        chain.push_str(&format!("    initrd (loop){initrd}{archive}\n"));
     }
-    out.push_str("    else\n");
-    out.push_str("        echo 'No kernel found at any known path for this family.'\n");
-    out.push_str("        echo 'Tried:'\n");
+    chain.push_str("else\n");
+    chain.push_str("    echo 'No kernel found at any known path for this family.'\n");
+    chain.push_str("    echo 'Tried:'\n");
     for (kernel, initrd) in cands.pairs {
         // Both, because both are now required for a branch to be taken; listing only
         // the kernel would send someone looking for a kernel that is present.
-        out.push_str(&format!(
-            "        echo '  (loop){kernel} + (loop){initrd}'\n"
-        ));
+        chain.push_str(&format!("    echo '  (loop){kernel} + (loop){initrd}'\n"));
     }
-    out.push_str("        read\n");
-    out.push_str("    fi\n}\n");
+    chain.push_str("    read\n");
+    chain.push_str("fi\n");
+
+    if persistent {
+        // Refuse rather than boot without the archive, which is the opposite of the
+        // usual preference here.
+        //
+        // The reason is that the failure is invisible. A persistence entry passes
+        // `rd.live.overlay=/dev/mapper/<name>` or `persistent`, and with no helper
+        // nothing ever creates that device: dmsquash-live swallows the mount failure
+        // with `|| :` and falls back to a RAM overlay, and this generator passes
+        // `rd.live.overlay.nouserconfirmprompt=1` so it does not even ask. The session
+        // then looks exactly like working persistence until the next boot, when
+        // everything written during it is gone. Saying so here costs one message; the
+        // alternative costs someone their work.
+        out.push_str(&format!(
+            "    if [ -f ($esp){} ]; then\n",
+            initramfs::ARCHIVE_ESP_PATH
+        ));
+        for line in chain.lines() {
+            out.push_str(&format!("        {line}\n"));
+        }
+        out.push_str("    else\n");
+        out.push_str(
+            "        echo 'This entry needs the oubliette persistence helper, and it is not'\n",
+        );
+        out.push_str(&format!(
+            "        echo 'on the ESP at {}.'\n",
+            initramfs::ARCHIVE_ESP_PATH
+        ));
+        out.push_str("        echo ''\n");
+        out.push_str(
+            "        echo 'Booting anyway would look like it worked and save nothing, so it'\n",
+        );
+        out.push_str(
+            "        echo 'is refused. Reinstall the boot chain with: oubliette boot-install'\n",
+        );
+        out.push_str("        echo ''\n");
+        out.push_str("        echo 'Press a key to return to the menu.'\n");
+        out.push_str("        read\n");
+        out.push_str("    fi\n");
+    } else {
+        for line in chain.lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+    }
+    out.push_str("}\n");
     Ok(out)
 }
 
@@ -730,6 +793,15 @@ pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String,
         "search --no-floppy --fs-uuid --set=payload {}\n",
         opts.payload.fs_uuid
     ));
+    // Captured before $root is repointed, because this is the only moment it names the
+    // partition the config was loaded from. A persistence entry needs it: the archive
+    // that carries the unlock helper lives on the ESP beside grub.cfg, and `initrd`
+    // resolves a bare path against $root -- which by then is the payload.
+    out.push_str("# $root is the ESP while this file is being read, and the payload\n");
+    out.push_str("# afterwards. The persistence entries need the ESP, so keep it.\n");
+    out.push_str("set esp=$root\n");
+    out.push_str("export esp\n\n");
+
     out.push_str("if [ -z \"$payload\" ]; then\n");
     out.push_str("    echo 'Could not find the oubliette payload partition by UUID.'\n");
     out.push_str(&format!(

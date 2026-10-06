@@ -176,6 +176,13 @@ pub struct Options<'a> {
     /// Skip the random fill. Dishonest unless the caller explains itself; see
     /// [`Options::fill_persistence`].
     pub fill_persistence: bool,
+    /// The statically linked `oubliette-unlock`, for the initramfs archive.
+    ///
+    /// `None` means look in the conventional places; see
+    /// [`crate::boot::find_unlock_helper`]. Provisioning fails rather than writing a
+    /// stick whose persistence entries cannot boot, which is what a missing helper
+    /// would produce.
+    pub unlock_helper: Option<PathBuf>,
 }
 
 /// Marks a progress line as machine-readable. See [`parse_progress`].
@@ -496,6 +503,7 @@ pub fn run<R: Runner>(
         &payload_uuid,
         DEFAULT_ISO_DIR,
         layout.persistence().number,
+        opts.unlock_helper.as_deref(),
         opts.scratch,
         opts.progress,
     )
@@ -574,8 +582,17 @@ mod tests {
     }
 
     fn dry_run(r: &Recipe, fill: bool) -> (Vec<String>, Provisioned) {
-        let dir = std::env::temp_dir().join("oubliette-provision-test");
-        let scratch = crate::scratch::Scratch::at(dir, false).expect("scratch");
+        // A directory of this call's own: see Scratch::unique_for_test. These cases run
+        // in parallel and the helper below is a real file that is unlinked on drop.
+        let scratch = crate::scratch::Scratch::unique_for_test("provision-test").expect("scratch");
+        // A stand-in for the statically linked helper, because provisioning now
+        // refuses without one: a stick whose persistence entries cannot unlock
+        // anything is not a stick anyone should be handed. Enough of an ELF file to
+        // satisfy the check in oubliette_boot::initramfs, and the dry runner never
+        // executes it.
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
         let mut noise = |_: &str| {};
         let mut opts = Options {
             device: PathBuf::from("/dev/sdx"),
@@ -588,10 +605,14 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: fill,
+            unlock_helper: Some(helper.path().to_path_buf()),
         };
         let mut sys = Sys::new(DryRun::default());
         let out = run(&mut sys, r, &mut opts).expect("dry run should succeed");
-        (sys.into_runner().lines(), out)
+        let lines = sys.into_runner().lines();
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
+        (lines, out)
     }
 
     #[test]
@@ -817,9 +838,12 @@ mod tests {
     #[test]
     fn skipping_the_fill_is_announced_in_plain_language() {
         let mut said = Vec::new();
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("provision-nofill").expect("scratch");
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
         {
-            let dir = std::env::temp_dir().join("oubliette-provision-nofill");
-            let scratch = crate::scratch::Scratch::at(dir, false).expect("scratch");
             let mut capture = |s: &str| said.push(s.to_string());
             let mut opts = Options {
                 device: PathBuf::from("/dev/sdx"),
@@ -832,10 +856,13 @@ mod tests {
                 scratch: &scratch,
                 progress: &mut capture,
                 fill_persistence: false,
+                unlock_helper: Some(helper.path().to_path_buf()),
             };
             let mut sys = Sys::new(DryRun::default());
             run(&mut sys, &recipe(), &mut opts).expect("dry run");
         }
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
         let joined = said.join("\n");
         assert!(joined.contains("SKIPPING"), "{joined}");
         assert!(
@@ -859,6 +886,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: true,
+            unlock_helper: None,
         };
         let mut sys = Sys::new(DryRun::default());
         let err = run(&mut sys, &recipe(), &mut opts).expect_err("should refuse");

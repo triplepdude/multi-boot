@@ -24,17 +24,18 @@
 # does not warn; persistence simply does not appear.
 #
 # Anything installing this hook into an existing initramfs must therefore rewrite
-# ORDER as well, prepending:
+# ORDER as well. That is done, and it is done at runtime rather than at build time:
+# boot/initramfs/conf.d-oubliette.sh ships as /conf/conf.d/oubliette, which init
+# sources long before the premount stage, and which prepends this hook to the ORDER
+# that is actually in the image. Reading it at runtime is what makes it
+# release-independent -- an appended archive can replace a file the distribution
+# shipped but cannot append to one, so a baked-in copy of ORDER would silently drop
+# whichever hooks that release has and ours does not.
 #
-#     /scripts/casper-premount/05oubliette "$@"
-#     [ -e /conf/param.conf ] && . /conf/param.conf
-#
-# and it must do so by reading the ORDER already in the target image rather than from
-# a hardcoded list, because the rest of its contents differ between releases.
-#
-# Two alternatives avoid ORDER entirely, and are worth preferring where they fit:
-# every file in /conf/conf.d/ is sourced by init, and /conf/param.conf is sourced
-# after each boot script runs.
+# The same file is installed as /scripts/live-premount/05oubliette for the Debian
+# live-boot family, which uses the same initramfs-tools machinery and the same ORDER
+# mechanism. The `persistent` check below is skipped there, because live-boot spells
+# the parameter `persistence`.
 
 # shellcheck shell=sh
 # shellcheck disable=SC1091  # casper-functions exists only inside the initramfs.
@@ -56,8 +57,10 @@ OUBLIETTE_UNLOCK="/usr/lib/oubliette/oubliette-unlock"
 
 : "${OUBLIETTE_MAPPER:=oubliette}"
 
-# casper only reaches here when `persistent` was asked for.
-if ! grep -qw persistent /proc/cmdline; then
+# Only act when persistence was asked for. casper spells the parameter `persistent`
+# and live-boot spells it `persistence`, and this one file is installed as a hook for
+# both, so either will do.
+if ! grep -qwE 'persistent|persistence' /proc/cmdline; then
     exit 0
 fi
 
@@ -65,9 +68,30 @@ if [ -b "/dev/mapper/$OUBLIETTE_MAPPER" ]; then
     exit 0
 fi
 
-"$OUBLIETTE_UNLOCK" --config /etc/oubliette/boot.conf --open --mapper "$OUBLIETTE_MAPPER" || {
-    echo "oubliette: persistence not unlocked; this session will not be saved" >&2
-    exit 0
+# As in the dracut hook: the prompt is in prompt.sh because the helper reads stdin and
+# never prompts, and the duress policy is the helper's so that nothing in this
+# readable script behaves differently for a duress passphrase.
+# Tell the person, on the console if there is one and on stderr if there is not.
+#
+# The message has to reach a screen, so stderr alone will not do: under systemd this
+# hook's stderr is the service's, which goes to the journal nobody is looking at. But
+# the redirection must not matter either -- a read-only or absent /dev/console is a
+# reason to say it somewhere else, never a reason to lose the boot over a message about
+# a lost overlay. The subshell is what makes that true: a redirection that fails inside
+# it fails the subshell and nothing further.
+oubliette_notice() {
+    (echo "oubliette: $1" > /dev/console) 2> /dev/null || echo "oubliette: $1" >&2
 }
+
+if [ -r /usr/lib/oubliette/prompt.sh ]; then
+    . /usr/lib/oubliette/prompt.sh
+    oubliette_unlock_loop /etc/oubliette/boot.conf "$OUBLIETTE_MAPPER" || {
+        oubliette_notice "persistence not unlocked; this session will not be saved"
+        exit 0
+    }
+else
+    oubliette_notice "prompt.sh is missing; persistence not unlocked"
+    exit 0
+fi
 
 exit 0

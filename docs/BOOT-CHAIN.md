@@ -166,15 +166,56 @@ but `/etc/cmdline.d/99-oubliette.conf`. `getcmdline()` in `dracut-lib.sh` compos
 `dracut.usage.adoc` blesses the recipe explicitly. GRUB supports multiple `initrd`
 arguments, so the addendum is simply appended.
 
-That is the whole of our injection story: a few hundred bytes of cpio containing a
-config file, not a busybox userland that unpacks the distro's initramfs and swaps device
-nodes underneath it.
+So the injection is a cpio archive, not a busybox userland that unpacks the
+distribution's initramfs and swaps device nodes underneath it.
 
 If a hook script is needed — to perform a LUKS unlock before `pre-mount` — the
 directory depends on the dracut version, and this is a genuine trap:
 `/lib/dracut/hooks` for ≤102 (RHEL 9), `/var/lib/dracut/hooks` for ≥103 (Fedora 41–43),
 with `/etc/dracut/hooks` only from 110. A hook dropped in the wrong one is silently
 ignored. Hook scripts are **sourced**, so they must `return`, not `exit`.
+
+### What the archive actually contains
+
+Built by `oubliette-boot`'s `initramfs` module, written to
+`/EFI/oubliette/oubliette.img` on the ESP, and named as a second `initrd` by every
+persistence entry in the generated menu. Seven files:
+
+| path | why |
+|---|---|
+| `/usr/lib/oubliette/oubliette-unlock` | the helper. Statically linked against musl, so it needs none of the distribution's libraries |
+| `/usr/lib/oubliette/prompt.sh` | the passphrase prompt, shared by both hooks |
+| `/etc/oubliette/boot.conf` | salt, KDF parameters, payload UUID. Public information; [ARCHITECTURE.md](ARCHITECTURE.md) says why |
+| `/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh` | dracut runs every `.sh` in its hook directories |
+| `/scripts/casper-premount/05oubliette` | casper's hook stage, before `find_cow_device` |
+| `/scripts/live-premount/05oubliette` | live-boot's equivalent, the same file |
+| `/conf/conf.d/oubliette` | rewrites initramfs-tools' `ORDER` at runtime, which is the only way the two hooks above ever run |
+
+Four details that were measured rather than assumed, each of which costs a boot if got
+wrong:
+
+- **`/usr/lib`, not `/lib`.** `/lib` is a symlink in a Fedora initramfs, and a cpio
+  entry for a *directory* at a symlink's path is a conflict.
+- **The archive must end four-byte aligned**, or the kernel reads the start of the next
+  concatenated archive as padding and loses it — which, for a second initrd, means
+  losing the distribution's own. It is padded to 512, as GNU cpio pads.
+- **`ORDER` is rewritten at runtime, from the `ORDER` in the image.** An appended
+  archive can replace a file the distribution shipped but cannot append to one, so a
+  baked-in copy would silently drop whichever hooks that release has and ours does not.
+  `/conf/conf.d/*` is sourced by `init` before the premount stage, which is where that
+  rewrite happens.
+- **The hooks prompt; the helper never does.** `oubliette-unlock` reads the passphrase
+  from stdin and nothing else, so it never appears in `argv`, which is world-readable
+  through `/proc`. The prompt reads `/dev/console` rather than stdin because a dracut
+  pre-mount hook runs under systemd, whose stdin for the service is not the terminal
+  the person is looking at.
+
+Nothing in the archive branches on a duress passphrase. It is readable on the stick
+without any passphrase at all, so anything there that treated one differently would
+advertise the feature; the policy is the helper's, applied on `--open`.
+
+`tests/initramfs_archive.sh` hands the archive to GNU cpio, then unpacks it into a
+chroot and runs the casper hook there with the absolute paths it will have at boot.
 
 ## Windows is the genuinely hard case
 
@@ -314,8 +355,8 @@ directory.
 | Fedora/dracut | `loopback` + `iso-scan/filename=` + `root=live:CDLABEL=` | none |
 | Debian live-boot | `loopback` + `findiso=` | none |
 | archiso | `loopback` + `img_dev=`/`img_loop=` | none |
-| encrypted persistence, dracut | `rd.luks.uuid=` + `rd.luks.name=` + `rd.live.overlay=/dev/mapper/…` | cpio with `/etc/cmdline.d/*.conf`, plus a `pre-mount` hook where an unlock is needed |
-| encrypted persistence, casper | unlock before premount so the `writable` label appears, then `persistent` | `casper-premount` script **and a rewritten `ORDER`** |
+| encrypted persistence, dracut | `pre-mount` hook recovers the header from the vault and unlocks, then `rd.live.overlay=/dev/mapper/…`. Not `rd.luks.uuid=`: there is no LUKS2 header on the medium for it to find | a second `initrd`, appended by the menu |
+| encrypted persistence, casper | unlock before premount so the `writable` label appears, then `persistent` | the same second `initrd`: a `casper-premount` script **and a rewritten `ORDER`** |
 | Windows installer | extract to a partition (default) | n/a |
 | Windows, no extraction | our own signed BlockIo driver, user-enrolled key | n/a |
 | legacy BIOS | GRUB BIOS path only, optional | out of scope |
