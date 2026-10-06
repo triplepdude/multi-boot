@@ -61,14 +61,18 @@ say oubliette "$(oubliette --version 2>&1 | head -1)"
 # asks for it -- so without this fact a typo in a module name, or a kernel whose
 # dm_mod is missing, would leave a green image build and an installer that stops on
 # the user's machine. Tested by opening the control node rather than by grepping
-# /proc/devices, which is the same test provisioning makes.
+# /proc/devices, which is the same test provisioning makes. Read-only, and never the
+# `3<>` form: that one creates the node when it is missing, so it would answer "usable"
+# on precisely the broken image this exists to catch.
 say device-mapper "$(
-    if (exec 3<> /dev/mapper/control) 2> /dev/null; then
-        echo usable
-    elif [ -e /dev/mapper/control ]; then
-        echo present-but-unopenable
-    else
+    if [ ! -e /dev/mapper/control ]; then
         echo absent
+    elif [ ! -c /dev/mapper/control ]; then
+        echo not-a-character-device
+    elif (exec 3< /dev/mapper/control) 2> /dev/null; then
+        echo usable
+    else
+        echo present-but-unopenable
     fi
 )"
 say mkfs-ext4 "$(command -v mkfs.ext4 > /dev/null 2>&1 && echo yes || echo no)"

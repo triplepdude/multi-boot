@@ -58,7 +58,11 @@ jobs:
         # the one capability the whole feature rests on.
         run: |
           sudo modprobe dm_mod 2>/dev/null || true
-          if sudo sh -c 'exec 3<>/dev/mapper/control' 2>/dev/null; then
+          # Read-only, and guarded by -c. Never the `3<>` form: POSIX gives that
+          # O_CREAT, so on a runner with no control node it would create a regular file
+          # there, answer "usable", and leave device-mapper broken for the rest of the
+          # job. See tests/lib-device-mapper.sh.
+          if sudo sh -c '[ -c /dev/mapper/control ] && exec 3</dev/mapper/control' 2>/dev/null; then
             echo "device-mapper is usable"
           else
             echo "::error::device-mapper is not usable on this runner, so no"

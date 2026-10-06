@@ -70,11 +70,18 @@ fn is_root() -> bool {
 /// the code refuses on would either skip where provisioning works or run where it
 /// cannot.
 fn have_device_mapper() -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/mapper/control")
-        .is_ok()
+    use std::os::unix::fs::FileTypeExt;
+    let is_node = std::fs::metadata("/dev/mapper/control")
+        .map(|m| m.file_type().is_char_device())
+        .unwrap_or(false);
+    // Read-only and no create, exactly as provision::check_device_mapper does it: the
+    // read-write form of this probe in shell creates the node, and a check that
+    // fabricates the thing it is testing for is worse than no check.
+    is_node
+        && std::fs::OpenOptions::new()
+            .read(true)
+            .open("/dev/mapper/control")
+            .is_ok()
 }
 
 fn skip() -> bool {
@@ -94,7 +101,7 @@ fn skip() -> bool {
     } else if !missing.is_empty() {
         Some(format!("missing tools: {missing:?}"))
     } else if !have_device_mapper() {
-        Some("no device-mapper in /proc/devices".to_string())
+        Some("device-mapper is not usable (/dev/mapper/control cannot be opened)".to_string())
     } else {
         None
     };

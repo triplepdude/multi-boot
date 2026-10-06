@@ -229,9 +229,14 @@ ok "oubliette-selftest.service ran to completion inside the booted image"
 [ "$(exp server)" = "200" ] || fail "the installer server answered '$(exp server)', not 200"
 ok "the installer's server answers on loopback"
 
-# Without device-mapper the installer refuses to provision at all, and in this image it
-# comes from one overlay file that nothing else in the build verifies. A green image
-# with a broken modules-load.d is exactly the failure this asserts away.
+# Without device-mapper the installer refuses to provision at all, so this asserts the
+# booted image can actually map a container.
+#
+# What it does not prove is that /etc/modules-load.d/oubliette.conf did the work:
+# opening the control node faults dm_mod in by itself, which is the whole reason the
+# probe opens rather than greps, so a typo in that file would leave this green. The
+# file is belt and braces; this checks the belt. A test that claimed more would be
+# worse than one that claims this.
 [ "$(exp device-mapper)" = "usable" ] ||
     fail "device-mapper is '$(exp device-mapper)' in the booted image, so \
 \`oubliette provision\` would refuse. /etc/modules-load.d/oubliette.conf should have \

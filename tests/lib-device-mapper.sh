@@ -20,15 +20,30 @@
 # host it lists device-mapper while the container has no control node and no
 # CAP_SYS_ADMIN.
 #
-# Opening it read-write -- which is how libdevmapper opens it, and the mode the
-# autoload hinges on -- tests the capability instead of a proxy for it.
+# Opening the node tests the capability instead of a proxy for it, and the open is what
+# triggers the autoload.
+#
+# # Why `3<` and not `3<>`
+#
+# `3<>` was the first version of this and it was worse than the grep it replaced.
+# POSIX gives `[n]<>word` O_RDWR **and O_CREAT**, so on a host with no control node the
+# probe reported "usable" and left a 0-byte regular file at /dev/mapper/control --
+# which then satisfies every later probe, and breaks device-mapper for real, because
+# libdevmapper opens that path expecting a character device. A test that sabotages the
+# machine it decides to skip on is not a test. `3<` is O_RDONLY with no O_CREAT, and
+# opening a character device for reading is enough to fault the module in.
+#
+# The `-c` guard is not redundant with the open: it is what makes a leftover regular
+# file -- from the buggy version above, or from anything else -- report unusable
+# instead of usable.
 
 # shellcheck shell=sh
 
-# Succeeds when a container can be mapped here. No output.
+# Succeeds when a container can be mapped here. No output. Creates nothing.
 device_mapper_usable() {
-    # A subshell, so the file descriptor and any failure stay local.
-    (exec 3<> /dev/mapper/control) 2> /dev/null
+    [ -c /dev/mapper/control ] || return 1
+    # A subshell, so the descriptor and any failure stay local.
+    (exec 3< /dev/mapper/control) 2> /dev/null
 }
 
 # Why it is not usable, for a skip message. Empty when it is.
@@ -37,7 +52,9 @@ device_mapper_reason() {
         printf ''
     elif [ ! -e /dev/mapper/control ]; then
         printf 'there is no /dev/mapper/control (try: modprobe dm_mod)'
+    elif [ ! -c /dev/mapper/control ]; then
+        printf '/dev/mapper/control exists but is not a character device'
     else
-        printf '/dev/mapper/control exists but cannot be opened (a container usually needs --privileged)'
+        printf '/dev/mapper/control cannot be opened (a container usually needs --privileged)'
     fi
 }
