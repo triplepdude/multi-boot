@@ -49,7 +49,22 @@ choice made here.
 
 Something that behaves like balenaEtcher or Raspberry Pi Imager: pick operating
 systems from a list or supply your own ISOs, choose how each one is encrypted, press
-go. Per-OS encryption is a first-class choice — one container per operating system, so
+go.
+
+| | |
+|---|---|
+| ![Choosing a disk: three devices listed with size and model, removable ones first](docs/screenshots/01-choose-disk.png) | ![Choosing operating systems: the catalog grouped by initramfs family, with filter chips](docs/screenshots/02-choose-systems.png) |
+| **1. Pick the disk.** Removable first and smallest first, because the stick someone just plugged in is almost always both. Anything mounted is listed but refused, with the reason. | **2. Pick the systems.** All 72, grouped by family, filterable by what they are for. Each card carries its size, release date and how its digest is checked. |
+| ![Encryption: per-system container choice, and the duress passphrase toggle](docs/screenshots/03-encryption.png) | ![Review: disk, downloads, images, containers and vault slots, with a type-to-confirm box](docs/screenshots/04-review.png) |
+| **3. Choose the encryption.** Its own container, a shared one, or none — per system. The duress passphrase is here, with what it does spelled out before it can be turned on. | **4. Review, then confirm.** Every download with its SHA-256, every container with its size, role and vault slot. The device path has to be typed before anything is erased. |
+
+These are real captures of the real interface, not mock-ups: the binary, the page, the
+stylesheet and the catalog are exactly what ships, and the operating systems, sizes and
+digest prefixes on screen come straight from
+[`catalog.toml`](crates/oubliette-installer/catalog.toml). The only staged part is the
+list of disks, which is three invented devices in a throwaway `/sys` — a real capture
+would otherwise be a photograph of somebody's hardware. `scripts/screenshots.sh`
+regenerates them, byte for byte, and says what it stages and why. Per-OS encryption is a first-class choice — one container per operating system, so
 a passphrase surrendered for one reveals nothing about the others — as is a single
 shared container, or none.
 
@@ -177,12 +192,13 @@ Secure Boot position: user-enrolled keys via `sbctl`, never a bypass.
 
 ## What a user can verify
 
-Everything here is built from source. There are no prebuilt binaries in the tree, and
-a CI step rejects any committed `.efi`, `.exe`, `.so`, `.a`, `.bin`, `.img`, `.iso` or
-`.ko`, so the policy cannot quietly lapse. The bootloader a user ends up with is
-compiled by `grub-mkimage` during the install from the modules on the machine doing
-it. Test fixtures needing binary input are generated at test time rather than
-committed.
+Everything here is built from source. Nothing executable is committed, and a CI step
+rejects any committed `.efi`, `.exe`, `.so`, `.a`, `.bin`, `.img`, `.iso` or `.ko`, so
+the policy cannot quietly lapse. The bootloader a user ends up with is compiled by
+`grub-mkimage` during the install from the modules on the machine doing it. Test
+fixtures needing binary input are generated at test time rather than committed. The
+only binary files in the tree are the four screenshots above, which run nothing and
+which `scripts/screenshots.sh` regenerates byte for byte.
 
 The dependency graph is deliberately small enough to read — 78 third-party crates,
 with the cryptography from RustCrypto and no C dependencies at all. The installer's

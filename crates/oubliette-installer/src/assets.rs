@@ -85,6 +85,84 @@ mod tests {
     }
 
     #[test]
+    fn anything_the_page_hides_is_actually_hidden() {
+        // The bug this exists for: a browser's own `[hidden] { display: none }` loses
+        // to any author rule that sets `display` on the same element. `.panel`,
+        // `.net`, `.bar-wrap` and the done card all set one, and app.js toggles all
+        // four with `hidden` -- so none of them ever hid. The whole six-step flow
+        // rendered at once, in six squashed columns, with the first step off screen
+        // and the "Erase and install" confirmation visible from the first paint.
+        //
+        // It survived because nothing rendered the page: these tests check that
+        // app.js and index.html agree about ids, and the image boot test checks that
+        // the server answers. It took a screenshot to see it.
+        // Comments stripped first: the rule below is explained in a comment that
+        // names `[hidden]`, and matching that comment would make this test pass
+        // whatever the stylesheet actually does.
+        let mut css = String::with_capacity(STYLE.len());
+        let mut rest = STYLE;
+        while let Some(start) = rest.find("/*") {
+            css.push_str(&rest[..start]);
+            match rest[start..].find("*/") {
+                Some(end) => rest = &rest[start + end + 2..],
+                None => {
+                    rest = "";
+                    break;
+                }
+            }
+        }
+        css.push_str(rest);
+
+        let rule = css
+            .split('}')
+            .find(|block| block.contains("[hidden]"))
+            .expect("app.css must carry a [hidden] rule, or nothing the UI hides hides")
+            .to_string();
+        assert!(
+            rule.contains("display") && rule.contains("none"),
+            "the [hidden] rule must set display:none, found: {rule}"
+        );
+        assert!(
+            rule.contains("!important"),
+            "the [hidden] rule must be !important, or any component rule that sets \
+             display outranks it -- which is the whole bug: {rule}"
+        );
+
+        // And the classes that made it matter are still the ones at risk, so a new
+        // one gets the same protection rather than silently reintroducing this.
+        for class in ["panel", "net", "bar-wrap"] {
+            assert!(
+                INDEX.contains(&format!("class=\"{class}\"")) || INDEX.contains(class),
+                "index.html no longer uses .{class}; update this test deliberately"
+            );
+        }
+    }
+
+    #[test]
+    fn every_panel_after_the_first_starts_hidden() {
+        // The flow is one step at a time. If a panel loses its `hidden` attribute it
+        // renders on top of the active one, which is how this looked before the CSS
+        // above was fixed.
+        let panels: Vec<&str> = INDEX
+            .match_indices("data-panel=")
+            .map(|(i, _)| &INDEX[i..])
+            .collect();
+        assert!(
+            panels.len() >= 6,
+            "expected the six steps, found {}",
+            panels.len()
+        );
+        for (n, p) in panels.iter().enumerate().skip(1) {
+            let tag_end = p.find('>').expect("a closing angle bracket");
+            assert!(
+                p[..tag_end].contains("hidden"),
+                "panel {n} ({}) does not start hidden",
+                &p[..tag_end.min(40)]
+            );
+        }
+    }
+
+    #[test]
     fn the_ui_loads_nothing_from_the_network() {
         // The installer may be the first thing that runs on a machine with no working
         // network. A stylesheet or font from a CDN would leave it unstyled, and would
