@@ -201,18 +201,61 @@ for script in \
 done
 ok "every script in the archive parses as POSIX sh"
 
-# --- 2 and 3 need root and a real stick --------------------------------------------
+# --- 2 and 3 run the real hooks in a sandbox ---------------------------------------
+#
+# Both need root, for the mount namespace and the chroot. Only phase 3 needs a
+# provisioned stick, and provisioning now needs device-mapper -- every container gets a
+# filesystem created inside it, which can only be written through the mapping. A
+# container usually has no device-mapper, so when it is missing the sandbox still runs
+# with a placeholder configuration and does everything that does not need a vault: the
+# ORDER rewrite and the hook's plumbing, which is where the bug this feature shipped
+# with lived.
 
 [ "$(id -u)" = "0" ] || require "not root, so the hooks cannot be run in a sandbox"
-for t in unshare chroot losetup sgdisk mkfs.vfat mkfs.exfat cryptsetup blkid; do
+for t in unshare chroot mount; do
     command -v "$t" > /dev/null 2>&1 || require "$t is not installed"
 done
-mountpoint=$(command -v mount || true)
-[ -n "$mountpoint" ] || require "mount is not available"
+
+HAVE_STICK=no
+if grep -qw device-mapper /proc/devices 2> /dev/null; then
+    missing=""
+    for t in losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 cryptsetup blkid mtype; do
+        command -v "$t" > /dev/null 2>&1 || missing="$missing $t"
+    done
+    if [ -n "$missing" ]; then
+        require "device-mapper is here but these are not:$missing"
+    fi
+    HAVE_STICK=yes
+elif [ "${OUBLIETTE_REQUIRE_E2E:-}" = "1" ]; then
+    echo "FAIL: OUBLIETTE_REQUIRE_E2E=1 but there is no device-mapper in /proc/devices," >&2
+    echo "      so no stick can be provisioned (try: modprobe dm_mod)" >&2
+    exit 1
+else
+    echo "note: no device-mapper in /proc/devices, so the checks that need a" >&2
+    echo "      provisioned stick are skipped. The rest still run." >&2
+fi
+
 if ! ensure_current "$OUBLIETTE" build -p oubliette-cli; then
     echo "FAIL: $OUBLIETTE is missing or could not be rebuilt." >&2
     echo "      Run: cargo build -p oubliette-cli" >&2
     exit 1
+fi
+
+if [ "$HAVE_STICK" = "no" ]; then
+    # The placeholder archive built above carries the real helper and the real hooks,
+    # which is everything the sandbox needs without a vault to talk to.
+    printf 'OUBLIETTE_MAPPER=oubliette\n' >> "$WORK/placeholder.conf"
+    dump_archive "$WORK/placeholder.conf" "$WORK/sandbox.img"
+    if unshare -m sh "$ROOT/tests/initramfs_sandbox.sh" outside \
+        "$WORK/sandbox" "$WORK/sandbox.img" "" \
+        "$ROOT/tests/initramfs_sandbox.sh"; then
+        ok "the hooks behave in a sandbox (without a stick: no device-mapper here)"
+    else
+        fail "the in-sandbox checks failed (their own output is above)"
+    fi
+    echo
+    echo "$checks checks passed"
+    exit 0
 fi
 
 MIB=$((1024 * 1024))

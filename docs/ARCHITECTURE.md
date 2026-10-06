@@ -322,6 +322,22 @@ belong here, because they are design decisions rather than mechanism:
   failed overlay mount with `|| :` and falls back to an overlay in RAM, and
   `rd.live.overlay.nouserconfirmprompt=1` means it does not even ask. The session then
   looks exactly like working persistence until the next boot throws the work away.
+- **Provisioning requires device-mapper**, and says so before it writes anything. Each
+  container needs a filesystem created *inside* it — none of the three initramfs
+  families will make one, and each looks for something different in the same place —
+  and a filesystem can only be written into a LUKS container through the mapping. So
+  "usable encrypted persistence" and "provisioning needs device-mapper" are one
+  statement rather than a choice. The check reads `/proc/devices` and runs before the
+  partition table is written, because the formatting is the last step and failing then
+  would leave a wiped disk and nothing else.
+  [BOOT-CHAIN.md](BOOT-CHAIN.md#nothing-creates-the-thing-inside-the-container-so-provisioning-does)
+  has what each family needs and where that was read from.
+
+  It costs nothing in deniability and gains something. The filesystem is written
+  *through* the mapping, so what lands on the medium is ciphertext, which is
+  indistinguishable from the CSPRNG fill around it exactly as the container's later
+  contents are. And a decoy container is more plausible with a filesystem in it than
+  without: one that opens onto unformatted bytes is not a volume anyone was using.
 
 ## Everything privileged goes through one trait
 

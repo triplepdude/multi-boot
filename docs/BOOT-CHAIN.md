@@ -175,6 +175,61 @@ directory depends on the dracut version, and this is a genuine trap:
 with `/etc/dracut/hooks` only from 110. A hook dropped in the wrong one is silently
 ignored. Hook scripts are **sourced**, so they must `return`, not `exit`.
 
+### Nothing creates the thing inside the container, so provisioning does
+
+The unlock gets you a block device. Every one of the three families then looks for a
+POSIX filesystem on it, each wants something different, and **none of them creates
+anything**. Read out of each one's source:
+
+**casper** accepts any block device at `/dev/disk/by-label/writable` and uses the
+filesystem's root as the overlay. There is no parameter to change the label, so
+`writable` is the one everything else has to accommodate.
+
+**dracut.** `do_live_overlay()` in `90dmsquash-live/dmsquash-live-root.sh` mounts the
+device from `rd.live.overlay=<dev>:<path>` and then requires `<path>` to exist already,
+in one of two forms:
+
+```sh
+if [ -f /run/initramfs/overlayfs$pathspec -a -w /run/initramfs/overlayfs$pathspec ]; then
+    ...                     # a writable regular file, loop-mounted
+elif [ -d /run/initramfs/overlayfs$pathspec ] \
+    && [ -d /run/initramfs/overlayfs$pathspec/../ovlwork ]; then
+    ...                     # a directory, with a sibling ovlwork
+```
+
+If neither is there, `setup` stays unset and it prints *"Unable to find a persistent
+overlay; using a temporary one. All root filesystem changes will be lost on
+shutdown."* — the silent-looking failure this project passes
+`rd.live.overlay.nouserconfirmprompt=1` to stop it merely prompting about.
+
+The **directory** form is used here. The file form is a fixed-size dm-snapshot COW
+device that stops accepting writes when it fills; a directory grows with the container
+and needs no size decided at provisioning time. With the overlay at `/overlayfs`, the
+`$pathspec/../ovlwork` test resolves to `/ovlwork`, so that name is dracut's choice and
+not ours.
+
+**live-boot** matches the filesystem label against `custom_overlay_label`, which
+`components/0001-init-vars.sh` sets to `persistence` and `persistence-label=`
+overrides — so the generated menu passes `persistence-label=writable`. It then needs a
+readable `persistence.conf` (`persistence_list="persistence.conf"`, same file), or it
+closes the overlay it just found: its own comment reads *"Close unused overlays (e.g.
+due to missing $persistence_list)"*. `/ union` is its spelling for making the whole
+root persistent. Its other defaults need no help: `PERSISTENCE_ENCRYPTION` defaults to
+`none`, which is what permits an already-opened mapping, `PERSISTENCE_METHOD` to
+`overlay`, and `PERSISTENCE_STORAGE` to `filesystem,file`.
+
+So one ext4 labeled `writable`, holding `/overlayfs`, `/ovlwork` and
+`persistence.conf`, satisfies all three. `oubliette provision` creates it inside each
+container immediately after formatting it, while the bounded loop device and the
+detached header are both still to hand.
+
+**This is why provisioning needs device-mapper.** A filesystem can only be written into
+a LUKS container through the mapping, so "usable encrypted persistence" and
+"provisioning needs device-mapper" are the same statement; there is no version of this
+that avoids it. Provisioning reads `/proc/devices` and refuses *before* writing the
+partition table, because the formatting happens at the very end and finding out then
+would mean a wiped disk and nothing to show for it.
+
 ### What the archive actually contains
 
 Built by `oubliette-boot`'s `initramfs` module, written to
@@ -357,6 +412,7 @@ directory.
 | archiso | `loopback` + `img_dev=`/`img_loop=` | none |
 | encrypted persistence, dracut | `pre-mount` hook recovers the header from the vault and unlocks, then `rd.live.overlay=/dev/mapper/…`. Not `rd.luks.uuid=`: there is no LUKS2 header on the medium for it to find | a second `initrd`, appended by the menu |
 | encrypted persistence, casper | unlock before premount so the `writable` label appears, then `persistent` | the same second `initrd`: a `casper-premount` script **and a rewritten `ORDER`** |
+| encrypted persistence, live-boot | `persistence` + `persistence-label=writable`, and a `persistence.conf` inside the container | the same second `initrd`, as a `live-premount` script |
 | Windows installer | extract to a partition (default) | n/a |
 | Windows, no extraction | our own signed BlockIo driver, user-enrolled key | n/a |
 | legacy BIOS | GRUB BIOS path only, optional | out of scope |

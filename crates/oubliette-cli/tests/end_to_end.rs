@@ -58,15 +58,36 @@ fn is_root() -> bool {
 }
 
 /// Returns true when the test should bow out.
+/// Does this kernel have device-mapper?
+///
+/// Provisioning now needs it: every container has a filesystem created inside it, and
+/// that can only be written through the mapping. A container usually has no
+/// device-mapper, so this is a skip rather than a failure -- the same judgement the
+/// rest of this file already makes about root and the provisioning tools.
+fn have_device_mapper() -> bool {
+    std::fs::read_to_string("/proc/devices")
+        .map(|d| d.split_whitespace().any(|w| w == "device-mapper"))
+        .unwrap_or(false)
+}
+
 fn skip() -> bool {
-    let missing: Vec<&str> = ["cryptsetup", "sgdisk", "mkfs.vfat", "mkfs.exfat", "losetup"]
-        .into_iter()
-        .filter(|p| !have(p))
-        .collect();
+    let missing: Vec<&str> = [
+        "cryptsetup",
+        "sgdisk",
+        "mkfs.vfat",
+        "mkfs.exfat",
+        "mkfs.ext4",
+        "losetup",
+    ]
+    .into_iter()
+    .filter(|p| !have(p))
+    .collect();
     let reason = if !is_root() {
         Some("not root".to_string())
     } else if !missing.is_empty() {
         Some(format!("missing tools: {missing:?}"))
+    } else if !have_device_mapper() {
+        Some("no device-mapper in /proc/devices".to_string())
     } else {
         None
     };

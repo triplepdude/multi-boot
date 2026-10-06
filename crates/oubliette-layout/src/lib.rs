@@ -184,6 +184,12 @@ pub enum Filesystem {
     Fat32,
     /// exFAT, for the ISO payload.
     ExFat,
+    /// ext4, for the inside of a persistence container.
+    ///
+    /// Not for a partition: no partition on this layout carries one. It is what goes
+    /// inside an unlocked container, because all three initramfs families expect a
+    /// POSIX filesystem there and none of them will create it.
+    Ext4,
     /// No filesystem: raw bytes.
     None,
 }
