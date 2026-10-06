@@ -56,7 +56,8 @@ use oubliette_manifest::{BootRecipe, IsoEntry, PublicManifest};
 ///
 /// - **casper** has no override. `find_cow_device()` in `scripts/casper-helpers` checks
 ///   `/dev/disk/by-label/<label>` and the label is fixed at `writable`, so that is the
-///   one everything else has to accommodate.
+///   one everything else has to accommodate. What it does with the filesystem once it
+///   has found it is [`CASPER_UPPER_DIR`]'s problem, and not what you would guess.
 /// - **live-boot** defaults to `persistence` -- `custom_overlay_label="persistence"` in
 ///   `components/0001-init-vars.sh` -- and takes `persistence-label=`, which [`cmdline`]
 ///   passes.
@@ -87,6 +88,44 @@ pub const OVERLAY_DIR: &str = "/overlayfs";
 /// Named by dracut, not by us: the `elif` above tests `$pathspec/../ovlwork`, so with
 /// an overlay directory at the root of the container it has to be exactly `/ovlwork`.
 pub const OVERLAY_WORK_DIR: &str = "/ovlwork";
+
+/// casper's overlay upper directory, inside the container's filesystem.
+///
+/// **This one is not optional, and getting it wrong loses the other two families'
+/// markers.** Modern casper does not use the filesystem's root as the overlay. It
+/// mounts the container at `/cow` and then, in `scripts/casper`, migrates anything it
+/// finds at the root into `upper/` before mounting overlayfs on top:
+///
+/// ```text
+/// if [ ! -d /cow/upper ]; then
+///     mkdir -p /cow/upper
+///     for cow_content in /cow/*
+///     do
+///         case "$cow_content" in
+///         /cow/lost+found|/cow/upper|/cow/log|/cow/crash|/cow/install-logs-*) continue ;;
+///         esac
+///         mv "$cow_content" /cow/upper
+///     done
+/// fi
+/// mkdir -p /cow/work
+/// ...
+/// mount -t overlay -o "upperdir=/cow/upper,lowerdir=$mounts,workdir=/cow/work" ...
+/// ```
+///
+/// The exclusion list does not cover [`OVERLAY_DIR`], [`OVERLAY_WORK_DIR`] or
+/// [`PERSISTENCE_CONF`], so on the first casper persistence boot of a container that
+/// has no `upper/` yet, all three are moved into it -- and dracut and live-boot then
+/// find nothing at the root. Creating this directory at provisioning time makes the
+/// `[ ! -d /cow/upper ]` test false, so the migration never runs and every family's
+/// markers stay where they were put.
+pub const CASPER_UPPER_DIR: &str = "/upper";
+
+/// The work directory casper mounts overlayfs with, beside [`CASPER_UPPER_DIR`].
+///
+/// `mkdir -p /cow/work` is unconditional in casper, so this is created for tidiness
+/// and symmetry rather than necessity. Note it is `/work`, not [`OVERLAY_WORK_DIR`]:
+/// casper and dracut each name their own, and the two are different directories.
+pub const CASPER_WORK_DIR: &str = "/work";
 
 /// live-boot's manifest of what to make persistent, inside the container's filesystem.
 ///

@@ -3,11 +3,18 @@
 #
 # Called by tests/initramfs_archive.sh, never on its own. Two modes:
 #
-#   outside <root> <archive> <passphrase-file> <self>
+#   outside <root> <archive> <have-stick: yes|no> <passphrase-file> <self>
 #       Builds the sandbox, unpacks the archive into it, and re-runs itself inside.
 #       Must already be in a mount namespace -- the caller supplies `unshare -m`.
-#   inside
+#   inside <have-stick: yes|no>
 #       The checks. Absolute paths throughout, because that is the point.
+#
+# `have-stick` is passed rather than inferred from whether /etc/test-pw turned up. It
+# used to be inferred, and that made a genuinely missing passphrase file look like a
+# deliberate no-stick run: the vault, label, unlock, furnishing and duress checks were
+# all skipped and the script still exited 0, so OUBLIETTE_REQUIRE_E2E=1 no longer
+# guaranteed the security-critical tier had run. Told explicitly, a missing file is an
+# error.
 #
 # # Why a chroot rather than a rewritten copy of the hooks
 #
@@ -35,17 +42,34 @@
 
 set -eu
 
-MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <pw> <self> | inside}"
+MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <yes|no> <pw> <self> | inside <yes|no>}"
 
 # --- building the sandbox ----------------------------------------------------------
 
 if [ "$MODE" = "outside" ]; then
     R="${2:?root}"
     ARCHIVE="${3:?archive}"
-    # Empty when there is no provisioned stick: see the note in
-    # tests/initramfs_archive.sh about device-mapper.
-    PW="${4-}"
-    SELF="${5:?path to this script}"
+    HAVE_STICK="${4:?yes or no}"
+    PW="${5-}"
+    SELF="${6:?path to this script}"
+
+    case "$HAVE_STICK" in
+    yes)
+        [ -n "$PW" ] || {
+            echo "FAIL: have-stick is yes but no passphrase file was given" >&2
+            exit 1
+        }
+        [ -r "$PW" ] || {
+            echo "FAIL: have-stick is yes but $PW is not readable" >&2
+            exit 1
+        }
+        ;;
+    no) ;;
+    *)
+        echo "FAIL: have-stick must be yes or no, got $HAVE_STICK" >&2
+        exit 1
+        ;;
+    esac
 
     mkdir -p "$R"
     mount -t tmpfs tmpfs "$R"
@@ -91,13 +115,13 @@ if [ "$MODE" = "outside" ]; then
     # distribution's own initramfs: relative paths, from the root.
     (cd "$R" && cpio -idm --quiet < "$ARCHIVE")
 
-    if [ -n "$PW" ] && [ -r "$PW" ]; then
+    if [ "$HAVE_STICK" = "yes" ]; then
         cp "$PW" "$R/etc/test-pw"
     fi
     cp "$SELF" "$R/sandbox.sh"
     chmod 0755 "$R/sandbox.sh"
 
-    exec chroot "$R" /bin/sh /sandbox.sh inside
+    exec chroot "$R" /bin/sh /sandbox.sh inside "$HAVE_STICK"
 fi
 
 if [ "$MODE" != "inside" ]; then
@@ -129,19 +153,33 @@ PROMPT_TEXT="Passphrase for encrypted persistence"
 MAPPER=$(grep '^OUBLIETTE_MAPPER=' "$CONF" | cut -d= -f2)
 [ -n "$MAPPER" ] || fail "boot.conf names no mapper"
 
-# Present only when a stick was provisioned. Without one, everything up to and
-# including the hook's plumbing still runs; only the checks that need a real vault are
-# left out, and the end of this script says which.
-HAVE_STICK=no
+# Told, not inferred. Without a stick, everything up to and including the hook's
+# plumbing still runs; only the checks that need a real vault are left out, and the end
+# of this script says which.
+HAVE_STICK="${2:?inside needs yes or no}"
 WORK_PASS=""
 COVER_PASS=""
 PANIC_PASS=""
-if [ -r /etc/test-pw ]; then
-    HAVE_STICK=yes
+if [ "$HAVE_STICK" = "yes" ]; then
+    [ -r /etc/test-pw ] || fail "have-stick is yes but /etc/test-pw did not reach the sandbox"
     WORK_PASS=$(sed -n 1p /etc/test-pw)
     COVER_PASS=$(sed -n 2p /etc/test-pw)
     PANIC_PASS=$(sed -n 3p /etc/test-pw)
+    [ -n "$WORK_PASS" ] || fail "/etc/test-pw reached the sandbox empty"
 fi
+
+# A device-mapper name is global: it outlives this chroot and the mount namespace
+# around it. Every `fail` below used to exit straight past the `cryptsetup close` at
+# the end, leaving a mapping over a loop device whose backing file the parent then
+# deleted -- and the next run saw that stale mapper, returned without unlocking the new
+# stick, and failed somewhere unrelated. The trap closes it on every exit path.
+close_mapper() {
+    if [ -n "${MAPPER:-}" ] && [ -e "/dev/mapper/$MAPPER" ]; then
+        umount /tmp/furnished 2> /dev/null || true
+        cryptsetup close "$MAPPER" 2> /dev/null || true
+    fi
+}
+trap close_mapper EXIT
 
 # How many times the person was asked for a passphrase during the last run.
 prompts() { grep -c "$PROMPT_TEXT" /tmp/err 2> /dev/null || true; }
@@ -371,17 +409,17 @@ ok "the helper from the archive opens every role of the stick it was installed f
 
 # --- the real unlock, where device-mapper exists -----------------------------------
 #
-# `cryptsetup open` needs device-mapper, which a container usually does not have, and
-# /proc/devices is where it says so. The project's other end-to-end tests avoid mapping
-# for the same reason. Which tier ran is printed rather than left implicit, so a skipped
-# check never reads like a passed one.
+# `cryptsetup open` needs device-mapper, which a container usually cannot do. Tested by
+# opening /dev/mapper/control rather than by grepping /proc/devices, for the reasons in
+# tests/lib-device-mapper.sh: the two disagree in both directions. Which tier ran is
+# printed rather than left implicit, so a skipped check never reads like a passed one.
 
-if ! grep -qw device-mapper /proc/devices; then
-    echo "  -- no device-mapper in /proc/devices, so the mapping checks are skipped"
+if ! (exec 3<> /dev/mapper/control) 2> /dev/null; then
+    echo "  -- /dev/mapper/control cannot be opened, so the mapping checks are skipped"
     echo "  ($checks in-sandbox checks passed)"
     exit 0
 fi
-echo "  -- device-mapper is available, so the mapping checks run too"
+echo "  -- device-mapper is usable, so the mapping checks run too"
 
 echo "BOOT_IMAGE=/casper/vmlinuz boot=casper persistent quiet" > /etc/fake-cmdline
 printf '%s\n' "$WORK_PASS" > /tmp/right
@@ -412,14 +450,26 @@ mkdir -p /tmp/furnished
 mount -t ext4 "/dev/mapper/$MAPPER" /tmp/furnished ||
     fail "could not mount the unlocked container"
 inside_ok=yes
-[ -d /tmp/furnished/overlayfs ] || { echo "  missing /overlayfs" >&2; inside_ok=no; }
-[ -d /tmp/furnished/ovlwork ] || { echo "  missing /ovlwork" >&2; inside_ok=no; }
-[ -r /tmp/furnished/persistence.conf ] || { echo "  missing /persistence.conf" >&2; inside_ok=no; }
+for entry in overlayfs ovlwork upper work; do
+    [ -d "/tmp/furnished/$entry" ] || {
+        echo "  missing /$entry" >&2
+        inside_ok=no
+    }
+done
+[ -r /tmp/furnished/persistence.conf ] || {
+    echo "  missing /persistence.conf" >&2
+    inside_ok=no
+}
 conf=$(cat /tmp/furnished/persistence.conf 2> /dev/null || true)
-umount /tmp/furnished || true
+
+# Not `|| true`. A busy unmount here used to be hidden, and then the cryptsetup close
+# further down failed and reported itself as the problem -- the wrong step -- while
+# every duress check after it never ran.
+umount /tmp/furnished || fail "could not unmount the container after inspecting it"
+
 [ "$inside_ok" = "yes" ] ||
     fail "the container's filesystem is missing what the initramfs families look for"
-ok "the container carries the overlay directory, its work directory and persistence.conf"
+ok "the container carries both overlay directories, casper's upper and work, and persistence.conf"
 
 # `/ union` is live-boot's spelling for "make the whole root persistent". Anything else
 # there and live-boot mounts the overlay and then persists nothing in particular.
@@ -428,6 +478,48 @@ case "$conf" in
 *) fail "persistence.conf says [$conf], but live-boot needs a '/ union' line" ;;
 esac
 ok "persistence.conf asks live-boot to union the whole root"
+
+# THE regression check for the bug a code review caught after this shipped.
+#
+# casper does not use the container's root as its overlay. It mounts the container at
+# /cow and, if /cow/upper does not already exist, moves everything at the root into it
+# before mounting overlayfs with upperdir=/cow/upper. Its exclusion list covers
+# lost+found, upper, log, crash and install-logs-*, and nothing else -- so a container
+# furnished without `upper` loses /overlayfs, /ovlwork and persistence.conf on its
+# first casper persistence boot, and dracut and live-boot then find nothing. dracut
+# falls back to a RAM overlay and, because the generated menu passes
+# rd.live.overlay.nouserconfirmprompt=1, says nothing about it.
+#
+# Replayed verbatim from scripts/casper rather than described, so this fails if the
+# directory stops being created.
+mount -t ext4 "/dev/mapper/$MAPPER" /tmp/furnished ||
+    fail "could not re-mount the container for the casper replay"
+(
+    cd /tmp/furnished || exit 1
+    if [ ! -d /tmp/furnished/upper ]; then
+        mkdir -p /tmp/furnished/upper
+        for cow_content in /tmp/furnished/*; do
+            case "$cow_content" in
+            /tmp/furnished/lost+found | /tmp/furnished/upper | /tmp/furnished/log | /tmp/furnished/crash | /tmp/furnished/install-logs-*)
+                continue
+                ;;
+            esac
+            mv "$cow_content" /tmp/furnished/upper
+        done
+    fi
+)
+survived=yes
+for entry in overlayfs ovlwork persistence.conf; do
+    [ -e "/tmp/furnished/$entry" ] || {
+        echo "  casper's migration moved /$entry into /upper" >&2
+        survived=no
+    }
+done
+umount /tmp/furnished || fail "could not unmount after the casper replay"
+[ "$survived" = "yes" ] ||
+    fail "casper's first-boot migration would move the other families' markers out of \
+the container root, so dracut and live-boot would silently fall back to a RAM overlay"
+ok "casper's first-boot migration is a no-op, so every family's markers stay put"
 
 # Already open: the hook must notice and return without asking for anything.
 run_hook < /tmp/three

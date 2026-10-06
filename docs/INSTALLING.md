@@ -246,13 +246,25 @@ O=./target/release/oubliette
 ```
 
 You need, on `PATH`: `cryptsetup`, `sgdisk`, `losetup`, `mkfs.vfat`, `mkfs.exfat`,
-`blkid`, `partprobe`, `udevadm`, `grub-mkimage`, `mmd` and `mcopy`. On Debian or
-Ubuntu:
+`mkfs.ext4`, `blkid`, `partprobe`, `mount`, `umount`, `udevadm`, `grub-mkimage`, `mmd`
+and `mcopy`. On Debian or Ubuntu:
 
 ```sh
-sudo apt-get install cryptsetup-bin gdisk dosfstools exfatprogs mtools \
+sudo apt-get install cryptsetup-bin gdisk dosfstools exfatprogs e2fsprogs mtools \
                      grub-common grub-efi-amd64-bin util-linux
 ```
+
+**You also need device-mapper**, which is not a package but a kernel capability.
+Provisioning creates a filesystem inside each encrypted container, and that can only be
+written through the mapping, so `provision` checks it before touching the disk and
+refuses if it cannot. On a normal machine it is there, or `sudo modprobe dm_mod` puts
+it there. Inside a container it usually needs `--privileged`. The check is
+`/dev/mapper/control` being openable — not what `/proc/devices` says, which is wrong in
+both directions.
+
+`provision` verifies every program above and the device-mapper capability *before* it
+writes anything, because several of them are only reached at the very end, after the
+multi-gigabyte random fill. A missing one should cost you a message, not a disk.
 
 `exfatprogs` supplies `mkfs.exfat`; it does not mount anything. If your kernel has no
 exFAT driver, add `exfat-fuse` as well — see [Put the images on it](#put-the-images-on-it).
@@ -358,10 +370,14 @@ Three things worth knowing:
   passphrases and the system boots as a plain live session. Nothing is destroyed and
   nothing is revealed; you can reboot and try again.
 - **The container already has a filesystem in it**, created by the installer, labeled
-  `writable` and carrying what each live-system family looks for. You do not have to
-  format anything. This is also why provisioning needs device-mapper on the machine
-  doing it: a filesystem can only be written into an encrypted container through the
-  mapping. If it is missing, provisioning says so and stops before touching the disk.
+  `writable` and carrying what each live-system family looks for — including two
+  directories that belong to Ubuntu's casper rather than to this tool, because casper
+  relocates anything else it finds at the root on its first persistent boot and would
+  otherwise move the other families' markers out from under them. You do not have to
+  format anything, and the same container works across families. This is also why
+  provisioning needs device-mapper on the machine doing it: a filesystem can only be
+  written into an encrypted container through the mapping. If it is missing,
+  provisioning says so and stops before touching the disk.
 - **A persistence entry refuses to boot if that second initrd is missing from the
   stick.** This is deliberate and it is the less friendly of two options: a live system
   that cannot find its overlay quietly falls back to one in RAM, which looks exactly

@@ -327,9 +327,14 @@ belong here, because they are design decisions rather than mechanism:
   families will make one, and each looks for something different in the same place —
   and a filesystem can only be written into a LUKS container through the mapping. So
   "usable encrypted persistence" and "provisioning needs device-mapper" are one
-  statement rather than a choice. The check reads `/proc/devices` and runs before the
-  partition table is written, because the formatting is the last step and failing then
-  would leave a wiped disk and nothing else.
+  statement rather than a choice. The check runs before the partition table is written,
+  because the formatting is the last step and failing then would leave a wiped disk and
+  nothing else. It opens `/dev/mapper/control` rather than reading `/proc/devices`: the
+  latter is wrong in both directions — silent on an ordinary host where the module has
+  simply not autoloaded yet, and affirmative inside a container on a dm-using host,
+  where it is global kernel state and the container still cannot map anything. Every
+  external program provisioning runs is checked in the same pre-flight, for the same
+  reason: `mkfs.ext4`, `mount` and `umount` are reached only after the fill.
   [BOOT-CHAIN.md](BOOT-CHAIN.md#nothing-creates-the-thing-inside-the-container-so-provisioning-does)
   has what each family needs and where that was read from.
 

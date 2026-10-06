@@ -36,13 +36,29 @@ pub enum ProvisionError {
     Manifest(#[from] oubliette_manifest::ManifestError),
     /// device-mapper is unavailable, so no container's filesystem can be created.
     #[error(
-        "device-mapper is not available on this machine, and each container needs a \
+        "device-mapper is not usable on this machine, and each container needs a \
          filesystem created inside it before any live system can use it as \
-         persistence. /proc/devices lists no `device-mapper` entry, which usually \
-         means the dm_mod module is not loaded (try: modprobe dm_mod) or that this is \
-         a container without it. Nothing has been written to the device."
+         persistence. Opening /dev/mapper/control failed: {0}. On a normal machine \
+         try `modprobe dm_mod`; in a container, device-mapper usually needs \
+         --privileged or CAP_SYS_ADMIN and a /dev/mapper/control of its own. Nothing \
+         has been written to the device."
     )]
-    NoDeviceMapper,
+    NoDeviceMapper(String),
+    /// A program provisioning will run is not on PATH.
+    #[error(
+        "{0} is not on PATH, and provisioning runs it after the device has been \
+         repartitioned and filled. Refusing now, while the device is untouched, \
+         rather than failing then. Nothing has been written to the device."
+    )]
+    MissingTool(&'static str),
+    /// Something went wrong inside a container's own filesystem.
+    #[error("furnishing a container's filesystem: {what}: {source}")]
+    Furnish {
+        /// What was being done.
+        what: String,
+        /// Underlying error.
+        source: std::io::Error,
+    },
     /// The layout could not be planned.
     #[error("layout: {0}")]
     Layout(#[from] oubliette_layout::LayoutError),
@@ -331,12 +347,17 @@ pub fn run<R: Runner>(
         }
     }
 
-    // Device-mapper, before the wipe rather than after it. Each container needs a
-    // filesystem created inside it, which can only be done through the mapping, and
-    // that happens at the very end -- long after the disk has been repartitioned.
-    // Finding out then would mean a wiped disk and nothing to show for it.
+    // Everything the *last* steps need, checked before the first destructive one.
+    //
+    // Provisioning repartitions, formats, and then fills the whole persistence
+    // partition with CSPRNG output -- tens of minutes on a real stick -- before it
+    // ever opens a container to create the filesystem inside it. Anything missing that
+    // only that stage needs would therefore surface after the disk is gone. So the
+    // device-mapper capability and every program that will be run are both established
+    // here, while the device is still untouched.
     if sys.runner().is_live() {
         check_device_mapper()?;
+        check_tools()?;
     }
 
     // sgdisk speaks in sectors, so find out how big one is on this device rather
@@ -471,6 +492,7 @@ pub fn run<R: Runner>(
             // struct over mutably here would not borrow-check.
             furnish_container(
                 sys,
+                &spec.name,
                 header_file.path(),
                 &loop_dev,
                 &secret.passphrase,
@@ -562,29 +584,186 @@ pub fn run<R: Runner>(
     })
 }
 
-/// Refuse early if device-mapper is not available.
+/// Refuse early unless device-mapper is actually usable.
 ///
-/// `/proc/devices` is where the kernel says so, and it is read rather than discovered
-/// by running `cryptsetup` and reading its complaint: the complaint arrives on stderr
-/// in prose ("Cannot initialize device-mapper. Is dm_mod kernel module loaded?") and
-/// matching prose is how a check stops working on the next release.
+/// Opening `/dev/mapper/control` rather than grepping `/proc/devices`, because the two
+/// answer different questions and the easy one is wrong in both directions.
 ///
-/// Containers almost always have no device-mapper, which is why the rest of this
-/// project's tests go out of their way to avoid needing it. Provisioning cannot: see
-/// [`furnish_container`].
+/// **A host where it works can still have no `device-mapper` line.** kmod ships
+/// `dm_mod mapper/control c10:236` in `modules.devname`, and systemd-kmod-static-nodes
+/// creates that node at boot precisely so the first `open()` autoloads the module. On
+/// an ordinary machine with a plain root filesystem -- no LVM, no LUKS -- nothing has
+/// loaded `dm_mod` yet, so `/proc/devices` says nothing while `cryptsetup` would work
+/// perfectly. Grepping it refused to provision on exactly the machines most likely to
+/// be doing the provisioning.
+///
+/// **A host where it does not work can still have the line.** `/proc/devices` is
+/// global kernel state and is not namespaced, so inside an unprivileged container on
+/// an LVM or LUKS host it lists `device-mapper` while the container has no
+/// `/dev/mapper/control` and no `CAP_SYS_ADMIN`. The check passed, the disk was wiped
+/// and filled, and only then did `cryptsetup open` fail -- the precise outcome this
+/// check exists to prevent, delivered by the check itself.
+///
+/// Opening the node tests the capability: it autoloads where autoloading works, and it
+/// fails where device-mapper is genuinely out of reach. Measured in this project's own
+/// development container, where the node exists, `/proc/devices` is silent, and the
+/// open fails with `ENODEV`.
 fn check_device_mapper() -> Result<(), ProvisionError> {
-    let devices = std::fs::read_to_string("/proc/devices").unwrap_or_default();
-    if devices.split_whitespace().any(|w| w == "device-mapper") {
-        return Ok(());
+    // Read-write, which is how libdevmapper opens it, and the mode the autoload hinges
+    // on. No `create`: a missing node must stay missing rather than become a regular
+    // file that the next run would happily open.
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(DM_CONTROL)
+    {
+        Ok(_) => Ok(()),
+        Err(e) => Err(ProvisionError::NoDeviceMapper(e.to_string())),
     }
-    Err(ProvisionError::NoDeviceMapper)
 }
 
-/// The mapper name used only while provisioning furnishes a container.
+/// The device-mapper control node, whose openability is the real requirement.
+const DM_CONTROL: &str = "/dev/mapper/control";
+
+/// Every program provisioning will run, in the order it needs them.
 ///
-/// Distinct from the one `boot.conf` names, so that running `provision` on one stick
-/// cannot collide with a container the operator already has open from another.
-const FURNISH_MAPPER: &str = "oubliette-provision";
+/// `udevadm` is absent on purpose: it is invoked best-effort to settle device nodes and
+/// provisioning works without it. So is `curl`, which belongs to the installer's
+/// download path rather than to this one. Everything here is run with `checked`, so a
+/// miss is fatal -- and `mkfs.ext4`, `mount` and `umount` are reached only at the very
+/// end, after the fill, which is why this list exists rather than just the dm check.
+const REQUIRED_TOOLS: &[&str] = &[
+    "sgdisk",
+    "partprobe",
+    "mkfs.vfat",
+    "mkfs.exfat",
+    "mkfs.ext4",
+    "losetup",
+    "cryptsetup",
+    "blkid",
+    "mount",
+    "umount",
+    "sync",
+    "grub-mkimage",
+    "mmd",
+    "mcopy",
+];
+
+/// Refuse early if any of [`REQUIRED_TOOLS`] is missing.
+fn check_tools() -> Result<(), ProvisionError> {
+    let paths: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    match missing_tool(&paths) {
+        Some(tool) => Err(ProvisionError::MissingTool(tool)),
+        None => Ok(()),
+    }
+}
+
+/// The first of [`REQUIRED_TOOLS`] not found in `paths`.
+///
+/// Split out from [`check_tools`] so the failure path can be tested without changing
+/// this process's `PATH`, which is global and would race every other test.
+fn missing_tool(paths: &[PathBuf]) -> Option<&'static str> {
+    REQUIRED_TOOLS
+        .iter()
+        .find(|tool| !paths.iter().any(|dir| dir.join(tool).is_file()))
+        .copied()
+}
+
+/// A container mapped for furnishing, closed when it goes out of scope.
+///
+/// The guard exists because the name is machine-global while the mapping is not
+/// transactional. Without it, a Ctrl-C or an OOM kill between the open and the close
+/// leaves the mapping live, and then *every* later run gets as far as the wipe and the
+/// fill before failing with "name is invalid or still in use" -- a second destroyed
+/// disk, reported in terms of an internal mapper name the operator has never seen.
+/// `crate::payload::PayloadMount` already does this for its mount; this is the same
+/// shape for a mapping.
+struct FurnishMapping {
+    name: String,
+    path: PathBuf,
+    /// False under a dry runner, where nothing was really mapped.
+    live: bool,
+    closed: bool,
+}
+
+impl FurnishMapping {
+    /// Map `loop_dev` through `header` under a name nothing else is using.
+    fn open<R: Runner>(
+        sys: &mut Sys<R>,
+        header: &Path,
+        loop_dev: &Path,
+        passphrase: &[u8],
+        name: String,
+    ) -> Result<Self, ProvisionError> {
+        let live = sys.runner().is_live();
+        let path = sys.luks_open(header, loop_dev, &name, passphrase, false)?;
+        Ok(Self {
+            name,
+            path,
+            live,
+            closed: false,
+        })
+    }
+
+    /// The `/dev/mapper/...` path.
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Close now, reporting failure, rather than swallowing it at drop.
+    fn close<R: Runner>(mut self, sys: &mut Sys<R>) -> Result<(), ProvisionError> {
+        sys.luks_close(&self.name)?;
+        // Only after it succeeded, so a close that fails because the filesystem is
+        // still busy still gets the drop handler's warning and its recovery line.
+        self.closed = true;
+        Ok(())
+    }
+}
+
+impl Drop for FurnishMapping {
+    fn drop(&mut self) {
+        if self.closed || !self.live {
+            return;
+        }
+        // Best effort, and never a panic: a drop that panics while another error is
+        // unwinding aborts the process and loses the error that mattered.
+        let mut sys = Sys::new(oubliette_sys::Live);
+        if let Err(e) = sys.luks_close(&self.name) {
+            eprintln!(
+                "warning: could not close the temporary mapping {}: {e}\n  \
+                 Run `cryptsetup close {}` before provisioning again, or the next run \
+                 will fail after the device has been written.",
+                self.name, self.name
+            );
+        }
+    }
+}
+
+/// A mapper name no other container, run, or process is using.
+///
+/// The name is machine-global, so a fixed one collides three ways: with a mapping left
+/// behind by an interrupted run, with a second `provision` running on another stick,
+/// and with this project's own end-to-end tests, which call `provision` from parallel
+/// threads (`Scratch::namespaced` and `LoopDevice::new(tag)` exist to make exactly
+/// that safe, and a fixed name here would have undone both).
+fn furnish_mapper_name(container: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let safe: String = container
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("oubliette-furnish-{}-{n}-{safe}", std::process::id())
+}
 
 /// Create and populate the filesystem inside a freshly formatted container.
 ///
@@ -593,8 +772,10 @@ const FURNISH_MAPPER: &str = "oubliette-provision";
 /// None of the three initramfs families creates anything. Each was read rather than
 /// assumed, and each wants something different in the same filesystem:
 ///
-/// - **casper** accepts any block device at `/dev/disk/by-label/writable` and uses the
-///   filesystem's root as the overlay. It has no parameter for the label.
+/// - **casper** accepts any block device at `/dev/disk/by-label/writable`, mounts it at
+///   `/cow`, and then moves everything at its root into `upper/` unless that directory
+///   already exists -- see [`oubliette_boot::CASPER_UPPER_DIR`], which is why one of
+///   the directories created here belongs to casper and not to us.
 /// - **dracut** is pointed at the device by name, but `do_live_overlay()` requires the
 ///   overlay to exist already -- a writable regular file, or a directory with a sibling
 ///   `ovlwork`. If neither is there it warns "All root filesystem changes will be lost
@@ -604,7 +785,8 @@ const FURNISH_MAPPER: &str = "oubliette-provision";
 ///   just found.
 ///
 /// So one ext4 labeled [`oubliette_boot::PERSISTENCE_LABEL`] carrying an overlay
-/// directory, its work directory, and a `persistence.conf` satisfies all three. The
+/// directory, its work directory, casper's `upper` and `work`, and a
+/// `persistence.conf` satisfies all three *and* survives a casper boot. The
 /// alternative is a stick that unlocks correctly and saves nothing, which is the
 /// failure this project goes out of its way not to ship.
 ///
@@ -613,11 +795,15 @@ const FURNISH_MAPPER: &str = "oubliette-provision";
 /// Device-mapper, on the machine doing the provisioning. There is no way around it: a
 /// filesystem can only be written into a LUKS container through the mapping, so
 /// "usable encrypted persistence" and "provisioning needs device-mapper" are the same
-/// statement. `check_device_mapper` says so before anything is written.
+/// statement. [`check_device_mapper`] establishes it before anything is written.
 ///
-/// The mapping and the mount are torn down whatever happens, and in that order.
+/// The mount is released first and the mapping second -- that order and not the other,
+/// because closing a mapping whose filesystem is still mounted fails. Both are torn
+/// down on every path that reached them, including a panic, via [`FurnishMapping`] and
+/// the explicit unmount below.
 fn furnish_container<R: Runner>(
     sys: &mut Sys<R>,
+    container: &str,
     header: &Path,
     loop_dev: &Path,
     passphrase: &[u8],
@@ -625,17 +811,32 @@ fn furnish_container<R: Runner>(
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), ProvisionError> {
     progress("  creating the filesystem inside it");
-    let mapper = sys.luks_open(header, loop_dev, FURNISH_MAPPER, passphrase, false)?;
+    let mapping = FurnishMapping::open(
+        sys,
+        header,
+        loop_dev,
+        passphrase,
+        furnish_mapper_name(container),
+    )?;
 
-    let result = furnish_open_container(sys, &mapper, scratch);
+    let result = furnish_open_container(sys, mapping.path(), scratch);
+    let closed = mapping.close(sys);
 
-    // Close whatever happened above. A leaked mapping holds the loop device open, so
-    // the detach that follows this call would fail too and the error reported would be
-    // about a loop device rather than about whatever actually went wrong.
-    let closed = sys.luks_close(FURNISH_MAPPER);
-    result?;
-    closed?;
-    Ok(())
+    // Both errors reach the operator. Reporting only the first hid the fact that a
+    // busy unmount leaves the mapping open too, which is what then holds the bounded
+    // loop device and makes the detach fail with a third error about something else
+    // again.
+    match (result, closed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(()), Err(e)) => Err(e),
+        (Err(e), Err(close_err)) => {
+            progress(&format!(
+                "  warning: the mapping could not be closed either: {close_err}"
+            ));
+            Err(e)
+        }
+    }
 }
 
 /// The part that runs with the container mapped: format, populate, unmount.
@@ -646,39 +847,67 @@ fn furnish_open_container<R: Runner>(
 ) -> Result<(), ProvisionError> {
     sys.make_filesystem(mapper, Filesystem::Ext4, oubliette_boot::PERSISTENCE_LABEL)?;
 
-    // Under a dry runner nothing was formatted, so there is nothing to mount and the
-    // recorded command list is the point. Mounting would fail on a path that does not
-    // exist and tell us nothing.
-    if !sys.runner().is_live() {
-        return Ok(());
+    let mountpoint = scratch.dir().join("furnish");
+    if sys.runner().is_live() {
+        std::fs::create_dir_all(&mountpoint).map_err(|source| ProvisionError::Furnish {
+            what: format!("creating the mount point {}", mountpoint.display()),
+            source,
+        })?;
     }
 
-    let mountpoint = scratch.dir().join("furnish");
-    std::fs::create_dir_all(&mountpoint).map_err(ProvisionError::Scratch)?;
+    // Recorded under a dry runner as well as executed under a live one. A dry run is
+    // the plan an operator reads before letting this touch a disk, so leaving the
+    // mount and the unmount out of it under-reported the plan by two commands of five
+    // -- and it meant no unit test could notice the unmount going missing, because
+    // there was nothing in the recorded list to assert about.
     sys.mount(mapper, &mountpoint, "ext4")?;
 
-    let populated = populate_container(&mountpoint);
+    let populated = if sys.runner().is_live() {
+        populate_container(&mountpoint)
+    } else {
+        Ok(())
+    };
     let unmounted = sys.unmount(&mountpoint);
-    let _ = std::fs::remove_dir(&mountpoint);
+    if sys.runner().is_live() {
+        let _ = std::fs::remove_dir(&mountpoint);
+    }
     populated?;
     unmounted?;
     Ok(())
 }
 
 /// Write what each family looks for into a mounted container filesystem.
+///
+/// Five entries, three families, and only two of them are ours. See
+/// [`oubliette_boot::CASPER_UPPER_DIR`] for why casper's `upper` is created by us: its
+/// absence is what triggers the migration that would move the other two families'
+/// markers out from under them on the first casper boot.
 fn populate_container(root: &Path) -> Result<(), ProvisionError> {
-    // Trailing-slash-free join: the constants carry a leading slash because that is how
-    // dracut's parameter spells them, and Path::join would treat them as absolute.
-    let overlay = root.join(oubliette_boot::OVERLAY_DIR.trim_start_matches('/'));
-    let work = root.join(oubliette_boot::OVERLAY_WORK_DIR.trim_start_matches('/'));
-    for dir in [&overlay, &work] {
-        std::fs::create_dir_all(dir).map_err(ProvisionError::Scratch)?;
+    // The constants carry a leading slash because that is how dracut's and casper's
+    // own parameters spell them, and `Path::join` would treat them as absolute.
+    for dir in [
+        oubliette_boot::OVERLAY_DIR,
+        oubliette_boot::OVERLAY_WORK_DIR,
+        oubliette_boot::CASPER_UPPER_DIR,
+        oubliette_boot::CASPER_WORK_DIR,
+    ] {
+        let path = root.join(dir.trim_start_matches('/'));
+        std::fs::create_dir_all(&path).map_err(|source| ProvisionError::Furnish {
+            what: format!("creating {dir} inside the container"),
+            source,
+        })?;
     }
     std::fs::write(
         root.join(oubliette_boot::PERSISTENCE_CONF),
         oubliette_boot::PERSISTENCE_CONF_BODY,
     )
-    .map_err(ProvisionError::Scratch)?;
+    .map_err(|source| ProvisionError::Furnish {
+        what: format!(
+            "writing {} inside the container",
+            oubliette_boot::PERSISTENCE_CONF
+        ),
+        source,
+    })?;
     Ok(())
 }
 
@@ -802,11 +1031,107 @@ mod tests {
                  {line}"
             );
             assert!(
-                line.contains(&format!("/dev/mapper/{FURNISH_MAPPER}")),
+                line.contains("/dev/mapper/oubliette-furnish-"),
                 "the filesystem must go inside the mapping, not onto the raw extent: \
                  {line}"
             );
         }
+
+        // Distinct names, not one shared one. A fixed name collides with a mapping an
+        // interrupted run left behind, with a second provision on another stick, and
+        // with this crate's own end-to-end tests, which provision from parallel
+        // threads.
+        let mut names: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.starts_with("cryptsetup open"))
+            .filter_map(|l| {
+                // Not the last token: the recorded form ends with the redaction
+                // marker standing in for the passphrase on stdin.
+                l.split_whitespace()
+                    .find(|w| w.starts_with("oubliette-furnish-"))
+            })
+            .collect();
+        let before = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            before,
+            "two containers were mapped under the same name: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_tool_is_caught_before_anything_is_written() {
+        // The whole point of the pre-flight: mkfs.ext4, mount and umount are reached
+        // only at the very end, after the partition table has been rewritten and the
+        // persistence partition filled. Discovering one is absent then costs the disk.
+        assert_eq!(
+            missing_tool(&[]),
+            Some(REQUIRED_TOOLS[0]),
+            "an empty PATH should fail on the first required tool"
+        );
+
+        // And a directory holding one of them satisfies that one and no other.
+        let scratch = crate::scratch::Scratch::unique_for_test("tool-check").expect("scratch");
+        let stand_in = scratch.put(REQUIRED_TOOLS[0], b"#!/bin/sh\n").expect("put");
+        let found = missing_tool(std::slice::from_ref(&scratch.dir().to_path_buf()));
+        assert_eq!(
+            found,
+            Some(REQUIRED_TOOLS[1]),
+            "only {} was on the path, so the next tool should be the one reported",
+            REQUIRED_TOOLS[0]
+        );
+        drop(stand_in);
+        std::fs::remove_dir_all(scratch.dir()).ok();
+    }
+
+    #[test]
+    fn the_pre_flight_covers_every_program_provisioning_runs() {
+        // A list that drifts from the code is worse than no list: it reads like a
+        // guarantee. Every tool named here must be one oubliette-sys actually invokes.
+        let sys_src = include_str!("../../oubliette-sys/src/lib.rs");
+        for tool in REQUIRED_TOOLS {
+            assert!(
+                sys_src.contains(&format!("Invocation::new(\n            \"{tool}\""))
+                    || sys_src.contains(&format!("Invocation::new(\"{tool}\""))
+                    || sys_src.contains(&format!("\"{tool}\",")),
+                "{tool} is in the pre-flight but oubliette-sys never runs it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_container_filesystem_is_mounted_and_unmounted_in_the_plan() {
+        // A dry run is the plan an operator reads before letting this touch a disk, so
+        // it has to carry every step. It also makes the unmount assertable: with the
+        // mount missing from the recorded list, deleting the unmount from the code
+        // broke nothing that any test could see.
+        let r = recipe();
+        let (lines, _) = dry_run(&r, true);
+        let mounts = lines.iter().filter(|l| l.starts_with("mount ")).count();
+        let unmounts = lines.iter().filter(|l| l.starts_with("umount ")).count();
+        assert_eq!(
+            mounts,
+            r.containers.len(),
+            "expected one mount per container:\n{lines:#?}"
+        );
+        assert_eq!(
+            unmounts, mounts,
+            "{mounts} mounts and {unmounts} unmounts:\n{lines:#?}"
+        );
+        // And in that order, per container: closing a mapping whose filesystem is
+        // still mounted fails.
+        let first_mount = lines.iter().position(|l| l.starts_with("mount ")).unwrap();
+        let first_unmount = lines.iter().position(|l| l.starts_with("umount ")).unwrap();
+        let first_close = lines
+            .iter()
+            .position(|l| l.starts_with("cryptsetup close"))
+            .unwrap();
+        assert!(
+            first_mount < first_unmount && first_unmount < first_close,
+            "mount {first_mount}, umount {first_unmount}, close {first_close}:\n{lines:#?}"
+        );
     }
 
     #[test]

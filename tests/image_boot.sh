@@ -229,6 +229,20 @@ ok "oubliette-selftest.service ran to completion inside the booted image"
 [ "$(exp server)" = "200" ] || fail "the installer server answered '$(exp server)', not 200"
 ok "the installer's server answers on loopback"
 
+# Without device-mapper the installer refuses to provision at all, and in this image it
+# comes from one overlay file that nothing else in the build verifies. A green image
+# with a broken modules-load.d is exactly the failure this asserts away.
+[ "$(exp device-mapper)" = "usable" ] ||
+    fail "device-mapper is '$(exp device-mapper)' in the booted image, so \
+\`oubliette provision\` would refuse. /etc/modules-load.d/oubliette.conf should have \
+loaded dm_mod and dm_crypt."
+ok "device-mapper is usable in the booted image, so provisioning can furnish containers"
+
+[ "$(exp mkfs-ext4)" = "yes" ] ||
+    fail "mkfs.ext4 is missing from the image, and provisioning runs it after the \
+disk has been repartitioned"
+ok "mkfs.ext4 is in the image"
+
 [ "$(exp token-length)" = "32" ] ||
     fail "the page carried a '$(exp token-length)'-character token, expected 32"
 ok "the page carries a 32-character per-run token"

@@ -68,11 +68,19 @@ fi
 WORK=$(mktemp -d)
 LOOP=""
 LOOPS_BEFORE=""
+SANDBOX_MAPPER=""
 cleanup() {
-    # The sandbox lives inside a mount namespace that dies with the unshare, so there
-    # is nothing to unmount here. What does outlive it: the loop devices the helper
-    # attached for the container extents, the stick's own loop device, and the
-    # /dev/disk/by-uuid link stood up for it.
+    # The sandbox's mounts die with the unshare, but a device-mapper name does not:
+    # it is global, so a mapping the sandbox opened and did not close outlives it, and
+    # it holds the loop device below open. Closing it first is what makes the detach
+    # that follows actually work -- and what stops the next run of this script finding
+    # a stale mapper over a loop device whose backing file has been deleted.
+    if [ -n "${SANDBOX_MAPPER:-}" ]; then
+        cryptsetup close "$SANDBOX_MAPPER" 2> /dev/null || true
+    fi
+    # What else outlives it: the loop devices the helper attached for the container
+    # extents, the stick's own loop device, and the /dev/disk/by-uuid link stood up
+    # for it.
     if [ -n "$LOOPS_BEFORE" ]; then
         for dev in $(losetup -a 2> /dev/null | cut -d: -f1); do
             case " $LOOPS_BEFORE " in
@@ -216,46 +224,58 @@ for t in unshare chroot mount; do
     command -v "$t" > /dev/null 2>&1 || require "$t is not installed"
 done
 
-HAVE_STICK=no
-if grep -qw device-mapper /proc/devices 2> /dev/null; then
-    missing=""
-    for t in losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 cryptsetup blkid mtype; do
-        command -v "$t" > /dev/null 2>&1 || missing="$missing $t"
-    done
-    if [ -n "$missing" ]; then
-        require "device-mapper is here but these are not:$missing"
-    fi
-    HAVE_STICK=yes
-elif [ "${OUBLIETTE_REQUIRE_E2E:-}" = "1" ]; then
-    echo "FAIL: OUBLIETTE_REQUIRE_E2E=1 but there is no device-mapper in /proc/devices," >&2
-    echo "      so no stick can be provisioned (try: modprobe dm_mod)" >&2
-    exit 1
+# shellcheck source=tests/lib-device-mapper.sh
+. "$ROOT/tests/lib-device-mapper.sh"
+
+# Whether a stick can be provisioned at all. Anything short of that degrades to the
+# tier that needs none of it, rather than skipping the script: a host missing one
+# provisioning tool should still get the ORDER and plumbing checks, which is where the
+# bug this feature shipped with lived.
+HAVE_STICK=yes
+stick_blocker=""
+if ! device_mapper_usable; then
+    stick_blocker="device-mapper is not usable: $(device_mapper_reason)"
 else
-    echo "note: no device-mapper in /proc/devices, so the checks that need a" >&2
-    echo "      provisioned stick are skipped. The rest still run." >&2
+    for t in losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 cryptsetup blkid mtype; do
+        command -v "$t" > /dev/null 2>&1 ||
+            stick_blocker="$stick_blocker${stick_blocker:+, }$t is not installed"
+    done
 fi
 
-if ! ensure_current "$OUBLIETTE" build -p oubliette-cli; then
-    echo "FAIL: $OUBLIETTE is missing or could not be rebuilt." >&2
-    echo "      Run: cargo build -p oubliette-cli" >&2
-    exit 1
+if [ -n "$stick_blocker" ]; then
+    HAVE_STICK=no
+    if [ "${OUBLIETTE_REQUIRE_E2E:-}" = "1" ]; then
+        echo "FAIL: OUBLIETTE_REQUIRE_E2E=1 but no stick can be provisioned:" >&2
+        echo "      $stick_blocker" >&2
+        exit 1
+    fi
+    echo "note: $stick_blocker," >&2
+    echo "      so the checks that need a provisioned stick are skipped." >&2
+    echo "      The ORDER rewrite and the hook's plumbing still run." >&2
 fi
 
 if [ "$HAVE_STICK" = "no" ]; then
-    # The placeholder archive built above carries the real helper and the real hooks,
-    # which is everything the sandbox needs without a vault to talk to.
+    # The placeholder archive carries the real helper and the real hooks, which is
+    # everything the sandbox needs when there is no vault to talk to.
     printf 'OUBLIETTE_MAPPER=oubliette\n' >> "$WORK/placeholder.conf"
-    dump_archive "$WORK/placeholder.conf" "$WORK/sandbox.img"
+    dump_archive "$WORK/placeholder.conf" "$WORK/sandbox.img" ||
+        fail "building the placeholder archive failed"
     if unshare -m sh "$ROOT/tests/initramfs_sandbox.sh" outside \
-        "$WORK/sandbox" "$WORK/sandbox.img" "" \
+        "$WORK/sandbox" "$WORK/sandbox.img" no "" \
         "$ROOT/tests/initramfs_sandbox.sh"; then
-        ok "the hooks behave in a sandbox (without a stick: no device-mapper here)"
+        ok "the hooks behave in a sandbox (without a stick: $stick_blocker)"
     else
         fail "the in-sandbox checks failed (their own output is above)"
     fi
     echo
     echo "$checks checks passed"
     exit 0
+fi
+
+if ! ensure_current "$OUBLIETTE" build -p oubliette-cli; then
+    echo "FAIL: $OUBLIETTE is missing or could not be rebuilt." >&2
+    echo "      Run: cargo build -p oubliette-cli" >&2
+    exit 1
 fi
 
 MIB=$((1024 * 1024))
@@ -322,6 +342,10 @@ MTOOLS_SKIP_CHECK=1 mtype -i "${LOOP}p1" ::/EFI/oubliette/oubliette.img \
 [ -s "$WORK/stick.img.cpio" ] || fail "the installed archive is empty"
 ok "the archive provisioning installed is readable off the ESP"
 
+# The name the hooks will map the container under, so cleanup can close it even if the
+# sandbox dies partway through.
+SANDBOX_MAPPER=$(grep '^OUBLIETTE_MAPPER=' "$WORK/boot.conf" | cut -d= -f2)
+
 UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$WORK/boot.conf" | cut -d= -f2)
 [ -n "$UUID" ] || fail "boot.conf has no payload UUID"
 # The helper finds the stick through /dev/disk/by-uuid, which udev does not populate
@@ -332,7 +356,7 @@ ln -sf "${LOOP}p2" "/dev/disk/by-uuid/$UUID"
 
 cp "$WORK/pw.txt" "$WORK/test-pw"
 if unshare -m sh "$ROOT/tests/initramfs_sandbox.sh" outside \
-    "$WORK/sandbox" "$WORK/stick.img.cpio" "$WORK/test-pw" \
+    "$WORK/sandbox" "$WORK/stick.img.cpio" yes "$WORK/test-pw" \
     "$ROOT/tests/initramfs_sandbox.sh"; then
     ok "the hooks behave in a sandbox built from the installed archive"
 else

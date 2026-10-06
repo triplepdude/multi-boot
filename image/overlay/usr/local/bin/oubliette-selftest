@@ -55,6 +55,24 @@ say kiosk "$(systemctl is-active oubliette-kiosk.service)"
 say installer-unit "$(systemctl is-active oubliette-installer.service)"
 say oubliette "$(oubliette --version 2>&1 | head -1)"
 
+# Device-mapper, which `oubliette provision` refuses without: every container gets a
+# filesystem created inside it, and that can only be written through the mapping. In
+# this image it comes from /etc/modules-load.d/oubliette.conf, and nothing else here
+# asks for it -- so without this fact a typo in a module name, or a kernel whose
+# dm_mod is missing, would leave a green image build and an installer that stops on
+# the user's machine. Tested by opening the control node rather than by grepping
+# /proc/devices, which is the same test provisioning makes.
+say device-mapper "$(
+    if (exec 3<> /dev/mapper/control) 2> /dev/null; then
+        echo usable
+    elif [ -e /dev/mapper/control ]; then
+        echo present-but-unopenable
+    else
+        echo absent
+    fi
+)"
+say mkfs-ext4 "$(command -v mkfs.ext4 > /dev/null 2>&1 && echo yes || echo no)"
+
 # The serial port is for output only. systemd reads console=ttyS0 from the kernel
 # command line and would otherwise offer a login there, and root has no password --
 # which on server hardware, where a serial port is often wired to a BMC, is a root
