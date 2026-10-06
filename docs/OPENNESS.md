@@ -88,8 +88,14 @@ It shells out rather than binding libraries, so these matter as much as the Rust
 | `losetup` | util-linux | bounded loop devices |
 | `mkfs.vfat` | dosfstools | the ESP |
 | `mkfs.exfat` | exfatprogs | the payload partition |
+| `mkfs.ext4` | e2fsprogs | the filesystem inside each persistence container |
+| `mount`, `umount` | util-linux | writing each family's overlay markers into a container |
 | `partprobe` | GNU parted | re-reading the partition table |
 | GRUB | GNU GRUB | the bootloader |
+
+Plus one kernel capability rather than a package: **device-mapper**. A filesystem can
+only be written into a LUKS container through the mapping, so provisioning cannot do
+without it, and it checks before it writes anything.
 
 All are standard, widely packaged, and built from source by every distribution that ships
 them. Shelling out is deliberate: `cryptsetup` the binary is what distributions audit,

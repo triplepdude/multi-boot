@@ -46,8 +46,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cryptsetup-bin dosfstools exfatprogs exfat-fuse gdisk parted xorriso \
-            grub-common grub2-common grub-efi-amd64-bin mtools cpio \
+            grub-common grub2-common grub-efi-amd64-bin mtools cpio e2fsprogs \
             qemu-system-x86 ovmf
+      - name: whether device-mapper is available
+        # Provisioning creates a filesystem inside every container, which can only be
+        # written through the mapping, so without this every provisioning test skips --
+        # and because OUBLIETTE_REQUIRE_E2E=1 turns a skip into a failure, the job
+        # would go red for an environment reason rather than a code one. Asserted
+        # rather than assumed, for the same reason the exFAT probe below exists: the
+        # alternative is being green by accident, with nothing in the workflow checking
+        # the one capability the whole feature rests on.
+        run: |
+          sudo modprobe dm_mod 2>/dev/null || true
+          if sudo sh -c 'exec 3<>/dev/mapper/control' 2>/dev/null; then
+            echo "device-mapper is usable"
+          else
+            echo "::error::device-mapper is not usable on this runner, so no"
+            echo "::error::provisioning test can run. /dev/mapper/control:"
+            ls -l /dev/mapper/control || echo "  (absent)"
+            exit 1
+          fi
       - name: how exFAT will be mounted
         # exfatprogs supplies mkfs and fsck; neither mounts anything. The hosted
         # runners' kernels have no exfat module, which is why OUBLIETTE_REQUIRE_EXFAT

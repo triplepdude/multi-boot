@@ -46,10 +46,13 @@ for t in qemu-system-x86_64 losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 crypts
 done
 
 # Provisioning creates a filesystem inside every container, which can only be written
-# through the device-mapper mapping. A container usually has no device-mapper, so this
-# is a skip like the others rather than a failure.
-if ! grep -qw device-mapper /proc/devices 2> /dev/null; then
-    require "no device-mapper in /proc/devices (try: modprobe dm_mod)"
+# through the device-mapper mapping. A container usually cannot, so this is a skip like
+# the others rather than a failure. The same question provisioning itself asks: see
+# tests/lib-device-mapper.sh.
+# shellcheck source=tests/lib-device-mapper.sh
+. "$ROOT/tests/lib-device-mapper.sh"
+if ! device_mapper_usable; then
+    require "device-mapper is not usable: $(device_mapper_reason)"
 fi
 [ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
 [ -r "$OVMF_VARS" ] || require "$OVMF_VARS is not readable (install ovmf)"

@@ -57,17 +57,24 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
-/// Returns true when the test should bow out.
-/// Does this kernel have device-mapper?
+/// Can a container actually be mapped here?
 ///
-/// Provisioning now needs it: every container has a filesystem created inside it, and
-/// that can only be written through the mapping. A container usually has no
-/// device-mapper, so this is a skip rather than a failure -- the same judgement the
-/// rest of this file already makes about root and the provisioning tools.
+/// Provisioning needs it: every container has a filesystem created inside it, and that
+/// can only be written through the mapping. A container usually cannot, so this is a
+/// skip rather than a failure -- the same judgement the rest of this file already makes
+/// about root and the provisioning tools.
+///
+/// Opening `/dev/mapper/control` rather than grepping `/proc/devices`, which is the
+/// same test `provision::check_device_mapper` makes and for the same reasons: the two
+/// disagree in both directions, and a test that skipped on a different condition than
+/// the code refuses on would either skip where provisioning works or run where it
+/// cannot.
 fn have_device_mapper() -> bool {
-    std::fs::read_to_string("/proc/devices")
-        .map(|d| d.split_whitespace().any(|w| w == "device-mapper"))
-        .unwrap_or(false)
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/mapper/control")
+        .is_ok()
 }
 
 fn skip() -> bool {

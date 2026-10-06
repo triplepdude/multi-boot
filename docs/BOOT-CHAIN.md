@@ -114,7 +114,8 @@ implementation details.
 persistence volume needs no change to casper whatsoever: unlock the container before
 casper's premount stage so the inner filesystem appears as `/dev/mapper/<name>` with its
 `writable` label, and boot with `persistent`. The only thing to inject is the unlock
-step, not any persistence logic.
+step, not any persistence logic — though the filesystem inside has to be laid out to
+suit all three families at once, which is its own section below.
 
 Worth knowing: casper's *file*-based persistence (a `casper-rw` file rather than a
 labeled partition) only works on vfat — `find_cow_device()` filters
@@ -130,7 +131,7 @@ Fedora live ISO can do encrypted persistence with nothing but kernel parameters:
 
 ```
 rd.luks.uuid=<uuid> rd.luks.name=<uuid>=oubliette
-rd.live.overlay=/dev/mapper/oubliette:/overlay.img
+rd.live.overlay=/dev/mapper/oubliette:/overlayfs
 ```
 
 Three traps here, all of which have bitten people:
@@ -181,9 +182,43 @@ The unlock gets you a block device. Every one of the three families then looks f
 POSIX filesystem on it, each wants something different, and **none of them creates
 anything**. Read out of each one's source:
 
-**casper** accepts any block device at `/dev/disk/by-label/writable` and uses the
-filesystem's root as the overlay. There is no parameter to change the label, so
-`writable` is the one everything else has to accommodate.
+**casper** accepts any block device at `/dev/disk/by-label/writable`. There is no
+parameter to change the label, so `writable` is the one everything else has to
+accommodate.
+
+What it then does with the filesystem is the part worth getting right, and it is not
+what the label suggests. casper mounts the container at `/cow` and, in
+`scripts/casper`, **moves everything at the root into `upper/`** before mounting
+overlayfs:
+
+```sh
+if [ ! -d /cow/upper ]; then
+    mkdir -p /cow/upper
+    for cow_content in /cow/*
+    do
+        case "$cow_content" in
+        /cow/lost+found|/cow/upper|/cow/log|/cow/crash|/cow/install-logs-*) continue ;;
+        esac
+        mv "$cow_content" /cow/upper
+    done
+fi
+mkdir -p /cow/work
+...
+mount -t overlay -o "upperdir=/cow/upper,lowerdir=$mounts,workdir=/cow/work" "/cow" "$rootmnt"
+```
+
+The exclusion list does not cover `/overlayfs`, `/ovlwork` or `persistence.conf`. So a
+container furnished without `upper/` loses all three on its **first** casper
+persistence boot, and dracut and live-boot then find nothing — dracut silently, because
+the generated menu passes `rd.live.overlay.nouserconfirmprompt=1`. Provisioning
+therefore creates `upper/` and `work/` as well, which makes `[ ! -d /cow/upper ]` false
+and stops the migration ever running. `tests/initramfs_sandbox.sh` replays that loop
+verbatim against a freshly provisioned container and asserts the other families'
+markers survive it.
+
+This was missed first time round: an earlier revision of this document asserted casper
+"uses the filesystem's root as the overlay", which is true only of casper from before
+it moved to overlayfs, and the code was written to match the document.
 
 **dracut.** `do_live_overlay()` in `90dmsquash-live/dmsquash-live-root.sh` mounts the
 device from `rd.live.overlay=<dev>:<path>` and then requires `<path>` to exist already,
@@ -218,8 +253,9 @@ root persistent. Its other defaults need no help: `PERSISTENCE_ENCRYPTION` defau
 `none`, which is what permits an already-opened mapping, `PERSISTENCE_METHOD` to
 `overlay`, and `PERSISTENCE_STORAGE` to `filesystem,file`.
 
-So one ext4 labeled `writable`, holding `/overlayfs`, `/ovlwork` and
-`persistence.conf`, satisfies all three. `oubliette provision` creates it inside each
+So one ext4 labeled `writable`, holding `/overlayfs`, `/ovlwork`, `/upper`, `/work`
+and `persistence.conf`, satisfies all three — two of those five being casper's and not
+ours. `oubliette provision` creates it inside each
 container immediately after formatting it, while the bounded loop device and the
 detached header are both still to hand.
 
