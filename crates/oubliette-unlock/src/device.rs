@@ -15,6 +15,51 @@ use std::path::{Path, PathBuf};
 
 use oubliette_vault::DataExtent;
 
+/// The argument vector for `cryptsetup open` against a detached header.
+///
+/// Extracted so the read-only flag is asserted on the vector that is actually executed
+/// rather than on the source text. `open_container` runs real commands, so there is no
+/// dry runner here to record them, and the spelling of this one flag was wrong for the
+/// whole life of this file.
+///
+/// `--readonly`, one word. cryptsetup has no `--read-only`: given it, cryptsetup prints
+/// its usage and exits without opening anything, so the read-only role never opened at
+/// boot at all. losetup -- used a few lines above it, in the same function -- really
+/// does spell the same idea `--read-only`, which is how both came to be written the
+/// same way.
+///
+/// Measured against the installed binary:
+///
+/// ```text
+/// cryptsetup open --header /dev/null /dev/null x --read-only -
+///   -> "Usage: cryptsetup [-?VqrvyN] ..."      (never parsed the arguments)
+/// cryptsetup open --header /dev/null /dev/null x --readonly -
+///   -> "Device /dev/null is not compatible."   (got past option parsing)
+/// ```
+///
+/// `oubliette_sys` was corrected for this and carries the same note. This copy, in the
+/// statically linked helper that is the one that actually runs at boot, was missed.
+fn cryptsetup_open_args(
+    header: &Path,
+    loop_dev: &str,
+    mapper: &str,
+    read_only: bool,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "open".into(),
+        "--header".into(),
+        header.as_os_str().to_owned(),
+        loop_dev.into(),
+        mapper.into(),
+    ];
+    if read_only {
+        args.push("--readonly".into());
+    }
+    // The passphrase comes from stdin, never argv.
+    args.push("-".into());
+    args
+}
+
 /// Things that can go wrong down here.
 #[derive(Debug)]
 pub enum DeviceError {
@@ -265,17 +310,19 @@ pub fn open_container(
     let loop_dev = String::from_utf8_lossy(&loop_out.stdout).trim().to_string();
 
     let mut cs = std::process::Command::new(&cryptsetup);
-    cs.arg("open")
-        .arg("--header")
-        .arg(&header_path)
-        .arg(&loop_dev)
-        .arg(mapper);
-    if read_only {
-        cs.arg("--read-only");
-    }
-    cs.arg("-")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped());
+    cs.args(cryptsetup_open_args(
+        &header_path,
+        &loop_dev,
+        mapper,
+        read_only,
+    ))
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    // Captured because the error below reports it. Without this, cryptsetup's
+    // stderr goes to the console and `out.stderr` is empty, so a failure at boot
+    // read "cryptsetup:" and nothing else -- in an initramfs, where that message
+    // is all anybody gets.
+    .stderr(std::process::Stdio::piped());
 
     let mut child = cs.spawn().map_err(|source| DeviceError::Io {
         what: "running cryptsetup".into(),
@@ -314,6 +361,43 @@ pub fn open_container(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cryptsetup_is_given_the_readonly_spelling_it_accepts() {
+        // cryptsetup: one word. This is the flag the statically linked helper hands
+        // cryptsetup at boot, and it was `--read-only` -- which cryptsetup answers with
+        // its usage text, so the read-only role could never open. Asserted on the real
+        // argument vector, and in both directions, because "--read-only" contains
+        // neither "--readonly" nor the reverse: checking only for the good spelling
+        // would pass while the bad one was also being passed, and checking only for the
+        // absence of the bad one would pass if the flag vanished entirely.
+        let args = cryptsetup_open_args(Path::new("/run/h.hdr"), "/dev/loop3", "oubl", true);
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(strs.iter().any(|a| a == "--readonly"), "{strs:?}");
+        assert!(!strs.iter().any(|a| a == "--read-only"), "{strs:?}");
+
+        // The rest of the vector, because a flag in the wrong place is not a flag.
+        assert_eq!(strs[0], "open");
+        assert_eq!(strs[1], "--header");
+        assert_eq!(strs[2], "/run/h.hdr");
+        assert_eq!(strs[3], "/dev/loop3");
+        assert_eq!(strs[4], "oubl");
+        // The passphrase is read from stdin, so "-" must be last and must be the only
+        // thing that could be mistaken for one.
+        assert_eq!(strs.last().map(String::as_str), Some("-"));
+
+        // And a read-write open passes neither spelling.
+        let rw = cryptsetup_open_args(Path::new("/run/h.hdr"), "/dev/loop3", "oubl", false);
+        let rw: Vec<String> = rw
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!rw.iter().any(|a| a.contains("readonly")), "{rw:?}");
+        assert!(!rw.iter().any(|a| a.contains("read-only")), "{rw:?}");
+    }
 
     #[test]
     fn parent_disk_follows_the_kernel_convention() {
