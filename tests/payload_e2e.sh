@@ -124,16 +124,23 @@ printf 'one\ntwo\nthree\n' > "$WORK/pw"
     { cat "$WORK/provision.log" >&2; fail "provisioning failed"; }
 ok "provisioned the stick"
 
-# provision mints a vault salt, prints it, and tells you to save it in your recipe
-# rather than editing the file for you. Do exactly that, because copy-images --recipe
-# needs it to verify digests and the alternative is testing a workflow nobody is told
-# to use. A top-level key has to precede the first table header, hence prepending.
-SALT=$(awk '/A vault salt was generated/ { getline; gsub(/[^0-9a-f]/, ""); print; exit }' \
-    "$WORK/provision.log")
-[ ${#SALT} -eq 64 ] || fail "could not read the minted vault salt from provision output"
-printf 'vault_salt = "%s"\n' "$SALT" | cat - "$WORK/recipe.toml" > "$WORK/recipe.new"
-mv "$WORK/recipe.new" "$WORK/recipe.toml"
-ok "saved the minted vault salt into the recipe, as provision instructs"
+# provision mints a vault salt and saves it into the recipe, which is what the rest of
+# this test needs: `copy-images --recipe` verifies digests and cannot do that without it.
+#
+# This block used to scrape the salt out of provision's stdout and prepend it to the
+# recipe by hand, with a comment explaining that provision "tells you to save it in your
+# recipe rather than editing the file for you", and that doing it by hand was the only
+# way to test the workflow users are actually told to follow. That instruction was the
+# bug: nothing wrote the salt down, so `boot-install` later had none and silently
+# substituted zeroes. provision writes it now, so the workaround is gone and what is
+# asserted instead is that the tool did it.
+SALT=$(awk -F'"' '/^vault_salt =/ { print $2; exit }' "$WORK/recipe.toml")
+[ ${#SALT} -eq 64 ] ||
+    fail "provision did not save the minted vault salt into the recipe (got ${SALT:-nothing})"
+# And it is the salt provision reported, not some other value.
+grep -q "$SALT" "$WORK/provision.log" ||
+    fail "the salt in the recipe is not the one provision printed"
+ok "provision saved the minted vault salt into the recipe"
 
 # ---------------------------------------------------------------- the payload itself
 

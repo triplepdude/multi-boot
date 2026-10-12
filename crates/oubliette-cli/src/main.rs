@@ -973,17 +973,29 @@ fn cmd_provision(
         // user then loses is no better, but stdout is not where the one secret-adjacent
         // value a stick cannot be recovered without should live.
         //
-        // `catalog-add` already rewrites the recipe in place, so this is the pattern the
-        // tool follows rather than a new liberty with the user's file.
+        // `catalog-add` already rewrites the recipe in place, so editing it here is the
+        // pattern the tool follows rather than a new liberty with the user's file.
+        //
+        // One line prepended rather than `to_toml()` over the whole file, though, which
+        // was the first version of this. Serializing loses every comment, and the recipe
+        // `init` writes is mostly comments -- what each role does, what the duress
+        // passphrase destroys, why the file must stay off the stick. That is the one
+        // document a user is told to keep, and provisioning is no reason to strip it.
+        //
+        // Prepending is safe here specifically: TOML requires a top-level key to precede
+        // the first table header, so the top of the file is the only correct place for
+        // it, and this branch only runs when there is no `vault_salt` to collide with.
         //
         // A write failure is not fatal: the salt is printed either way, and refusing to
         // provision because a recipe file is read-only would be worse than saying so.
-        match recipe.to_toml().map_err(CliError::from).and_then(|toml| {
-            std::fs::write(recipe_path, &toml).map_err(|source| CliError::Write {
+        match std::fs::read_to_string(recipe_path)
+            .and_then(|existing| {
+                std::fs::write(recipe_path, format!("vault_salt = \"{hex}\"\n{existing}"))
+            })
+            .map_err(|source| CliError::Write {
                 path: recipe_path.display().to_string(),
                 source,
-            })
-        }) {
+            }) {
             Ok(()) => {
                 println!(
                     "A vault salt was generated for this stick and saved to {}:",
@@ -1431,8 +1443,26 @@ mod tests {
         .expect("a dry-run provision should succeed");
 
         // The salt is in the recipe on disk, not only on the screen.
-        let after = Recipe::from_toml(&std::fs::read_to_string(&recipe_path).unwrap())
-            .expect("the rewritten recipe must still parse");
+        let text = std::fs::read_to_string(&recipe_path).unwrap();
+        let after = Recipe::from_toml(&text).expect("the rewritten recipe must still parse");
+
+        // And the recipe is still the annotated file `init` wrote. Serializing the whole
+        // recipe back would also have saved the salt and would have thrown away every
+        // comment -- what each role does, what the duress passphrase destroys, why the
+        // file must stay off the stick -- from the one document the user is told to keep.
+        let comments_before = starter_recipe(64 * 1024 * 1024 * 1024, "flow")
+            .lines()
+            .filter(|l| l.starts_with('#'))
+            .count();
+        assert!(
+            comments_before > 10,
+            "the starter recipe is mostly comments"
+        );
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with('#')).count(),
+            comments_before,
+            "saving the salt must not strip the recipe's comments"
+        );
         let salt = after
             .vault_salt
             .as_deref()
