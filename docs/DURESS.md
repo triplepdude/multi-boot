@@ -262,12 +262,15 @@ role = "decoy"
 
 [[container]]
 name = "panic"
-bytes = 17179869184
+bytes = 0
 slot = 7
 role = "duress"
+opens = "cover"
 ```
 
-Validation refuses a `duress` role with no `decoy` declared. A duress passphrase that
+Validation refuses a `duress` role with no `decoy` declared, a `duress` entry that does
+not say what it opens, one that names a container which does not exist, and one that
+asks for a size of its own. A duress passphrase that
 opens nothing fails *visibly*, which tells the person applying the coercion that they
 have found something — worse than having no duress passphrase at all.
 

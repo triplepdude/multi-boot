@@ -311,11 +311,14 @@ bytes = $((64 * MIB))
 slot = 0
 role = "decoy"
 
+# The duress passphrase is a second passphrase for the decoy above, with no volume of
+# its own: see ContainerSpec::opens.
 [[container]]
 name = "panic"
-bytes = $((64 * MIB))
+bytes = 0
 slot = 7
 role = "duress"
+opens = "cover"
 EOF
 
 printf 'work-passphrase\ncover-passphrase\npanic-passphrase\n' > "$WORK/pw.txt"
