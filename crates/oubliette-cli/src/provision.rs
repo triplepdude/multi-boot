@@ -458,8 +458,22 @@ pub fn run<R: Runner>(
     // by a parallel list of the same checks. This one is not gated on `is_live`: it
     // touches nothing, and a dry run that skipped it would be a dry run that could not
     // tell you the recipe is unbootable.
-    crate::boot::check_menu_generates(&recipe.public_manifest()?, DEFAULT_ISO_DIR)
+    let public_preflight = recipe.public_manifest()?;
+    crate::boot::check_menu_generates(&public_preflight, DEFAULT_ISO_DIR)
         .map_err(|e| ProvisionError::Boot(e.to_string()))?;
+
+    // And the unlock helper, resolved and turned into an archive and thrown away, for
+    // the same reason and in the same spirit. It is read at the very end of
+    // provisioning; a machine without it wiped the disk, filled it, sealed the vault
+    // and only then found out. The resolved path is kept and handed to `boot::install`
+    // below rather than resolved again, so the thing that was checked is the thing that
+    // is used.
+    let unlock_helper = crate::boot::check_unlock_helper(
+        opts.unlock_helper.as_deref(),
+        &public_preflight,
+        layout.persistence().number,
+    )
+    .map_err(|e| ProvisionError::Boot(e.to_string()))?;
 
     // sgdisk speaks in sectors, so find out how big one is on this device rather
     // than assuming 512.
@@ -681,7 +695,7 @@ pub fn run<R: Runner>(
         &payload_uuid,
         DEFAULT_ISO_DIR,
         layout.persistence().number,
-        opts.unlock_helper.as_deref(),
+        Some(unlock_helper.as_path()),
         opts.scratch,
         opts.progress,
     )
@@ -1574,6 +1588,84 @@ mod tests {
         r.isos[0].recipe = oubliette_manifest::BootRecipe::Dracut;
         r.isos[0].volume_id = Some("Fedora 42 Workstation".into());
         let (lines, err) = dry_run_err(&r);
+        assert!(matches!(err, ProvisionError::Boot(_)), "{err}");
+        assert!(
+            lines.is_empty(),
+            "the disk was touched before the refusal: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_unlock_helper_is_refused_before_the_disk_is_touched() {
+        // The helper is read at the very end of provisioning, to build the archive the
+        // persistence entries append to the distribution's initrd. On a machine where it
+        // is not installed, provisioning used to wipe the partition table, make every
+        // filesystem, format both containers, fill the persistence partition with random
+        // bytes -- most of an hour on a real stick -- seal the vault, and only then stop.
+        //
+        // The installer already resolved it early, with a comment saying exactly this.
+        // The command-line path did not.
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("provision-no-helper").expect("scratch");
+        let mut noise = |_: &str| {};
+        let mut opts = Options {
+            device: PathBuf::from("/dev/sdx"),
+            secrets: secrets(),
+            keyslot_cost: KeyslotCost {
+                memory_kib: 32768,
+                iterations: 4,
+                parallel: 1,
+            },
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: false,
+            // Explicitly a path that is not there, rather than None: None would fall
+            // back to searching the usual places, and on a machine that happens to have
+            // the helper installed this test would quietly stop testing anything.
+            unlock_helper: Some(PathBuf::from("/nonexistent/oubliette-unlock")),
+        };
+        let mut sys = Sys::new(DryRun::default());
+        let err = run(&mut sys, &recipe(), &mut opts).expect_err("a missing helper must refuse");
+        let lines = sys.into_runner().lines();
+        std::fs::remove_dir_all(scratch.dir()).ok();
+
+        assert!(matches!(err, ProvisionError::Boot(_)), "{err}");
+        assert!(
+            lines.is_empty(),
+            "the disk was touched before the refusal: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_helper_that_is_not_an_elf_binary_is_refused_before_the_disk_is_touched() {
+        // `initramfs::archive` refuses a helper that is not an ELF binary, because an
+        // archive carrying something that cannot execute will not unlock anything. That
+        // refusal was also at the end, after the wipe.
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("provision-bad-helper").expect("scratch");
+        let bogus = scratch
+            .put("not-elf", b"#!/bin/sh\necho this is not an ELF binary\n")
+            .expect("write");
+        let mut noise = |_: &str| {};
+        let mut opts = Options {
+            device: PathBuf::from("/dev/sdx"),
+            secrets: secrets(),
+            keyslot_cost: KeyslotCost {
+                memory_kib: 32768,
+                iterations: 4,
+                parallel: 1,
+            },
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: false,
+            unlock_helper: Some(bogus.path().to_path_buf()),
+        };
+        let mut sys = Sys::new(DryRun::default());
+        let err = run(&mut sys, &recipe(), &mut opts).expect_err("a non-ELF helper must refuse");
+        let lines = sys.into_runner().lines();
+        drop(bogus);
+        std::fs::remove_dir_all(scratch.dir()).ok();
+
         assert!(matches!(err, ProvisionError::Boot(_)), "{err}");
         assert!(
             lines.is_empty(),

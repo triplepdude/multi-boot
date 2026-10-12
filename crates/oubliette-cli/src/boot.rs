@@ -150,6 +150,56 @@ pub fn check_menu_generates(
     Ok(())
 }
 
+/// Resolve the unlock helper and build the archive from it, before anything is written.
+///
+/// Returns the resolved path so the caller can hand the same one to [`install`] rather
+/// than resolve it a second time and possibly get a different answer.
+///
+/// The same reasoning as [`check_menu_generates`]: all three of these can fail, and all
+/// three happen at the very end of provisioning, after the partition table is gone,
+/// every filesystem is made, the persistence partition is full of random bytes and the
+/// vault is sealed. The helper may not be installed; the file may not be readable; and
+/// `initramfs::archive` refuses a helper that is not an ELF binary, because an archive
+/// carrying something that cannot execute is an archive that will not unlock anything.
+/// Finding any of that out afterwards means a wiped disk and no stick to show for it.
+///
+/// The installer already resolved the helper early for exactly this reason, with a
+/// comment saying so. The command-line path did not, so `oubliette provision` on a
+/// machine without the helper wiped the disk, spent most of an hour filling it, built
+/// the vault, and then stopped.
+///
+/// The configuration is built from the recipe, which knows the salt, the slot count and
+/// the KDF parameters before anything is written; only the payload filesystem UUID does
+/// not exist yet, and nothing about the archive depends on its value.
+pub fn check_unlock_helper(
+    given: Option<&Path>,
+    manifest: &PublicManifest,
+    persistence_partition: u32,
+) -> Result<PathBuf, BootInstallError> {
+    let helper = match given {
+        Some(path) => path.to_path_buf(),
+        None => find_unlock_helper().ok_or(BootInstallError::NoUnlockHelper)?,
+    };
+    let helper_bytes = std::fs::read(&helper).map_err(|source| BootInstallError::Io {
+        what: helper.display().to_string(),
+        source,
+    })?;
+    let boot_conf = oubliette_unlock::config::Config {
+        payload_uuid: PREFLIGHT_UUID.to_string(),
+        persistence_partition,
+        vault_slots: manifest.vault_slots,
+        vault_salt: manifest
+            .salt_bytes()
+            .map_err(|e| BootInstallError::Config(e.to_string()))?,
+        kdf: manifest.kdf_params(),
+        mapper: "oubliette".to_string(),
+    }
+    .render();
+    oubliette_boot::initramfs::archive(&helper_bytes, &boot_conf)
+        .map_err(|e| BootInstallError::Archive(e.to_string()))?;
+    Ok(helper)
+}
+
 /// Install the boot chain onto `esp_device`.
 ///
 /// `payload_fs_uuid` is the filesystem UUID of the payload partition. It is required:
