@@ -349,15 +349,63 @@ impl App {
             extra_cmdline,
         };
         if let Ok(mut cache) = self.probed.lock() {
+            // Any earlier record for this path describes bytes that are no longer
+            // there. Dropping it keeps one record per path, so the cache does not grow
+            // by one dead entry every time someone re-exports an image, and so a future
+            // reader of this map cannot find a second record to pick the wrong one of.
+            cache.retain(|_, p| p.path != out.path);
             cache.insert(key, out.clone());
         }
         Ok(out)
     }
 
     /// A previously probed image, by the path the UI refers to it by.
-    fn probed_by_path(&self, path: &str) -> Option<Probed> {
-        let cache = self.probed.lock().ok()?;
-        cache.values().find(|p| p.path == path).cloned()
+    ///
+    /// The lookup is by the file as it is *now* -- path, size and modification time --
+    /// and not by the path alone, which was the bug here. Entries are keyed on all
+    /// three, so a file replaced between two probes leaves two records under the same
+    /// path, and `values().find(|p| p.path == path)` returned whichever the hash order
+    /// happened to put first. The recipe would then carry the previous image's SHA-256,
+    /// volume identifier and initramfs family, and all three are load-bearing: the
+    /// digest is what the verification entry checks the image against, the volume
+    /// identifier is what `root=live:CDLABEL=` must match exactly, and the family is
+    /// the command line itself. A stick built from the wrong one of those does not
+    /// boot, and the reason is nowhere on it.
+    ///
+    /// This is not a hypothetical path. Replacing a download that failed verification,
+    /// or re-exporting an image under the same name, is ordinary; the UI refers to a
+    /// local image by path for as long as the page is open, and the cache lives as long
+    /// as the process.
+    ///
+    /// A miss is the answer, not a reason to re-probe: re-probing hashes the whole
+    /// file, and this is reached from `plan`, which the page calls on every slider
+    /// move. The three ways to miss are distinguished because the thing to do about
+    /// them differs.
+    fn probed_by_path(&self, path: &str) -> Result<Probed, String> {
+        // Reported with the operating system's own reason rather than as "add it
+        // again", which is no help: a file that cannot be read will not probe either,
+        // and "Permission denied" or "No such file or directory" is the thing to act
+        // on.
+        let meta = std::fs::metadata(path).map_err(|e| format!("{path} cannot be read: {e}"))?;
+        let key = cache_key(Path::new(path), &meta);
+        let cache = self
+            .probed
+            .lock()
+            .map_err(|_| format!("{path}: the probe cache is poisoned"))?;
+        if let Some(hit) = cache.get(&key) {
+            return Ok(hit.clone());
+        }
+        // An entry under a different stamp means the file was examined and has since
+        // been written to. Worth saying, because "add it again" sounds like a
+        // suggestion when the file is sitting right there and the user has no idea
+        // anything about it changed.
+        if cache.values().any(|p| p.path == path) {
+            return Err(format!(
+                "{path} has changed since it was examined, so what is known about it no \
+                 longer describes the file. Add it again."
+            ));
+        }
+        Err(format!("{path} has not been examined yet -- add it again"))
     }
 
     /// Turn the UI's selection list into the planner's.
@@ -368,9 +416,7 @@ impl App {
                 let source = match &s.source {
                     SourceRef::Catalog(id) => ImageSource::Catalog(id.clone()),
                     SourceRef::Local(path) => {
-                        let p = self.probed_by_path(path).ok_or_else(|| {
-                            format!("{path} has not been examined yet — add it again")
-                        })?;
+                        let p = self.probed_by_path(path)?;
                         ImageSource::Local {
                             name: p.name,
                             bytes: p.bytes,
@@ -740,10 +786,21 @@ mod tests {
     fn a_local_image_that_was_never_probed_says_to_add_it_again() {
         // Rather than hashing a multi-gigabyte file inside a plan call that the UI
         // makes on every slider move.
+        //
+        // The file has to exist for this to be the case it says it is: an image that
+        // cannot be read is reported with the reason it cannot be read, which is a
+        // different answer to a different question.
+        let dir = test_dir("never-probed");
+        let path = dir.join("never-probed.iso");
+        std::fs::write(&path, minimal_iso("NEVER", 0)).unwrap();
+
         let mut req = base();
-        req.selections[0].source = SourceRef::Local("/tmp/never-probed.iso".into());
+        req.selections[0].source = SourceRef::Local(path.display().to_string());
         let err = app().plan(&req).unwrap_err();
         assert!(err.contains("never-probed.iso"), "{err}");
+        assert!(err.contains("has not been examined"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -760,6 +817,147 @@ mod tests {
         req.vault_slots = 2;
         let err = app().plan(&req).unwrap_err();
         assert!(err.contains("vault slots"), "{err}");
+    }
+
+    /// The smallest thing `oubliette_iso::probe` accepts, with a volume identifier of
+    /// our choosing and `filler` bytes appended so two of them differ in length.
+    ///
+    /// Enough of an ISO9660 image to probe: a primary volume descriptor at sector 16
+    /// carrying "CD001", a 2048-byte logical block size and an empty root directory
+    /// extent. No El Torito and no family markers, so it probes as an unrecognized
+    /// image, which is all these cases need -- what is being tested is which record
+    /// comes back, not what is in it.
+    fn minimal_iso(volume_id: &str, filler: usize) -> Vec<u8> {
+        const SECTOR: usize = 2048;
+        const PVD_SECTOR: usize = 16;
+        let mut bytes = vec![0u8; SECTOR * 24 + filler];
+        let pvd = &mut bytes[PVD_SECTOR * SECTOR..(PVD_SECTOR + 1) * SECTOR];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        let id = format!("{volume_id:<32}");
+        pvd[40..72].copy_from_slice(&id.as_bytes()[..32]);
+        pvd[80..84].copy_from_slice(&24u32.to_le_bytes());
+        pvd[128..130].copy_from_slice(&2048u16.to_le_bytes());
+        // Root directory record, embedded at offset 156: an extent of zero length, so
+        // there are no entries to walk.
+        pvd[156] = 34;
+        bytes
+    }
+
+    /// A scratch directory of this test's own.
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oubliette-installer-api-{label}-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_file_rewritten_since_it_was_probed_is_not_planned_from_the_old_record() {
+        // The dangerous case, and the reason the lookup is keyed on the file rather
+        // than on the path. Replacing an image under the same name is ordinary --- a
+        // download that failed verification, a re-export --- and the page goes on
+        // referring to it by path. Planning from the record left over from the previous
+        // contents puts that image's SHA-256, volume identifier and initramfs family
+        // into the recipe. Each one is load-bearing, so the stick does not boot, and
+        // nothing on it says why.
+        let dir = test_dir("rewritten");
+        let path = dir.join("image.iso");
+        std::fs::write(&path, minimal_iso("FIRST", 0)).unwrap();
+
+        let app = app();
+        let first = app.probe(&path).unwrap();
+        assert_eq!(first.volume_id.as_deref(), Some("FIRST"));
+
+        // Rewritten, with a different length so the stamp differs whatever the
+        // filesystem's timestamp granularity turns out to be. Not re-probed: the point
+        // is what happens when the page plans without probing again.
+        std::fs::write(&path, minimal_iso("SECOND", 4096)).unwrap();
+
+        let mut req = base();
+        req.selections[0].source = SourceRef::Local(path.display().to_string());
+        let err = app
+            .plan(&req)
+            .expect_err("planning from a record that no longer describes the file");
+        assert!(err.contains("has changed since it was examined"), "{err}");
+
+        // And probing again makes it work, with the new image's identifier.
+        let second = app.probe(&path).unwrap();
+        assert_eq!(second.volume_id.as_deref(), Some("SECOND"));
+        app.plan(&req).expect("a re-probed image plans");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn probing_the_same_path_twice_leaves_one_record_for_it() {
+        // Otherwise the cache grows by a dead record every time someone re-exports an
+        // image, and every one of them is a record something could later pick the
+        // wrong one of.
+        let dir = test_dir("one-record");
+        let path = dir.join("image.iso");
+        let app = app();
+
+        std::fs::write(&path, minimal_iso("FIRST", 0)).unwrap();
+        app.probe(&path).unwrap();
+        std::fs::write(&path, minimal_iso("SECOND", 4096)).unwrap();
+        app.probe(&path).unwrap();
+
+        let cache = app.probed.lock().unwrap();
+        let for_path: Vec<&Probed> = cache
+            .values()
+            .filter(|p| p.path == path.display().to_string())
+            .collect();
+        assert_eq!(for_path.len(), 1, "{for_path:?}");
+        assert_eq!(for_path[0].volume_id.as_deref(), Some("SECOND"));
+        drop(cache);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_probed_image_that_has_not_changed_plans_without_being_probed_again() {
+        // The positive control. A lookup that refused everything would pass both cases
+        // above, and would stop the installer working at all.
+        let dir = test_dir("unchanged");
+        let path = dir.join("image.iso");
+        std::fs::write(&path, minimal_iso("STEADY", 0)).unwrap();
+
+        let app = app();
+        app.probe(&path).unwrap();
+        let mut req = base();
+        req.selections[0].source = SourceRef::Local(path.display().to_string());
+        app.plan(&req).expect("an unchanged probed image plans");
+        // Twice, because the page re-plans on every slider move.
+        app.plan(&req).expect("and goes on planning");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_probed_image_that_has_been_deleted_says_so_rather_than_planning() {
+        let dir = test_dir("deleted");
+        let path = dir.join("image.iso");
+        std::fs::write(&path, minimal_iso("GONE", 0)).unwrap();
+
+        let app = app();
+        app.probe(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut req = base();
+        req.selections[0].source = SourceRef::Local(path.display().to_string());
+        let err = app
+            .plan(&req)
+            .expect_err("a deleted image cannot be planned");
+        assert!(err.contains("cannot be read"), "{err}");
+        // The operating system's reason, not "add it again".
+        assert!(!err.contains("add it again"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
