@@ -97,6 +97,59 @@ pub fn find_unlock_helper() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The menu options an install uses.
+///
+/// One function because [`check_menu_generates`] has to ask for the same menu this
+/// builds. A pre-flight that generated a slightly different one -- one fewer entry,
+/// one option flipped -- would answer a question nobody asked, and would go on
+/// answering it as the two drifted apart.
+fn menu_options(payload_fs_uuid: &str, iso_dir: &str) -> MenuOptions {
+    MenuOptions {
+        payload: PayloadLocation::new(payload_fs_uuid, iso_dir),
+        offer_persistence: true,
+        // Costs one menu entry and nothing at boot unless chosen. The checksum list
+        // it reads is written by `copy-images`; a missing list reads as a failed
+        // check, which is the right answer, because unverifiable is not verified.
+        offer_verification: true,
+        ..Default::default()
+    }
+}
+
+/// A placeholder payload UUID for the pre-flight generate.
+///
+/// `generate` refuses an empty one, and the real UUID does not exist yet -- mkfs
+/// generates it, which happens long after the partition table is written. Everything
+/// else the generator can refuse is decided by the recipe, so a syntactically
+/// plausible stand-in gets past the one check that cannot be made early and leaves the
+/// rest answering about the real recipe.
+const PREFLIGHT_UUID: &str = "0000-0000";
+
+/// Generate the menu and throw it away, to find out whether it can be generated.
+///
+/// The generator is the last step of provisioning and it refuses a good deal: an image
+/// name carrying whitespace or an apostrophe, a volume identifier that would split the
+/// kernel command line, extra parameters GRUB would expand, a missing payload UUID. By
+/// the time it runs, the partition table has been rewritten, every filesystem has been
+/// made, and the whole persistence partition has been overwritten with random bytes --
+/// tens of minutes on a real stick, and all of it unrecoverable. Refusing *then* is
+/// correct and useless: the disk the person asked to keep is already gone.
+///
+/// So the menu is generated once against the recipe before anything is written. It is
+/// pure -- a `PublicManifest` and some options in, a `String` out, no device touched --
+/// so the only cost is building a few kilobytes of text twice.
+///
+/// Checking the refusals one at a time was the alternative and is worse: the list would
+/// be a copy of the generator's, maintained separately, and the first refusal added to
+/// the generator without being added here would go back to arriving after the wipe.
+/// Calling the generator cannot drift from the generator.
+pub fn check_menu_generates(
+    manifest: &PublicManifest,
+    iso_dir: &str,
+) -> Result<(), BootInstallError> {
+    oubliette_boot::generate(manifest, &menu_options(PREFLIGHT_UUID, iso_dir))?;
+    Ok(())
+}
+
 /// Install the boot chain onto `esp_device`.
 ///
 /// `payload_fs_uuid` is the filesystem UUID of the payload partition. It is required:
@@ -118,16 +171,7 @@ pub fn install<R: Runner>(
     scratch: &crate::scratch::Scratch,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, BootInstallError> {
-    let opts = MenuOptions {
-        payload: PayloadLocation::new(payload_fs_uuid, iso_dir),
-        offer_persistence: true,
-        // Costs one menu entry and nothing at boot unless chosen. The checksum list
-        // it reads is written by `copy-images`; a missing list reads as a failed
-        // check, which is the right answer, because unverifiable is not verified.
-        offer_verification: true,
-        ..Default::default()
-    };
-    let cfg = oubliette_boot::generate(manifest, &opts)?;
+    let cfg = oubliette_boot::generate(manifest, &menu_options(payload_fs_uuid, iso_dir))?;
 
     progress("building the GRUB EFI binary from source modules");
     let efi = scratch.reserve("bootx64.efi", 0);

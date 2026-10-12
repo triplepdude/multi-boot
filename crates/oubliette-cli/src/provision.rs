@@ -441,6 +441,16 @@ pub fn run<R: Runner>(
         check_tools()?;
     }
 
+    // And the boot menu itself, generated and discarded. The generator is the final
+    // step of provisioning and refuses an image name, volume identifier or extra
+    // kernel parameter it cannot put on a command line -- see
+    // `boot::check_menu_generates` for why it is asked here by generating rather than
+    // by a parallel list of the same checks. This one is not gated on `is_live`: it
+    // touches nothing, and a dry run that skipped it would be a dry run that could not
+    // tell you the recipe is unbootable.
+    crate::boot::check_menu_generates(&recipe.public_manifest()?, DEFAULT_ISO_DIR)
+        .map_err(|e| ProvisionError::Boot(e.to_string()))?;
+
     // sgdisk speaks in sectors, so find out how big one is on this device rather
     // than assuming 512.
     let sector_size = if sys.runner().is_live() {
@@ -1453,6 +1463,114 @@ mod tests {
             out.grub_cfg
                 .contains(&format!("--set=payload {}", out.payload_uuid)),
             "the menu must search for the payload UUID it was given"
+        );
+    }
+
+    /// A recipe carrying one image, so the menu generator has something to refuse.
+    fn recipe_with_iso(path: &str) -> Recipe {
+        let mut r = recipe();
+        r.isos = vec![oubliette_manifest::IsoEntry {
+            path: path.into(),
+            bytes: 2 * GIB,
+            sha256: "b".repeat(64),
+            recipe: oubliette_manifest::BootRecipe::Casper,
+            volume_id: Some("UBUNTU".into()),
+            has_loopback_cfg: false,
+            label: None,
+            extra_cmdline: None,
+        }];
+        r
+    }
+
+    /// Like `dry_run`, but for a recipe expected to be refused: the error, and every
+    /// command that reached the runner before it.
+    fn dry_run_err(r: &Recipe) -> (Vec<String>, ProvisionError) {
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("provision-refused").expect("scratch");
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
+        let mut noise = |_: &str| {};
+        let mut opts = Options {
+            device: PathBuf::from("/dev/sdx"),
+            secrets: secrets(),
+            keyslot_cost: KeyslotCost {
+                memory_kib: 32768,
+                iterations: 4,
+                parallel: 1,
+            },
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: false,
+            unlock_helper: Some(helper.path().to_path_buf()),
+        };
+        let mut sys = Sys::new(DryRun::default());
+        let err = run(&mut sys, r, &mut opts).expect_err("this recipe must be refused");
+        let lines = sys.into_runner().lines();
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
+        (lines, err)
+    }
+
+    #[test]
+    fn an_image_name_the_menu_cannot_carry_is_refused_before_the_disk_is_touched() {
+        // The generator runs at the very end of provisioning, so it used to refuse
+        // `Windows 11 Pro.iso` after the GPT had been rewritten, every filesystem made
+        // and the persistence partition filled with random bytes. Correct, and far too
+        // late: by then the disk the person wanted to keep is gone.
+        let (lines, err) = dry_run_err(&recipe_with_iso("Windows 11 Pro.iso"));
+        assert!(
+            matches!(err, ProvisionError::Boot(_)),
+            "the refusal should name the boot menu: {err}"
+        );
+        assert!(
+            err.to_string().contains("whitespace"),
+            "the message should say what is wrong with the name: {err}"
+        );
+        // The real assertion. Not "an error was returned" -- it was returned before,
+        // too -- but that nothing was run first.
+        assert!(
+            lines.is_empty(),
+            "the disk was touched before the refusal: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_apostrophe_in_an_image_name_is_refused_before_the_disk_is_touched() {
+        // A separate refusal in the generator, from `grub_single_quote` rather than
+        // `check_path_usable`, and the reason the pre-flight generates the menu instead
+        // of repeating one character test: both arrive, and so would a third.
+        let (lines, err) = dry_run_err(&recipe_with_iso("Andy's build.iso"));
+        assert!(matches!(err, ProvisionError::Boot(_)), "{err}");
+        assert!(
+            lines.is_empty(),
+            "the disk was touched before the refusal: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_volume_id_the_kernel_line_cannot_carry_is_refused_before_the_disk_is_touched() {
+        // Not a name anyone chose -- it is recorded inside the image -- and the only
+        // thing to do about it is to say so before the wipe rather than after.
+        let mut r = recipe_with_iso("ubuntu.iso");
+        r.isos[0].recipe = oubliette_manifest::BootRecipe::Dracut;
+        r.isos[0].volume_id = Some("Fedora 42 Workstation".into());
+        let (lines, err) = dry_run_err(&r);
+        assert!(matches!(err, ProvisionError::Boot(_)), "{err}");
+        assert!(
+            lines.is_empty(),
+            "the disk was touched before the refusal: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_recipe_the_menu_accepts_still_provisions() {
+        // The pre-flight must not refuse a good recipe: a check that says no to
+        // everything passes the three cases above and is useless.
+        let (lines, _) = dry_run(&recipe_with_iso("ubuntu-24.04-desktop-amd64.iso"), false);
+        assert!(
+            lines.iter().any(|l| l.starts_with("sgdisk --zap-all")),
+            "a good recipe should still provision: {lines:?}"
         );
     }
 
