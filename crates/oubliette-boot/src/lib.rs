@@ -339,7 +339,9 @@ pub enum BootError {
     #[error(
         "image path {path:?} contains {what}, which cannot survive the kernel command \
          line: every family here is told where its ISO is through a parameter such as \
-         iso-scan/filename=, and the kernel splits that line on whitespace.\n  \
+         iso-scan/filename=, and that line is emitted unquoted -- the kernel splits it \
+         on whitespace, and GRUB expands $name and reads ; and }} as syntax before the \
+         kernel sees it at all.\n  \
          Give it a name without it, with `oubliette catalog-add --name <name>`."
     )]
     UnusablePath {
@@ -352,7 +354,9 @@ pub enum BootError {
     #[error(
         "image volume identifier {volume_id:?} contains {what}, which cannot survive \
          the kernel command line: dracut images are told which image to boot with \
-         root=live:CDLABEL=<id>, and the kernel splits that line on whitespace.\n  \
+         root=live:CDLABEL=<id>, and that line is emitted unquoted -- the kernel splits \
+         it on whitespace, and GRUB expands $name and reads ; and }} as syntax before \
+         the kernel sees it at all.\n  \
          This identifier is recorded inside the image, so it cannot be changed from \
          here; the image cannot be booted by this route."
     )]
@@ -473,14 +477,52 @@ pub fn check_cmdline_extra(path: &str, extra: &str) -> Result<(), BootError> {
 }
 
 /// What in `s` cannot be carried on a kernel command line, if anything.
+/// What, if anything, makes `s` unsafe to put on a GRUB command line.
+///
+/// An allow-list, and that is the point. This used to reject whitespace and control
+/// characters and nothing else, which was the wrong shape of check for where these
+/// values end up. Both callers -- an image's on-stick path and a dracut image's volume
+/// identifier -- land inside a kernel parameter on the `linux` line, and that line is
+/// emitted **unquoted**:
+///
+/// ```text
+///     linux (loop)/casper/vmlinuz iso-scan/filename=/isos/NAME ...
+///     linux (loop)/vmlinuz root=live:CDLABEL=LABEL rd.live.image ...
+/// ```
+///
+/// So whitespace was never the only thing that mattered. GRUB expands `$name` and
+/// `${name}` before the kernel sees the line, reads `;` and a newline as command
+/// separators, and reads `}` as the end of the `menuentry` block. An identifier of
+/// `X}` truncates the whole menu; `X$root` expands to something else; one carrying `;`
+/// runs what follows as a GRUB command, at boot, before any kernel starts. A volume
+/// identifier is read out of the image, which is a file downloaded from the internet,
+/// so it is not something the person running this chose.
+///
+/// Denying a list of known-bad characters would mean being sure the list is complete
+/// for two parsers, GRUB's and the kernel's. Allowing a conservative set means being
+/// sure only that real names fit in it, which is checkable: the identifiers real images
+/// carry look like `UBUNTU_24_04`, `Fedora-WS-Live-42`, `ARTIX_202608` and
+/// `Fedora-S-dvd-x86_64-44`, and image names look like
+/// `ubuntu-24.04.1-desktop-amd64.iso`. The set below covers those with room to spare,
+/// and `check_cmdline_extra` below already took this approach for the same reason.
 fn offending_character(s: &str) -> Option<&'static str> {
     if s.contains(|c: char| c.is_whitespace()) {
-        Some("whitespace")
-    } else if s.contains(|c: char| c.is_control()) {
-        Some("a control character")
-    } else {
-        None
+        return Some("whitespace");
     }
+    if s.contains(|c: char| c.is_control()) {
+        return Some("a control character");
+    }
+    // Everything a path or an identifier legitimately needs, and nothing either parser
+    // reads as structure. `/` is here because a whole payload path goes through this,
+    // not just a file name.
+    const ALLOWED_PUNCTUATION: &[char] = &['-', '_', '.', '+', ':', ',', '@', '%', '~', '/'];
+    if s.contains(|c: char| !c.is_ascii_alphanumeric() && !ALLOWED_PUNCTUATION.contains(&c)) {
+        return Some(
+            "a character GRUB or the kernel reads as syntax rather than as text (only \
+             letters, digits and - _ . + : , @ % ~ / are accepted)",
+        );
+    }
+    None
 }
 
 /// Reject a volume identifier that cannot be carried on a kernel command line.
@@ -1358,6 +1400,112 @@ mod tests {
             ),
             "EFI chainload must be checked too"
         );
+    }
+
+    #[test]
+    fn a_volume_id_carrying_grub_syntax_is_refused() {
+        // The identifier is read out of the image's primary volume descriptor, so it is
+        // whatever a downloaded file says it is, and it lands in
+        // `root=live:CDLABEL=<id>` on the `linux` line -- which is emitted unquoted.
+        // Only whitespace and control characters were rejected before.
+        //
+        // Measured with GRUB's own parser on the config this would have produced:
+        //
+        //   id "FEDORA}"              -> grub-script-check: "syntax error", because the
+        //                                `}` closed the menuentry block early and the
+        //                                rest of the file no longer parses. The stick
+        //                                does not boot at all.
+        //   id "FEDORA; echo X; set"  -> grub-script-check: parses cleanly, and `echo X`
+        //                                is a second GRUB command inside the entry. That
+        //                                is arbitrary GRUB script running when the entry
+        //                                is chosen, before any kernel is loaded.
+        for bad in [
+            "FEDORA}",
+            "FEDORA{",
+            "FEDORA$root",
+            "FEDORA${prefix}",
+            "FEDORA;echo",
+            "FEDORA\\x",
+            "FEDORA\"x",
+            "FEDORA'x",
+            "FEDORA|x",
+            "FEDORA&x",
+            "FEDORA(x)",
+            "FEDORA<x",
+            "FEDORA>x",
+            "FEDORA#x",
+            "FEDORA*",
+            "FEDORA=x",
+        ] {
+            let mut e = iso("fedora.iso", BootRecipe::Dracut);
+            e.volume_id = Some(bad.to_string());
+            let err = generate(&manifest(vec![e]), &opts())
+                .expect_err(&format!("volume id {bad:?} must be refused"));
+            assert!(
+                matches!(err, BootError::UnusableVolumeId { .. }),
+                "{bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_image_name_carrying_grub_syntax_is_refused() {
+        // The same hole by the other entrance. The on-stick name is single-quoted into
+        // `set iso_path=`, where `$` is inert -- but the same path also goes into
+        // `iso-scan/filename=` on the unquoted `linux` line, where it is not.
+        for bad in [
+            "fedora$root.iso",
+            "fedora;echo.iso",
+            "fedora}.iso",
+            "fedora|x.iso",
+            "fedora&x.iso",
+            "fedora`x`.iso",
+        ] {
+            let err = generate(&manifest(vec![iso(bad, BootRecipe::Casper)]), &opts())
+                .expect_err(&format!("image name {bad:?} must be refused"));
+            assert!(
+                matches!(
+                    err,
+                    BootError::UnusablePath { .. } | BootError::UnquotablePath(_)
+                ),
+                "{bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_names_and_identifiers_real_images_carry_are_still_accepted() {
+        // The control, and the reason this is an allow-list rather than a wider deny
+        // list: a set that is too tight refuses every real image and passes the two
+        // cases above. These identifiers and names are the ones the shipped catalog and
+        // real distributions actually use.
+        for id in [
+            "UBUNTU_24_04",
+            "Fedora-WS-Live-42",
+            "ARTIX_202608",
+            "Fedora-S-dvd-x86_64-44",
+            "DEBIAN_12_7_0_AMD64_NETINST",
+            "Kali-Linux-2024.3-live-amd64",
+            "TAILS_6.8",
+            "openSUSE-Tumbleweed-KDE-Live",
+        ] {
+            let mut e = iso("image.iso", BootRecipe::Dracut);
+            e.volume_id = Some(id.to_string());
+            generate(&manifest(vec![e]), &opts())
+                .unwrap_or_else(|e| panic!("volume id {id:?} is a real one and must work: {e}"));
+        }
+        for name in [
+            "ubuntu-24.04.1-desktop-amd64.iso",
+            "Fedora-Workstation-Live-x86_64-42-1.1.iso",
+            "debian-12.7.0-amd64-netinst.iso",
+            "kali-linux-2024.3-live-amd64.iso",
+            "tails-amd64-6.8.img",
+            "archlinux-2026.01.01-x86_64.iso",
+            "NixOS-24.05~beta.iso",
+        ] {
+            generate(&manifest(vec![iso(name, BootRecipe::Casper)]), &opts())
+                .unwrap_or_else(|e| panic!("image name {name:?} is a real one and must work: {e}"));
+        }
     }
 
     #[test]
