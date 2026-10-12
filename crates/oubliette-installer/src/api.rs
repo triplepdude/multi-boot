@@ -453,6 +453,21 @@ impl App {
         Ok(self.plan_inner(req)?.0.recipe)
     }
 
+    /// What an install would fetch, with the digest to check each download against.
+    ///
+    /// The planner's own `Download`, not the [`DownloadSummary`] the page is sent. They
+    /// carry the same four fields, and the install used to take the digest from the
+    /// summary -- which means the value deciding whether a downloaded image is
+    /// installed had been through a struct that exists to be turned into JSON, and
+    /// `Download::verify`, the one comparison that knows what matching means, was out
+    /// of reach behind it. The summary is for the page; this is for the decision.
+    pub fn downloads_for(
+        &self,
+        req: &PlanRequest,
+    ) -> Result<Vec<oubliette_catalog::Download>, String> {
+        Ok(self.plan_inner(req)?.0.downloads)
+    }
+
     fn plan_inner(
         &self,
         req: &PlanRequest,

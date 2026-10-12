@@ -189,6 +189,11 @@ pub struct OsEntry {
     /// Expected size in bytes, for progress reporting and space arithmetic.
     pub bytes: u64,
     /// Expected SHA-256, lowercase hex. **Required.**
+    ///
+    /// Normalized on the way in, so "lowercase" is a fact about this field rather than
+    /// a request of whoever wrote the catalog. See
+    /// [`oubliette_manifest::normalize_digest`].
+    #[serde(deserialize_with = "oubliette_manifest::de_digest")]
     pub sha256: String,
     /// Volume identifier, needed by dracut's `root=live:CDLABEL=`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -554,7 +559,15 @@ impl Catalog {
             });
         }
         for e in &c.entries {
-            if e.sha256.len() != 64 || !e.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Lowercase, not merely hex: the field is normalized on deserialization, so
+            // this is checking that the normalization happened rather than asking the
+            // catalog's author for a particular case.
+            if e.sha256.len() != 64
+                || !e
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
                 return Err(PlanError::BadDigest {
                     id: e.id.clone(),
                     got: e.sha256.len(),
@@ -1186,6 +1199,30 @@ mod tests {
         let text = toml::to_string(&c).expect("serialize");
         let err = Catalog::from_toml(&text).expect_err("should refuse");
         assert!(matches!(err, PlanError::BadDigest { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_uppercase_digest_in_a_catalog_becomes_lowercase() {
+        // A catalog entry's digest decides whether a downloaded image is installed.
+        // `Download::verify` compares case-insensitively, so an uppercase one would
+        // have verified -- and then been copied into the recipe, the public manifest,
+        // and the `sha256sums` list GRUB checks at boot, where it is compared
+        // case-sensitively. One digest, two answers, depending on which check ran.
+        let mut c = catalog();
+        c.entries[0].sha256 = "ABCD".repeat(16);
+        let text = toml::to_string(&c).expect("serialize");
+        let back = Catalog::from_toml(&text).expect("an uppercase digest is still a digest");
+        assert_eq!(back.entries[0].sha256, "abcd".repeat(16));
+
+        // And it reaches the plan, and the recipe inside it, lowercase.
+        let p = plan(
+            &back,
+            &[pick(&back.entries[0].id, Encryption::None, 0)],
+            &opts(64),
+        )
+        .expect("plan");
+        assert_eq!(p.downloads[0].sha256, "abcd".repeat(16));
+        assert_eq!(p.recipe.isos[0].sha256, "abcd".repeat(16));
     }
 
     #[test]

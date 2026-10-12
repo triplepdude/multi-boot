@@ -247,7 +247,8 @@ fn run(
 
     // Where each selection's image ended up, in selection order.
     let mut staged: Vec<PathBuf> = Vec::new();
-    let mut downloads = summary.downloads.iter();
+    let planned_downloads = app.downloads_for(&req.plan)?;
+    let mut downloads = planned_downloads.iter();
 
     for selection in &req.plan.selections {
         match &selection.source {
@@ -264,16 +265,18 @@ fn run(
                 job.say(format!("verifying {}", d.name));
                 let digest = oubliette_iso::sha256_file(&dest)
                     .map_err(|e| format!("could not hash {}: {e}", d.name))?;
-                if digest != d.sha256 {
+                // Through `Download::verify` rather than `digest != d.sha256`, which
+                // is what this was. The crate that publishes the expected digest owns
+                // the comparison, so there is one definition of what matching means
+                // and one message for not matching; a second comparison written here
+                // is a second opinion on hex case and whitespace in the place where
+                // being wrong means installing an image nobody vouched for.
+                if let Err(mismatch) = d.verify(&digest) {
                     // Deleted rather than left on disk: a half-trusted image with a
                     // correct name is exactly the thing that gets used later by
                     // mistake.
                     let _ = std::fs::remove_file(&dest);
-                    return Err(format!(
-                        "{} does not match its recorded SHA-256. Expected {}, got \
-                         {digest}. The download was discarded.",
-                        d.name, d.sha256
-                    ));
+                    return Err(format!("{mismatch} The download was discarded."));
                 }
                 staged.push(dest);
             }

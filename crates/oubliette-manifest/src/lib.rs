@@ -165,6 +165,7 @@ pub struct IsoEntry {
     /// Recorded so boot can verify the image has not changed. An ISO silently
     /// corrupted by a failing stick is a genuinely confusing failure to debug from the
     /// symptoms alone.
+    #[serde(deserialize_with = "de_digest")]
     pub sha256: String,
     /// How to boot it.
     pub recipe: BootRecipe,
@@ -362,10 +363,46 @@ pub fn parse_vault_salt(s: &str) -> Result<[u8; VAULT_SALT_LEN], ManifestError> 
     Ok(out)
 }
 
+/// Canonicalize a recorded SHA-256: trimmed, and lowercase.
+///
+/// Every digest that enters this format goes through here, because a digest is
+/// compared, and written out, in more places than anyone can keep in their head: four
+/// comparisons in Rust across three crates, the `sha256sums` list GRUB's `hashsum
+/// --check` reads at boot, and whatever a user checks the same stick with on another
+/// machine. Each of those would need its own view on hex case. Canonicalizing once, at
+/// the only boundary a digest can arrive through, leaves all of them with nothing to
+/// decide.
+///
+/// Lowercase rather than refusing uppercase, because publishers write it both ways and
+/// a digest is usually copied out of a web page. Trimmed for the same reason.
+pub fn normalize_digest(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+/// Deserialize a digest through [`normalize_digest`].
+pub fn de_digest<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(normalize_digest(&raw))
+}
+
 fn validate_isos(isos: &[IsoEntry]) -> Result<(), ManifestError> {
     let mut seen = std::collections::BTreeSet::new();
     for iso in isos {
-        if iso.sha256.len() != 64 || !iso.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // Lowercase, not merely hex. Deserialization normalizes, so nothing a user can
+        // write reaches this; an `IsoEntry` built in code with an uppercase digest
+        // does, and it would compare unequal to every digest this project computes
+        // while looking perfectly correct in the recipe. The error message has claimed
+        // "lowercase" since it was written, which is the right claim -- it was just not
+        // being checked.
+        if iso.sha256.len() != 64
+            || !iso
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(ManifestError::BadIsoDigest {
                 path: iso.path.clone(),
                 got: iso.sha256.len(),
@@ -836,6 +873,59 @@ mod tests {
         };
         assert_eq!(KdfParams::from(KdfSpec::from(p)), p);
         assert_eq!(KdfSpec::default(), KdfSpec::from(KdfParams::default()));
+    }
+
+    #[test]
+    fn an_uppercase_digest_in_a_recipe_becomes_lowercase() {
+        // Publishers write SHA-256 both ways and a digest is usually copied out of a
+        // web page, so a recipe carrying an uppercase one is a thing that happens.
+        //
+        // What made it dangerous is that it was *accepted* -- `is_ascii_hexdigit`
+        // takes A-F -- and then compared case-sensitively in four places, and written
+        // verbatim into the `sha256sums` list GRUB's `hashsum --check` reads at boot.
+        // So the recipe looked right, the digest was right, and every image on the
+        // stick failed verification: once on the machine doing the install, and then
+        // again at every boot, with the two digests printed side by side differing
+        // only in case.
+        let mut r = three_role_recipe();
+        r.isos[0].sha256 = "A".repeat(64);
+        let toml = toml::to_string(&r).expect("serialize");
+        let back = Recipe::from_toml(&toml).expect("an uppercase digest is still a digest");
+        assert_eq!(back.isos[0].sha256, "a".repeat(64));
+        // And the public manifest the stick carries, which is what the boot-time check
+        // reads, is lowercase too.
+        let public = back.public_manifest().expect("derive");
+        assert_eq!(public.isos[0].sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn a_digest_with_whitespace_around_it_is_trimmed() {
+        // Copied out of a web page with the newline attached.
+        let src = format!(
+            "path = \"x.iso\"\nbytes = 1\nsha256 = \"  {}\\n\"\nrecipe = \"casper\"\n",
+            "b".repeat(64)
+        );
+        let iso: IsoEntry = toml::from_str(&src).expect("parse");
+        assert_eq!(iso.sha256, "b".repeat(64));
+    }
+
+    #[test]
+    fn a_digest_that_is_not_lowercase_hex_is_refused_by_validation() {
+        // Deserialization normalizes, so nothing a user writes reaches this. An
+        // `IsoEntry` constructed in code does, and an uppercase digest there would
+        // compare unequal to every digest this project computes while looking
+        // perfectly correct. The error message has said "lowercase" since it was
+        // written; now it is true.
+        let mut r = three_role_recipe();
+        r.isos[0].sha256 = "A".repeat(64);
+        let err = r.validate().expect_err("uppercase must not validate");
+        assert!(matches!(err, ManifestError::BadIsoDigest { .. }), "{err:?}");
+        // Still hex, still 64, and still wrong.
+        r.isos[0].sha256 = "a".repeat(63) + "g";
+        r.validate().expect_err("non-hex must not validate");
+        r.isos[0].sha256 = "a".repeat(64);
+        r.validate()
+            .expect("lowercase hex is what the format holds");
     }
 
     #[test]

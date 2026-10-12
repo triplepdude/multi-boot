@@ -138,6 +138,13 @@ pub fn verify(recipe: &Recipe, dir: &Path) -> Vec<VerifyResult> {
                     path: entry.path.clone(),
                     state: VerifyState::Unreadable(e.to_string()),
                 },
+                // `==` and not `eq_ignore_ascii_case`, because a recorded digest is
+                // lowercase by the time a recipe exists -- normalized on
+                // deserialization and checked by `validate_isos` -- and `sha256_file`
+                // returns lowercase. Comparing case-insensitively here would be
+                // harmless and would also quietly say that the invariant is not
+                // trusted, in which case it should not be relied on in the five other
+                // places that do.
                 Ok(actual) if actual == entry.sha256 => VerifyResult {
                     path: entry.path.clone(),
                     state: VerifyState::Ok,
