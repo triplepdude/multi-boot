@@ -444,6 +444,14 @@ pub enum PlanError {
     /// Two selections would write the same filename.
     #[error("two selections would both be saved as {0:?}")]
     DuplicateName(String),
+    /// An image's name on the stick is not a usable filename.
+    #[error(
+        "{0:?} is not a usable name for an image on the stick. It is the file the \
+         download is written to, the file copied onto the payload partition, and the \
+         path the boot menu puts on the kernel command line, so it has to be a plain \
+         filename."
+    )]
+    UnusableName(String),
     /// Nothing was selected.
     #[error("no operating systems selected")]
     NothingSelected,
@@ -589,12 +597,34 @@ impl Catalog {
 }
 
 /// Derive a filename for a catalog entry from its URL.
+///
+/// The order of the two steps is the whole of this function and it used to be the wrong
+/// way round: the last path segment was tested for a dot *before* the query string was
+/// removed, so the test was answered by the query. The results, measured:
+///
+/// ```text
+///   https://host/?file=foo.iso          ->  ""            (empty)
+///   https://host/#frag.iso              ->  ""            (empty)
+///   https://host/download?file=foo.iso  ->  "download"
+///   https://host/get.php?f=ubuntu.iso   ->  "get.php"
+/// ```
+///
+/// An empty name is the bad one. It is the image's name on the stick, so the download
+/// goes to `scratch.join("")` -- the scratch directory itself -- and the copy to
+/// `isos/`, the directory, and the boot menu gets `set iso_path='/isos/'`.
+///
+/// So the query and fragment come off first, and what is left has to be a usable
+/// filename -- not empty, and not `.` or `..`, which contain a dot and would otherwise
+/// pass the test and then name a directory. Anything that is not gets the entry's id
+/// instead, which is always a usable name.
 fn name_from_url(url: &str, fallback_id: &str) -> String {
-    url.rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && s.contains('.'))
-        .map(|s| s.split(['?', '#']).next().unwrap_or(s).to_string())
-        .unwrap_or_else(|| format!("{fallback_id}.iso"))
+    let fallback = || format!("{fallback_id}.iso");
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let last = path.rsplit('/').next().unwrap_or("");
+    if last.is_empty() || last == "." || last == ".." || !last.contains('.') {
+        return fallback();
+    }
+    last.to_string()
 }
 
 /// Build a complete plan from a catalog and a set of selections.
@@ -666,6 +696,21 @@ pub fn plan(
                 ),
             };
 
+        // The name an image will carry on the stick, checked here because this is the
+        // one place every install passes through and because the three things it is
+        // used for all break quietly on a bad one: the file the download is written
+        // to, the file copied onto the payload partition, and the path the boot menu
+        // puts on the kernel command line. A separator would also mean a copy outside
+        // `isos/`. `name_from_url` can no longer produce such a name, which is not a
+        // reason to leave the funnel unguarded.
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name == "."
+            || name == ".."
+        {
+            return Err(PlanError::UnusableName(name));
+        }
         if isos.iter().any(|i| i.path == name) {
             return Err(PlanError::DuplicateName(name));
         }
@@ -1182,6 +1227,64 @@ mod tests {
             "my-id.iso"
         );
         assert_eq!(name_from_url("https://x.invalid/", "my-id"), "my-id.iso");
+    }
+
+    #[test]
+    fn a_filename_in_a_query_string_does_not_yield_an_empty_name() {
+        // The dot was looked for before the query was stripped, so the query answered
+        // the question and the stripping then took everything away. An empty name is
+        // the image's name on the stick: the download is written to the scratch
+        // directory itself, the copy targets `isos/` the directory, and the menu gets
+        // `set iso_path='/isos/'`.
+        for url in [
+            "https://x.invalid/?file=foo.iso",
+            "https://x.invalid/#fragment.iso",
+            "https://x.invalid/?a=1&b=foo.iso#x.iso",
+        ] {
+            assert_eq!(name_from_url(url, "my-id"), "my-id.iso", "{url}");
+        }
+        // A path segment that is not a filename, with the query carrying the real one.
+        // There is nothing here to recover a good name from, so the id is used.
+        assert_eq!(
+            name_from_url("https://x.invalid/download?file=foo.iso", "my-id"),
+            "my-id.iso"
+        );
+        // And a segment that is a dot or two, which contain a dot and so used to pass
+        // the test, and then name a directory rather than a file.
+        assert_eq!(name_from_url("https://x.invalid/.", "my-id"), "my-id.iso");
+        assert_eq!(name_from_url("https://x.invalid/..", "my-id"), "my-id.iso");
+        assert_eq!(
+            name_from_url("https://x.invalid/a/..?x=1", "my-id"),
+            "my-id.iso"
+        );
+    }
+
+    #[test]
+    fn an_unusable_image_name_is_refused_by_the_planner() {
+        // The funnel every install passes through. A local selection names its own
+        // file, so this is the one place a name that cannot be written, copied or put
+        // on a command line can be stopped for good.
+        for bad in ["", "a/b.iso", "..", ".", "sub\\dir.iso"] {
+            let local = Selection {
+                source: ImageSource::Local {
+                    name: bad.to_string(),
+                    bytes: 1024,
+                    sha256: "c".repeat(64),
+                    recipe: BootRecipe::Casper,
+                    volume_id: None,
+                    has_loopback_cfg: false,
+                    extra_cmdline: None,
+                },
+                encryption: Encryption::None,
+                persistence_bytes: 0,
+            };
+            let err = plan(&catalog(), &[local], &opts(64))
+                .expect_err(&format!("{bad:?} must be refused"));
+            assert!(
+                matches!(err, PlanError::UnusableName(_)),
+                "{bad:?}: {err:?}"
+            );
+        }
     }
 
     #[test]
