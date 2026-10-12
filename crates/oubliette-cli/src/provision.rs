@@ -90,16 +90,17 @@ pub enum ProvisionError {
     /// Installing the boot chain failed.
     #[error("boot chain: {0}")]
     Boot(String),
-    /// The partition device nodes never appeared.
+    /// The kernel never came to agree with the partition table that was written.
     #[error(
-        "the partition table was written to {device} but {missing:?} did not appear within \
-         {seconds}s.\n  \
-         Try `partprobe {device}`, or unplug and replug the device."
+        "the partition table was written to {device}, but within {seconds}s the kernel \
+         still did not show it:\n  {missing:?}\n  \
+         Try `partprobe {device}`, or unplug and replug the device. Provisioning stops \
+         here rather than formatting at the previous table's offsets."
     )]
     PartitionNodesMissing {
         /// Device path.
         device: String,
-        /// Nodes still absent.
+        /// What is missing, or still showing the previous table's geometry.
         missing: Vec<String>,
         /// How long we waited.
         seconds: u64,
@@ -258,36 +259,116 @@ pub fn partition_path(device: &Path, number: u32) -> PathBuf {
     }
 }
 
-/// Wait for the partition device nodes to appear.
+/// Wait for the kernel to show the partitions the plan just wrote.
 ///
 /// `partprobe` and `udevadm settle` are advisory and the nodes can lag behind them,
-/// so poll rather than sleep-and-hope. A timeout here reports which node is missing,
-/// because "mkfs: No such file or directory" three lines later does not.
+/// so poll rather than sleep-and-hope. A timeout here reports which partition is wrong
+/// and how, because "mkfs: No such file or directory" three lines later does not.
+///
+/// # Why existence is not the question
+///
+/// A node existing proves nothing about *which* table it belongs to. Provisioning
+/// rewrites the GPT of a device that almost always had one before, and the previous
+/// table's nodes -- `/dev/sdb1` and friends -- are still there the instant `sgdisk`
+/// returns, because the kernel has not re-read anything yet. An existence check is
+/// therefore satisfied immediately, by the old geometry, and provisioning proceeds to
+/// `mkfs` and to the random fill at the *previous* layout's offsets and sizes.
+///
+/// That is a quiet way to destroy a stick: the filesystems land in the wrong places,
+/// the vault is written at an offset the layout does not agree with, and nothing fails
+/// until the stick will not boot or will not unlock.
+///
+/// So each partition's start and length are read back from sysfs and compared against
+/// what was planned. `/sys/class/block/<part>/{start,size}` are in 512-byte sectors
+/// whatever the device's own logical block size is -- the same unit `/sys/block/*/size`
+/// uses, and the reason `SYSFS_SECTOR` exists in `oubliette-installer`'s disk
+/// enumeration. Matching geometry is what proves the kernel is looking at the new
+/// table rather than the one that was there a moment ago.
 pub fn wait_for_partition_nodes(
     device: &Path,
-    numbers: &[u32],
+    expected: &[(u32, u64, u64)],
     timeout: std::time::Duration,
 ) -> Result<(), ProvisionError> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        let missing: Vec<PathBuf> = numbers
+        let wrong: Vec<String> = expected
             .iter()
-            .map(|n| partition_path(device, *n))
-            .filter(|p| !p.exists())
+            .filter_map(|(number, start, bytes)| {
+                partition_mismatch(SYSFS_BLOCK.as_ref(), device, *number, *start, *bytes)
+            })
             .collect();
-        if missing.is_empty() {
+        if wrong.is_empty() {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
             return Err(ProvisionError::PartitionNodesMissing {
                 device: device.display().to_string(),
-                missing: missing.iter().map(|p| p.display().to_string()).collect(),
+                missing: wrong,
                 seconds: timeout.as_secs(),
             });
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
+
+/// Where the kernel publishes each block device's geometry.
+const SYSFS_BLOCK: &str = "/sys/class/block";
+
+/// How partition `number` differs from the plan, or `None` when it matches.
+///
+/// `sysfs_block` is a parameter so the tests can run it over a fixture directory,
+/// which is the only way to check the stale-table case without repartitioning a real
+/// disk. `oubliette_installer::disks::enumerate` takes its sysfs root for the same
+/// reason.
+fn partition_mismatch(
+    sysfs_block: &Path,
+    device: &Path,
+    number: u32,
+    start: u64,
+    bytes: u64,
+) -> Option<String> {
+    let path = partition_path(device, number);
+    if !path.exists() {
+        return Some(format!("{} is missing", path.display()));
+    }
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Some(format!("{} has no device name", path.display()));
+    };
+    let sysfs = sysfs_block.join(&name);
+
+    // Absent sysfs is not a mismatch to wait out. A device node without a sysfs entry
+    // is not a partition the kernel is tracking -- a device-mapper name, say, or a
+    // test fixture -- and spinning until the deadline would turn that into a ten-second
+    // pause and a misleading error. The existence check above is all such a path gets.
+    if !sysfs.is_dir() {
+        return None;
+    }
+
+    let read = |what: &str| -> Option<u64> {
+        std::fs::read_to_string(sysfs.join(what))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let (Some(got_start), Some(got_size)) = (read("start"), read("size")) else {
+        return Some(format!("{} has no start or size in sysfs", path.display()));
+    };
+
+    let want_start = start / SYSFS_SECTOR;
+    let want_size = bytes / SYSFS_SECTOR;
+    if got_start != want_start || got_size != want_size {
+        return Some(format!(
+            "{} is the previous table's partition: the kernel shows start {got_start}, \
+             {got_size} sectors, and the new layout wants start {want_start}, \
+             {want_size} sectors",
+            path.display()
+        ));
+    }
+    None
+}
+
+/// The unit sysfs always reports partition offsets and lengths in, whatever the
+/// device's own logical block size is.
+const SYSFS_SECTOR: u64 = 512;
 
 /// Directory on the payload partition that holds the images.
 pub const DEFAULT_ISO_DIR: &str = "/isos";
@@ -382,8 +463,12 @@ pub fn run<R: Runner>(
     (opts.progress)("asking the kernel to re-read the partition table");
     sys.reread_partition_table(&opts.device)?;
     if sys.runner().is_live() {
-        let numbers: Vec<u32> = layout.partitions.iter().map(|p| p.number).collect();
-        wait_for_partition_nodes(&opts.device, &numbers, std::time::Duration::from_secs(10))?;
+        let expected: Vec<(u32, u64, u64)> = layout
+            .partitions
+            .iter()
+            .map(|p| (p.number, p.start, p.bytes))
+            .collect();
+        wait_for_partition_nodes(&opts.device, &expected, std::time::Duration::from_secs(10))?;
     }
 
     for part in &layout.partitions {
@@ -1664,6 +1749,86 @@ mod tests {
             .find(|l| l.contains("luksFormat"))
             .expect("a luksFormat command");
         assert!(fmt.contains("--pbkdf-parallel 1"), "{fmt}");
+    }
+
+    /// A fixture sysfs with one partition's geometry in it.
+    fn sysfs_with(dir: &std::path::Path, part: &str, start: u64, size: u64) {
+        let d = dir.join(part);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        std::fs::write(d.join("start"), format!("{start}\n")).expect("start");
+        std::fs::write(d.join("size"), format!("{size}\n")).expect("size");
+    }
+
+    #[test]
+    fn the_previous_tables_partition_is_not_mistaken_for_the_new_one() {
+        // The bug this replaced an existence check to fix. Provisioning rewrites the
+        // GPT of a device that nearly always had one, and the old table's nodes are
+        // still present the instant sgdisk returns, because the kernel has not re-read
+        // anything. Waiting only for a node to exist was therefore satisfied at once,
+        // by the old geometry, and mkfs and the random fill then ran at the previous
+        // layout's offsets -- which destroys the stick quietly, since nothing fails
+        // until it will not boot or will not unlock.
+        let scratch = crate::scratch::Scratch::unique_for_test("partition-wait").expect("scratch");
+        let sysfs = scratch.dir().join("block");
+        let dev = scratch.dir().join("sdz");
+        // The node checked is partition_path(dev, 1), i.e. sdz1 -- the partition, not
+        // the disk.
+        std::fs::write(partition_path(&dev, 1), b"").expect("a stand-in partition node");
+
+        // The kernel is still showing a partition from the table that was there before:
+        // same node, different place on the disk.
+        sysfs_with(&sysfs, "sdz1", 2048, 1024 * 1024);
+        let stale = partition_mismatch(&sysfs, &dev, 1, 4 * 1024 * 1024, 64 * 1024 * 1024);
+        let stale = stale.expect("a partition at the wrong offset must not satisfy the wait");
+        assert!(
+            stale.contains("previous table"),
+            "the message should say what it actually is: {stale}"
+        );
+
+        // Right offset, wrong length -- a layout that moved a boundary rather than the
+        // whole partition.
+        sysfs_with(&sysfs, "sdz1", 8192, 1024 * 1024);
+        assert!(
+            partition_mismatch(&sysfs, &dev, 1, 4 * 1024 * 1024, 64 * 1024 * 1024).is_some(),
+            "a partition of the wrong size must not satisfy the wait"
+        );
+
+        // And the geometry the plan actually asked for.
+        sysfs_with(&sysfs, "sdz1", 8192, 131_072);
+        assert_eq!(
+            partition_mismatch(&sysfs, &dev, 1, 4 * 1024 * 1024, 64 * 1024 * 1024),
+            None,
+            "the planned geometry should satisfy the wait"
+        );
+
+        std::fs::remove_dir_all(scratch.dir()).ok();
+    }
+
+    #[test]
+    fn a_missing_node_is_still_reported_as_missing() {
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("partition-absent").expect("scratch");
+        let sysfs = scratch.dir().join("block");
+        let dev = scratch.dir().join("sdz");
+        let why =
+            partition_mismatch(&sysfs, &dev, 1, 0, 1024).expect("an absent node is a mismatch");
+        assert!(why.contains("missing"), "{why}");
+        std::fs::remove_dir_all(scratch.dir()).ok();
+    }
+
+    #[test]
+    fn a_node_the_kernel_does_not_track_is_accepted_on_existence_alone() {
+        // A device node with no sysfs entry is not a partition the kernel is tracking,
+        // so there is no geometry to compare. Spinning until the deadline would turn
+        // that into a ten-second pause and an error naming the wrong cause.
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("partition-nosysfs").expect("scratch");
+        let sysfs = scratch.dir().join("block");
+        std::fs::create_dir_all(&sysfs).expect("mkdir");
+        let dev = scratch.dir().join("sdz");
+        std::fs::write(partition_path(&dev, 1), b"").expect("stand-in");
+        assert_eq!(partition_mismatch(&sysfs, &dev, 1, 0, 1024), None);
+        std::fs::remove_dir_all(scratch.dir()).ok();
     }
 
     #[test]
