@@ -960,9 +960,48 @@ fn cmd_provision(
         let salt = oubliette_vault::generate_vault_salt();
         let hex = hex::encode(salt);
         recipe.vault_salt = Some(hex.clone());
-        println!("A vault salt was generated for this stick:");
-        println!("  {hex}");
-        println!("It is public, but it is also required to unlock. Save it in your recipe.");
+
+        // Written into the recipe, not merely printed, and written here -- before
+        // anything touches the device.
+        //
+        // Printing it and asking the user to copy it in was the whole of this, and it
+        // does not hold up. The salt is needed again by `boot-install`, which writes it
+        // into boot.conf for the initramfs helper, so a recipe without it is a recipe
+        // the next command cannot use: `boot-install` now says so rather than
+        // substituting thirty-two zero bytes and producing a stick whose persistence
+        // never opens. The reminder below is still printed, because a salt in a file the
+        // user then loses is no better, but stdout is not where the one secret-adjacent
+        // value a stick cannot be recovered without should live.
+        //
+        // `catalog-add` already rewrites the recipe in place, so this is the pattern the
+        // tool follows rather than a new liberty with the user's file.
+        //
+        // A write failure is not fatal: the salt is printed either way, and refusing to
+        // provision because a recipe file is read-only would be worse than saying so.
+        match recipe.to_toml().map_err(CliError::from).and_then(|toml| {
+            std::fs::write(recipe_path, &toml).map_err(|source| CliError::Write {
+                path: recipe_path.display().to_string(),
+                source,
+            })
+        }) {
+            Ok(()) => {
+                println!(
+                    "A vault salt was generated for this stick and saved to {}:",
+                    recipe_path.display()
+                );
+                println!("  {hex}");
+                println!("It is public, but it is also required to unlock.");
+            }
+            Err(e) => {
+                println!("A vault salt was generated for this stick:");
+                println!("  {hex}");
+                println!("It could NOT be saved to {}: {e}", recipe_path.display());
+                println!(
+                    "Copy it into your recipe by hand. It is public, but it is also \
+                     required to unlock, and `boot-install` needs it."
+                );
+            }
+        }
         println!();
         Some(hex)
     } else {
@@ -1079,10 +1118,10 @@ fn cmd_provision(
     );
     println!();
     if let Some(hex) = minted {
-        // Said twice deliberately. The copy above is the one that matters, because it
-        // is printed before the stick is touched; this one is here because a long
+        // Said twice deliberately. The copy above is the one that matters, because it is
+        // printed before the stick is touched; this one is here because a long
         // provisioning run will have scrolled that off the screen.
-        println!("Save the vault salt for this stick, if you have not already:");
+        println!("The vault salt for this stick, which is in your recipe:");
         println!("  {hex}");
         println!();
     }
@@ -1343,6 +1382,69 @@ mod tests {
         assert_eq!(human(1024), "1.0 KiB");
         assert_eq!(human(1536), "1.5 KiB");
         assert_eq!(human(64 * 1024 * 1024 * 1024), "64.0 GiB");
+    }
+
+    #[test]
+    fn provision_saves_the_salt_it_mints_so_boot_install_can_use_it() {
+        // The sequence a user actually runs, and the one `tests/qemu_boot.sh` runs:
+        // `init`, then `provision`, then `boot-install` with the same recipe.
+        //
+        // `provision` mints a salt when the recipe has none. It used to print it and
+        // ask the user to copy it in by hand, which left the recipe without one -- so
+        // `boot-install` had nothing, substituted thirty-two zero bytes into boot.conf,
+        // and produced a stick whose persistence no passphrase could ever open. Refusing
+        // the saltless recipe fixed the silent failure and broke the workflow, because
+        // nothing had ever written the salt down.
+        let dir = std::env::temp_dir().join(format!("oubliette-saltflow-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let recipe_path = dir.join("recipe.toml");
+        std::fs::write(
+            &recipe_path,
+            starter_recipe(64 * 1024 * 1024 * 1024, "flow"),
+        )
+        .unwrap();
+
+        // The starter recipe has no salt: that is the case under test.
+        let before = Recipe::from_toml(&std::fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        assert!(
+            before.vault_salt.is_none(),
+            "the starter recipe is expected to carry no salt"
+        );
+
+        let pw = dir.join("pw.txt");
+        std::fs::write(&pw, "work-pass\ncover-pass\npanic-pass\n").unwrap();
+        // A stand-in for the statically linked helper. Provisioning resolves it in its
+        // pre-flight, before the first destructive command, so without one this stops
+        // early -- which is correct, and not what is being tested here.
+        let helper = dir.join("fake-unlock");
+        std::fs::write(&helper, b"\x7fELF stand-in for the real helper").unwrap();
+        cmd_provision(
+            &recipe_path,
+            PathBuf::from("/dev/sdx"),
+            true,
+            true,
+            Some(pw),
+            false,
+            Some(helper),
+        )
+        .expect("a dry-run provision should succeed");
+
+        // The salt is in the recipe on disk, not only on the screen.
+        let after = Recipe::from_toml(&std::fs::read_to_string(&recipe_path).unwrap())
+            .expect("the rewritten recipe must still parse");
+        let salt = after
+            .vault_salt
+            .as_deref()
+            .expect("provision must save the salt it minted");
+        oubliette_manifest::parse_vault_salt(salt).expect("and it must be a usable salt");
+
+        // And the next command in the sequence accepts it, which is the whole point.
+        let helper = dir.join("fake-unlock");
+        cmd_boot_install(&recipe_path, PathBuf::from("/dev/sdx"), true, Some(helper))
+            .expect("boot-install must accept the recipe provision just wrote");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
