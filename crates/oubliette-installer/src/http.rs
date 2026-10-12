@@ -244,15 +244,31 @@ enum ReadError {
 fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Request, ReadError> {
     let mut head = String::new();
     loop {
+        // What is left of the head budget, and the read is bounded by it.
+        //
+        // `BufRead::read_line` reads until a newline or end of input with no bound of
+        // its own, and `MAX_HEAD` was checked after it returned -- which is after the
+        // line has already been buffered. So a client that opened the socket and sent
+        // bytes with no newline among them grew this `String` until the process ran out
+        // of memory, on one connection, before any of the origin and token checks this
+        // server relies on were reached. The limit has to be applied to the read, not
+        // to its result.
+        //
+        // One byte over the budget, so that a line which exactly fills the remaining
+        // space is read whole and told apart from one that overruns.
+        let remaining = MAX_HEAD.saturating_sub(head.len());
+        if remaining == 0 {
+            return Err(ReadError::HeadTooBig);
+        }
         let mut line = String::new();
-        let n = stream.read_line(&mut line)?;
+        let n = Read::take(&mut *stream, remaining as u64 + 1).read_line(&mut line)?;
         if n == 0 {
             return Err(ReadError::Malformed);
         }
-        head.push_str(&line);
-        if head.len() > MAX_HEAD {
+        if n > remaining {
             return Err(ReadError::HeadTooBig);
         }
+        head.push_str(&line);
         if line == "\r\n" || line == "\n" {
             break;
         }
@@ -505,6 +521,86 @@ mod tests {
         assert_eq!(percent_decode("%"), "%");
         assert_eq!(percent_decode("%2"), "%2");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn an_unterminated_request_line_is_bounded_by_the_limit_and_not_by_the_socket() {
+        // The shape that mattered: bytes with no newline among them, and the connection
+        // held open so there is no end of input either. `read_line` has no bound of its
+        // own, and the `MAX_HEAD` check came after it returned, so this grew a `String`
+        // until the process ran out of memory -- on one connection, before any of the
+        // origin and token checks this server leans on were reached.
+        //
+        // The old code returns `HeadTooBig` too, eventually, which is why this test is
+        // built the way it is. A read timeout is set on the socket, and the assertion
+        // is that the refusal comes from the limit rather than from the socket giving
+        // up: unbounded, `read_line` swallows the whole flood and then blocks for the
+        // newline that never arrives, so the error is an I/O timeout instead.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Comfortably over the budget and comfortably inside any socket buffer, so the
+        // client's write does not block and the test does not depend on how the kernel
+        // sized it.
+        let flood = vec![b'A'; MAX_HEAD + 1024];
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let _ = c.write_all(&flood);
+            let _ = c.flush();
+            // Held open. A client that closed here would give `read_line` an end of
+            // input to stop at, which is the case that already worked.
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+        });
+
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let err = read_request(&mut reader).expect_err("an over-long head must be refused");
+        assert!(
+            matches!(err, ReadError::HeadTooBig),
+            "the refusal should come from the head limit, not from the socket: {err:?}"
+        );
+
+        let _ = release.send(());
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn a_head_that_fits_the_budget_is_still_read() {
+        // The bound is one byte over what is left on purpose, so a line that exactly
+        // fills the remaining space is read whole rather than counted as an overrun. A
+        // limit that refused a request of exactly the permitted size would pass the
+        // case above and reject ordinary requests with long headers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // A request whose head comes to exactly MAX_HEAD bytes, most of it in one
+        // header value.
+        let fixed = "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: \r\n\r\n";
+        let pad = MAX_HEAD - fixed.len();
+        let head = fixed.replace("X-Pad: \r\n", &format!("X-Pad: {}\r\n", "p".repeat(pad)));
+        assert_eq!(
+            head.len(),
+            MAX_HEAD,
+            "the fixture should be exactly the budget"
+        );
+
+        let t = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(head.as_bytes()).unwrap();
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let r = read_request(&mut reader).expect("a head of exactly the budget is allowed");
+        t.join().unwrap();
+        assert_eq!(r.path, "/api/state");
+        assert_eq!(r.header("x-pad").map(str::len), Some(pad));
     }
 
     #[test]
