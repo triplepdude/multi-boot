@@ -74,6 +74,29 @@ const MAX_RECORDS: usize = 200_000;
 /// Largest directory extent the walk will read, in bytes.
 const MAX_DIR_EXTENT: u32 = 16 * 1024 * 1024;
 
+/// Most bytes the directory walk will read in total, across every extent.
+///
+/// The module documentation has promised this bound since it was written, and
+/// `MAX_RECORDS` was doing duty for it. It cannot: the record counter and the bytes
+/// read are only loosely related, and a crafted image decouples them completely.
+///
+/// A directory record whose first byte is a small non-zero value fails the `len < 33`
+/// check and *breaks* the record loop. So an extent of any size costs **one** record
+/// and a read of the whole extent. Fill a root directory with records naming `CASPER`
+/// -- a name the walk descends into because it is a marker -- each with a distinct LBA
+/// and a 16 MiB size, and every record buys another full extent read for one unit of a
+/// 200,000-record budget.
+///
+/// Measured before this bound existed, on a 24 MiB image with a single sector of such
+/// records: the probe read 427,827,200 bytes, seventeen times the size of the file, and
+/// then returned `Ok`. A larger root extent scales it linearly; the `visited` set and
+/// the image's own length are the only things that cap it at all.
+///
+/// The walk reads a root directory and the few marker directories below it, because the
+/// `useful` check refuses to descend anywhere a marker cannot be. Real images spend
+/// kilobytes on that. 64 MiB is far above anything genuine and still a bound.
+const MAX_WALK_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Why an image could not be probed.
 #[derive(Debug, thiserror::Error)]
 pub enum IsoError {
@@ -564,6 +587,7 @@ fn find_markers<R: ImageRead>(
     }];
     let mut visited: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut records = 0usize;
+    let mut bytes_read = 0u64;
 
     while let Some(dir) = queue.pop() {
         if dir.depth > MAX_DEPTH || dir.size == 0 || dir.size > MAX_DIR_EXTENT {
@@ -580,6 +604,15 @@ fn find_markers<R: ImageRead>(
             continue;
         }
 
+        // The budget is charged before the read, not after, so the last extent cannot
+        // take the total arbitrarily far past the bound.
+        bytes_read = bytes_read.saturating_add(extent);
+        if bytes_read > MAX_WALK_BYTES {
+            return Err(IsoError::Malformed(format!(
+                "directory tree would need more than {MAX_WALK_BYTES} bytes of reads; \
+                 refusing to continue"
+            )));
+        }
         let mut buf = vec![0u8; dir.size as usize];
         image.read_exact_at(start, &mut buf)?;
 
@@ -1274,6 +1307,127 @@ mod tests {
     }
 
     /// The property that matters most: a hostile image must not hang or panic.
+    /// Counts how many bytes a probe actually pulls out of the image.
+    struct Counting<'a> {
+        bytes: &'a [u8],
+        read: std::cell::Cell<u64>,
+    }
+
+    impl ImageRead for Counting<'_> {
+        fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), IsoError> {
+            self.read.set(self.read.get() + buf.len() as u64);
+            let mut s = self.bytes;
+            s.read_exact_at(offset, buf)
+        }
+        fn len(&mut self) -> Result<u64, IsoError> {
+            Ok(self.bytes.len() as u64)
+        }
+    }
+
+    #[test]
+    fn a_crafted_image_cannot_make_the_walk_read_unbounded_bytes() {
+        // The module documentation promises the walk is "bounded in depth, in total
+        // records visited, and in how many bytes it will read". The first two were
+        // enforced; the third was not, and the record counter does not imply it.
+        //
+        // The amplification: a directory record whose first byte is a small non-zero
+        // value is rejected by `len < 33` and *breaks* the inner loop. So a directory
+        // extent of any size costs one record and a read of the whole extent. Fill the
+        // root with records naming `CASPER` directories -- a name the walk descends into
+        // because it is a marker -- each with a distinct LBA and a large size, and each
+        // one buys another full extent read for one unit of the record budget.
+        const SECTOR: usize = 2048;
+        const PVD: usize = 16;
+        // 24 MiB of image, and every crafted extent fits inside it.
+        let total_sectors = 12 * 1024;
+        let mut img = vec![0u8; total_sectors * SECTOR];
+
+        let pvd = &mut img[PVD * SECTOR..(PVD + 1) * SECTOR];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        pvd[40..72].copy_from_slice(format!("{:<32}", "AMPLIFY").as_bytes());
+        pvd[80..84].copy_from_slice(&(total_sectors as u32).to_le_bytes());
+        pvd[84..88].copy_from_slice(&(total_sectors as u32).to_be_bytes());
+        pvd[128..130].copy_from_slice(&2048u16.to_le_bytes());
+        pvd[130..132].copy_from_slice(&2048u16.to_be_bytes());
+        // Root directory record: extent at sector 20, one sector long.
+        pvd[156] = 34;
+        pvd[158..162].copy_from_slice(&20u32.to_le_bytes());
+        pvd[166..170].copy_from_slice(&(SECTOR as u32).to_le_bytes());
+        pvd[181] = 0x02;
+        pvd[188] = 1;
+
+        // The root extent: as many "CASPER" directory records as fit in one sector,
+        // each pointing at a distinct LBA with an 8 MiB extent.
+        let mut root = [0u8; SECTOR];
+        let mut at = 0usize;
+        let name = b"CASPER";
+        let reclen = 33 + name.len() + 1; // padded to even
+        let big = 8 * 1024 * 1024u32;
+        let mut lba = 24u32;
+        while at + reclen <= SECTOR && (u64::from(lba) * 2048 + u64::from(big)) <= img.len() as u64
+        {
+            root[at] = reclen as u8;
+            root[at + 2..at + 6].copy_from_slice(&lba.to_le_bytes());
+            root[at + 10..at + 14].copy_from_slice(&big.to_le_bytes());
+            root[at + 25] = 0x02; // directory
+            root[at + 32] = name.len() as u8;
+            root[at + 33..at + 33 + name.len()].copy_from_slice(name);
+            at += reclen;
+            lba += 1;
+        }
+        let records_queued = at / reclen;
+        img[20 * SECTOR..21 * SECTOR].copy_from_slice(&root);
+
+        // Each crafted extent begins with a byte that ends its own record loop
+        // immediately, so it costs one record and a full-extent read.
+        for i in 0..records_queued {
+            img[(24 + i) * SECTOR] = 1;
+        }
+
+        let mut counting = Counting {
+            bytes: &img,
+            read: std::cell::Cell::new(0),
+        };
+        let outcome = probe(&mut counting);
+        let read = counting.read.get();
+
+        // Unbounded, this read 427,827,200 bytes from a 25,165,824-byte image --
+        // seventeen times its size -- and then returned Ok.
+        assert!(
+            read <= MAX_WALK_BYTES + SECTOR_SIZE,
+            "probe read {read} bytes, past the {MAX_WALK_BYTES}-byte walk budget; \
+             outcome was {outcome:?}"
+        );
+        // And it says what it refused, rather than quietly returning a half-walked
+        // answer: the image asks for more reading than the bound allows.
+        let err = outcome.expect_err("an image engineered to exceed the budget is refused");
+        assert!(
+            err.to_string().contains("bytes of reads"),
+            "the refusal should name the budget: {err}"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_image_is_nowhere_near_the_walk_budget() {
+        // The control. A bound set below what real images need would refuse all of them
+        // while passing the case above. The fixture here is the one the rest of these
+        // tests use, which carries nested casper and EFI directories.
+        let image = ubuntu_like();
+        let mut counting = Counting {
+            bytes: &image,
+            read: std::cell::Cell::new(0),
+        };
+        probe(&mut counting).expect("the ordinary fixture must probe");
+        let read = counting.read.get();
+        assert!(
+            read * 100 < MAX_WALK_BYTES,
+            "an ordinary image read {read} bytes, within two orders of magnitude of the \
+             {MAX_WALK_BYTES}-byte budget, which leaves no margin for a real one"
+        );
+    }
+
     #[test]
     fn a_directory_cycle_terminates() {
         // Child points back at its own parent, which is legal to encode and would
