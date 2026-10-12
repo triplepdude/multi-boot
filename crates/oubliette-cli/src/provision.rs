@@ -848,20 +848,25 @@ pub fn run<R: Runner>(
         }
     }
 
-    // The vault goes down after the fill, never before.
-    (opts.progress)("writing the vault");
-    if sys.runner().is_live() {
-        crate::device::write_at(&persistence_dev, layout.vault_offset, &vault)?;
-    }
-
-    // A sanity check worth paying for: the thing we just wrote must not announce
-    // itself. If this ever trips, the deniability claim is false on this stick and the
-    // user needs to know immediately, not from a later audit.
+    // A sanity check worth paying for: the thing we are about to write must not
+    // announce itself. If this ever trips, the deniability claim is false on this stick.
+    //
+    // Before the write, not after it, which is how this was. "The user needs to know
+    // immediately" was the stated reason for the check, and they did find out
+    // immediately -- from a panic, with the deniability-breaking bytes already on the
+    // device. A vault that announces itself is the one thing this project exists to
+    // prevent; it should not reach the stick at all.
     let magic = oubliette_vault::find_luks_magic(&vault);
     assert!(
         magic.is_empty(),
         "internal error: the vault we just built contains LUKS magic at {magic:?}"
     );
+
+    // The vault goes down after the fill, never before.
+    (opts.progress)("writing the vault");
+    if sys.runner().is_live() {
+        crate::device::write_at(&persistence_dev, layout.vault_offset, &vault)?;
+    }
 
     let public = recipe.public_manifest()?;
     let public_toml = public.to_toml()?;

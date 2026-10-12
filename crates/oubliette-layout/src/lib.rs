@@ -413,16 +413,34 @@ pub fn plan(request: &LayoutRequest) -> Result<Layout, LayoutError> {
         })?;
     let mut persistence_needed = vault_bytes;
     for c in &request.containers {
-        persistence_needed = persistence_needed
-            .checked_add(align_up(c.bytes, align))
-            .ok_or(LayoutError::PersistenceTooSmall {
-                needed: u64::MAX,
-                available: 0,
-            })?;
+        // `align_up_checked`, like the vault multiplication above and for the same
+        // reason: `c.bytes` comes from a recipe a person can edit, and plain `align_up`
+        // on a size within `align` of u64::MAX wraps to a small number in a release
+        // build. A wrapped container size is a container the layout believes is tiny,
+        // placed on top of whatever follows it.
+        let aligned = align_up_checked(c.bytes, align).ok_or(LayoutError::PersistenceTooSmall {
+            needed: u64::MAX,
+            available: 0,
+        })?;
+        persistence_needed =
+            persistence_needed
+                .checked_add(aligned)
+                .ok_or(LayoutError::PersistenceTooSmall {
+                    needed: u64::MAX,
+                    available: 0,
+                })?;
     }
-    let persistence_bytes = align_up(persistence_needed, align);
+    let persistence_bytes =
+        align_up_checked(persistence_needed, align).ok_or(LayoutError::PersistenceTooSmall {
+            needed: u64::MAX,
+            available: 0,
+        })?;
 
-    let esp_bytes = align_up(request.esp_bytes, align);
+    let esp_bytes =
+        align_up_checked(request.esp_bytes, align).ok_or(LayoutError::DeviceTooSmall {
+            device: request.device_bytes,
+            needed: u64::MAX,
+        })?;
     let bios_bytes = if request.legacy_bios {
         align_up(BIOS_BOOT_BYTES, align)
     } else {
@@ -712,6 +730,55 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn a_size_that_cannot_be_aligned_is_refused_rather_than_wrapped() {
+        // Sizes come from a recipe a person can edit. Plain `align_up` on a value within
+        // `align` of u64::MAX wraps to a small number in a release build, and a wrapped
+        // container size is a container the layout believes is tiny, placed on top of
+        // whatever follows it. The vault multiplication already used the checked helper;
+        // these three did not.
+        let huge = u64::MAX - 7;
+
+        // The variant, not merely "an error". Unchecked, the size wraps to zero, and
+        // the plan is then refused anyway -- but by `DataExtent::new` rejecting an empty
+        // extent, several steps downstream, reporting `Extent(EmptyExtent)` about a
+        // request for most of the address space. Catching it by luck is not catching it,
+        // and the message sends the reader to the wrong place.
+        let mut r = LayoutRequest::new(64 * GIB);
+        r.containers = vec![ContainerRequest::new("c".to_string(), huge)];
+        assert!(
+            matches!(plan(&r), Err(LayoutError::PersistenceTooSmall { .. })),
+            "a container size that cannot be aligned must be refused where it is \
+             computed, not accidentally downstream: {:?}",
+            plan(&r)
+        );
+
+        let mut r = LayoutRequest::new(64 * GIB);
+        r.esp_bytes = huge;
+        assert!(
+            matches!(plan(&r), Err(LayoutError::DeviceTooSmall { .. })),
+            "an ESP size that cannot be aligned must be refused: {:?}",
+            plan(&r)
+        );
+
+        // Two containers whose aligned sizes do not fit in a u64 together.
+        let mut r = LayoutRequest::new(64 * GIB);
+        r.containers = vec![
+            ContainerRequest::new("a".to_string(), u64::MAX / 2),
+            ContainerRequest::new("b".to_string(), u64::MAX / 2),
+        ];
+        assert!(
+            matches!(plan(&r), Err(LayoutError::PersistenceTooSmall { .. })),
+            "a persistence total that overflows must be refused: {:?}",
+            plan(&r)
+        );
+
+        // The control: ordinary sizes still plan.
+        let mut r = LayoutRequest::new(64 * GIB);
+        r.containers = vec![ContainerRequest::new("c".to_string(), 8 * GIB)];
+        plan(&r).expect("an ordinary request must still plan");
+    }
 
     #[test]
     fn the_reported_minimum_device_size_is_the_actual_minimum() {

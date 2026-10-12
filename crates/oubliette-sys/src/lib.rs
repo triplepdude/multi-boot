@@ -970,7 +970,18 @@ impl<R: Runner> Sys<R> {
                     "--output",
                 ])
                 .arg(dest)
-                .arg(url),
+                // `--url`, not a bare positional. curl reads an argument beginning with
+                // a dash as an option wherever it appears, so a URL of `-O` was
+                // consumed as curl's own `-O`:
+                //
+                //   curl ... --output /dev/null -O
+                //     -> "curl: (2) no URL specified"
+                //   curl ... --output /dev/null --url -O
+                //     -> treated as a URL, as it should be
+                //
+                // `--proto =https` does not help: it constrains the protocol of a URL
+                // curl has actually parsed as one.
+                .args(["--url", url]),
         )?;
         Ok(())
     }

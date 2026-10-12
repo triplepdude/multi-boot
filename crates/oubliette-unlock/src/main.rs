@@ -163,7 +163,20 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     let persistence = device::find_persistence(&cfg.payload_uuid, cfg.persistence_partition)
         .map_err(|e| e.to_string())?;
 
-    let vault_bytes = cfg.vault_slots * oubliette_vault::SLOT_SIZE;
+    // Checked. `vault_slots` comes from boot.conf, which is plain text on the FAT ESP:
+    // unauthenticated, and editable by anyone who can mount the stick. This multiply
+    // panicked in a debug build and wrapped in a release one, and the release build is
+    // what runs in an initramfs -- a wrapped size reads a buffer smaller than the slot
+    // count it was derived from, so `slot_count` then disagrees with the config.
+    let vault_bytes = cfg
+        .vault_slots
+        .checked_mul(oubliette_vault::SLOT_SIZE)
+        .ok_or_else(|| {
+            format!(
+                "boot.conf asks for {} vault slots, which is not a readable size",
+                cfg.vault_slots
+            )
+        })?;
     let mut vault = device::read_at(&persistence, 0, vault_bytes).map_err(|e| e.to_string())?;
 
     let passphrase = read_passphrase().map_err(|e| format!("reading the passphrase: {e}"))?;
