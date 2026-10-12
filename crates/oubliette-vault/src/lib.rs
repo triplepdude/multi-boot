@@ -445,6 +445,13 @@ impl<'a> Keying<'a> {
 /// Errors produced by vault operations.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum VaultError {
+    /// So many slots that the vault's size is not representable.
+    #[error(
+        "{0} vault slots at {SLOT_SIZE} bytes each is not a representable size. The \
+         slot count comes from the recipe, so this is a recipe to correct rather than \
+         anything about the device."
+    )]
+    TooManySlots(usize),
     /// The vault byte slice is not a whole number of slots, or is empty.
     #[error(
         "vault is {0} bytes, which is not a positive multiple of the {SLOT_SIZE}-byte slot size"
@@ -518,7 +525,21 @@ pub fn create_vault(slot_count: usize) -> Result<Vec<u8>, VaultError> {
     if slot_count == 0 {
         return Err(VaultError::MisalignedVault(0));
     }
-    let mut buf = vec![0u8; slot_count * SLOT_SIZE];
+    // Checked. The count comes from a recipe a person can edit, and this multiplication
+    // panics in a debug build and wraps in a release one. A wrapped length is the bad
+    // outcome: the buffer is then smaller than the number of slots it is supposed to
+    // hold, so `slot_count` disagrees with the count it was built from and sealing a
+    // high slot indexes past the end.
+    //
+    // Defense in depth rather than a reachable bug through the tool: provisioning plans
+    // the layout first, and a slot count large enough to matter makes the vault region
+    // bigger than any device, so `DeviceTooSmall` arrives long before this does. It is
+    // checked anyway because this function is public, the guard is one call, and the
+    // failure it prevents is a buffer whose length contradicts its own slot count.
+    let bytes = slot_count
+        .checked_mul(SLOT_SIZE)
+        .ok_or(VaultError::TooManySlots(slot_count))?;
+    let mut buf = vec![0u8; bytes];
     OsRng.fill_bytes(&mut buf);
     Ok(buf)
 }
@@ -1078,6 +1099,32 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((c.slot, c.role), (6, Role::Duress));
+    }
+
+    #[test]
+    fn an_unrepresentable_slot_count_is_refused_rather_than_wrapping() {
+        // The count comes from the recipe, so it is a number a person can type. The
+        // multiplication panicked in a debug build and wrapped in a release one, and a
+        // wrapped length is the dangerous outcome: the buffer is then smaller than the
+        // slot count it was built from, so `slot_count` on it disagrees with the
+        // request and sealing a high slot indexes past the end.
+        let err = create_vault(usize::MAX).expect_err("usize::MAX slots is not a size");
+        assert!(
+            matches!(err, VaultError::TooManySlots(n) if n == usize::MAX),
+            "{err:?}"
+        );
+
+        // The smallest count whose byte size does not fit. Computed rather than
+        // written down, so it stays right if SLOT_SIZE changes.
+        let first_bad = usize::MAX / SLOT_SIZE + 1;
+        assert!(
+            matches!(create_vault(first_bad), Err(VaultError::TooManySlots(_))),
+            "{first_bad} slots should not be representable"
+        );
+        // The positive control: an ordinary count still builds an ordinary vault.
+        let v = create_vault(8).expect("8 slots is a vault");
+        assert_eq!(v.len(), 8 * SLOT_SIZE);
+        assert_eq!(slot_count(&v).expect("count"), 8);
     }
 
     /// The load-bearing deniability property. A raw header region would fail this.

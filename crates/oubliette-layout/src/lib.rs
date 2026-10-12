@@ -429,23 +429,40 @@ pub fn plan(request: &LayoutRequest) -> Result<Layout, LayoutError> {
         0
     };
 
-    // Everything that is not payload.
-    let fixed = GPT_PRIMARY_RESERVE
-        .checked_add(esp_bytes)
+    // The smallest device this layout fits on, derived the way the layout below derives
+    // its offsets rather than by adding the constants up.
+    //
+    // Adding them up was wrong, and wrong in the direction that tells the user a lie
+    // they can act on: it counted GPT_PRIMARY_RESERVE, where the payload actually
+    // starts at `align_up(GPT_PRIMARY_RESERVE, align)` -- 4 MiB rather than 1 MiB at
+    // the default alignment. So the reported minimum was 3 MiB short, and a device of
+    // exactly that size got past this check and then failed further down with
+    // `PayloadTooSmall`, which names the payload size and says nothing about how big a
+    // stick to find. Measured, before the fix, on a 512 MiB ESP with one 1 GiB
+    // container: reported 1897922560 bytes, and 1897922560 bytes failed with
+    // `PayloadTooSmall(264241152)`; the first size that worked was 3 MiB above the
+    // reported minimum.
+    //
+    // `align_up` on the last step rather than a plain add, because the usable end is
+    // `align_down(device - GPT_BACKUP_RESERVE, align)`: the smallest value of that
+    // expression which reaches a given target is the target rounded up to the
+    // alignment. Not assumed to be already aligned, so this stays right for an
+    // alignment that does not divide MIN_PAYLOAD_BYTES.
+    let too_small = || LayoutError::DeviceTooSmall {
+        device: request.device_bytes,
+        needed: u64::MAX,
+    };
+    let payload_start = align_up_checked(GPT_PRIMARY_RESERVE, align)
+        .and_then(|v| v.checked_add(esp_bytes))
         .and_then(|v| v.checked_add(bios_bytes))
-        .and_then(|v| v.checked_add(persistence_bytes))
+        .ok_or_else(too_small)?;
+    let usable_end_needed = payload_start
+        .checked_add(persistence_bytes)
+        .and_then(|v| v.checked_add(MIN_PAYLOAD_BYTES))
+        .ok_or_else(too_small)?;
+    let needed = align_up_checked(usable_end_needed, align)
         .and_then(|v| v.checked_add(GPT_BACKUP_RESERVE))
-        .ok_or(LayoutError::DeviceTooSmall {
-            device: request.device_bytes,
-            needed: u64::MAX,
-        })?;
-
-    let needed = fixed
-        .checked_add(MIN_PAYLOAD_BYTES)
-        .ok_or(LayoutError::DeviceTooSmall {
-            device: request.device_bytes,
-            needed: u64::MAX,
-        })?;
+        .ok_or_else(too_small)?;
     if request.device_bytes < needed {
         return Err(LayoutError::DeviceTooSmall {
             device: request.device_bytes,
@@ -688,12 +705,96 @@ impl Layout {
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
     reason = "assertions are the point in tests"
 )]
 mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn the_reported_minimum_device_size_is_the_actual_minimum() {
+        // The number in `DeviceTooSmall` is advice a person acts on: they go and find a
+        // bigger stick. It used to be 3 MiB short, because it added up the constants
+        // while the layout starts the payload at `align_up(GPT_PRIMARY_RESERVE,
+        // align)`. A device of exactly the reported size then got past that check and
+        // failed with `PayloadTooSmall`, which names the payload and says nothing about
+        // how big a device to look for.
+        //
+        // Asserted as a property over a spread of shapes rather than on one case,
+        // because the failure was an off-by-one-term in a sum and any single example
+        // only pins the terms it happens to exercise. Alignments that do not divide
+        // MIN_PAYLOAD_BYTES are in here deliberately.
+        let shapes: Vec<LayoutRequest> = {
+            let mut v = Vec::new();
+            for esp in [MIN_ESP_BYTES, 512 * 1024 * 1024, GIB] {
+                for legacy in [false, true] {
+                    // 512 MiB is there because it does not divide MIN_PAYLOAD_BYTES,
+                    // which is the case the `align_up` on the last step of the
+                    // derivation exists for. The rest are the realistic ones.
+                    for align in [
+                        1024 * 1024,
+                        DEFAULT_ALIGNMENT,
+                        32 * 1024 * 1024,
+                        512 * 1024 * 1024,
+                    ] {
+                        for containers in [0usize, 1, 3] {
+                            let mut r = LayoutRequest::new(0);
+                            r.esp_bytes = esp;
+                            r.legacy_bios = legacy;
+                            r.alignment = align;
+                            for i in 0..containers {
+                                r = r.with_container(format!("c{i}"), GIB);
+                            }
+                            v.push(r);
+                        }
+                    }
+                }
+            }
+            v
+        };
+
+        for shape in shapes {
+            let describe = format!(
+                "esp {} legacy {} align {} containers {}",
+                shape.esp_bytes,
+                shape.legacy_bios,
+                shape.alignment,
+                shape.containers.len()
+            );
+
+            // Ask for the minimum with a device far too small to hold anything.
+            let mut probe = shape.clone();
+            probe.device_bytes = 1;
+            let needed = match plan(&probe) {
+                Err(LayoutError::DeviceTooSmall { needed, .. }) => needed,
+                other => panic!("{describe}: expected DeviceTooSmall, got {other:?}"),
+            };
+
+            // Exactly the reported minimum must plan. This is the assertion that
+            // failed before: it came back PayloadTooSmall.
+            let mut at = shape.clone();
+            at.device_bytes = needed;
+            let layout = plan(&at)
+                .unwrap_or_else(|e| panic!("{describe}: {needed} was reported as enough, got {e}"));
+            assert!(
+                layout.payload().bytes >= MIN_PAYLOAD_BYTES,
+                "{describe}: planned at the reported minimum with a {}-byte payload",
+                layout.payload().bytes
+            );
+
+            // And one byte less must not, or the number is larger than the minimum and
+            // sends people to buy a stick they did not need.
+            let mut below = shape.clone();
+            below.device_bytes = needed - 1;
+            assert!(
+                plan(&below).is_err(),
+                "{describe}: {} planned, so the reported minimum {needed} is too high",
+                needed - 1
+            );
+        }
+    }
 
     #[test]
     fn plans_a_plain_stick() {

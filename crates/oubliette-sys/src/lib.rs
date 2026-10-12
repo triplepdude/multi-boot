@@ -170,6 +170,18 @@ pub enum SysError {
         /// Underlying error.
         source: std::io::Error,
     },
+    /// A planned partition had no length, which sgdisk reads as a command.
+    #[error(
+        "partition {number} ({name}) was planned with a length of zero. sgdisk reads \
+         `+0` as \"to the end of the disk\", so creating it would consume every \
+         remaining byte of the device."
+    )]
+    ZeroLengthPartition {
+        /// Partition name.
+        name: &'static str,
+        /// Partition number.
+        number: u32,
+    },
     /// A planned partition boundary is not a whole number of sectors.
     #[error(
         "partition {name}: {field} is {value} bytes, not a multiple of the {sector_size}-byte \
@@ -364,6 +376,18 @@ impl<R: Runner> Sys<R> {
         part: &oubliette_layout::Partition,
         sector_size: u64,
     ) -> Result<(), SysError> {
+        // A zero length is not a small partition to sgdisk, it is an instruction.
+        // `--new=N:start:+0` means "extend to the end of the disk", so a planned
+        // partition of no size would silently take every byte after its start --
+        // including wherever the next partition was going to go. Nothing in
+        // `oubliette_layout` emits one, and this is the last thing between a layout and
+        // a destructive command, which is the place to be sure rather than confident.
+        if part.bytes == 0 {
+            return Err(SysError::ZeroLengthPartition {
+                name: part.name,
+                number: part.number,
+            });
+        }
         for (field, value) in [("start", part.start), ("size", part.bytes)] {
             if sector_size == 0 || value % sector_size != 0 {
                 return Err(SysError::Misaligned {
@@ -933,6 +957,41 @@ mod tests {
             "passphrase leaked into the log line"
         );
         assert!(rec.redacted().contains("passphrase on stdin"));
+    }
+
+    #[test]
+    fn a_zero_length_partition_is_refused_rather_than_sent_to_sgdisk() {
+        // `--new=N:start:+0` is not "a partition of no size" to sgdisk, it is "extend to
+        // the end of the disk". So a planned partition with no length would quietly take
+        // every byte after its start, including the space the next partition was going
+        // to occupy. Nothing in oubliette_layout emits one; this is the last thing
+        // between a layout and a destructive command.
+        let layout = plan(&LayoutRequest::new(32 * 1024 * 1024 * 1024)).expect("plan");
+        let mut part = layout.payload().clone();
+        part.bytes = 0;
+
+        let mut sys = dry();
+        let err = sys
+            .create_partition(Path::new("/dev/sdx"), &part, 512)
+            .expect_err("a zero-length partition must be refused");
+        assert!(
+            matches!(err, SysError::ZeroLengthPartition { .. }),
+            "{err:?}"
+        );
+        assert!(
+            sys.runner().recorded.is_empty(),
+            "sgdisk was run anyway: {:?}",
+            sys.runner().recorded
+        );
+        // The message has to name the consequence, because "+0" looks harmless.
+        let text = err.to_string();
+        assert!(text.contains("end of the disk"), "{text}");
+
+        // The positive control: the same partition with its real size is still created.
+        let mut sys = dry();
+        sys.create_partition(Path::new("/dev/sdx"), layout.payload(), 512)
+            .expect("a real partition is created");
+        assert_eq!(sys.runner().recorded.len(), 1);
     }
 
     #[test]
