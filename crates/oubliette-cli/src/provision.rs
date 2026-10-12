@@ -388,6 +388,16 @@ pub struct Provisioned {
     pub grub_cfg: String,
 }
 
+/// The detached header a dry run seals, since no cryptsetup ran to make one.
+///
+/// Shaped like the real thing -- both LUKS2 signatures, at the offsets cryptsetup puts
+/// them at -- so that a dry run exercises sealing against something that would be
+/// recognizable if sealing failed to hide it. A fixture that does not contain what the
+/// check looks for is a check that cannot fail.
+fn dry_run_header() -> Vec<u8> {
+    oubliette_vault::luks2_header_shape(oubliette_vault::LUKS2_HEADER_SIZE)
+}
+
 /// Provision a stick.
 ///
 /// `recipe` must already carry a vault salt; the caller generates one if absent so
@@ -609,7 +619,15 @@ pub fn run<R: Runner>(
         } else {
             // Nothing created the file; synthesize something of the right shape so
             // that a dry run still exercises sealing and the slot arithmetic.
-            vec![0x5a; oubliette_vault::LUKS2_HEADER_SIZE]
+            //
+            // The right *shape*, which this used to get wrong: it was filler of the
+            // right length and nothing else. A header with no LUKS2 signature in it
+            // made `the_finished_vault_never_contains_luks_magic` vacuous -- it
+            // searched a vault built from bytes that never held the magic, so the only
+            // way it could fail was the stream cipher producing those six bytes by
+            // accident. The one deniability property this project actually has was
+            // covered by a test that could not fail.
+            dry_run_header()
         };
 
         let role: Role = spec.role.into();
@@ -1691,10 +1709,22 @@ mod tests {
 
     #[test]
     fn the_finished_vault_never_contains_luks_magic() {
+        // The precondition first, because without it this test cannot fail: the vault
+        // is built by sealing the header below, and if that header holds no signature
+        // then neither does the vault, whatever sealing does or does not do.
+        let header = dry_run_header();
+        assert_eq!(
+            oubliette_vault::find_luks_magic(&header),
+            vec![0, oubliette_vault::LUKS2_METADATA_SIZE],
+            "the header a dry run seals must itself announce itself, at both offsets, \
+             or this test proves nothing"
+        );
+
         let (_, out) = dry_run(&recipe(), true);
         assert_eq!(
             oubliette_vault::find_luks_magic(&out.vault),
-            Vec::<usize>::new()
+            Vec::<usize>::new(),
+            "the vault leaked LUKS2 header magic: the deniability claim is false"
         );
     }
 

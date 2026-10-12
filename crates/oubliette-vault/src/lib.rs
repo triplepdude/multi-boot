@@ -155,6 +155,19 @@ pub const LUKS2_KEY_BITS: usize = 512;
 /// `--luks2-metadata-size` for headers we create. Two copies are stored.
 pub const LUKS2_METADATA_SIZE: usize = 16 * 1024;
 
+/// LUKS2's primary header magic, at offset 0 of a header.
+///
+/// Exported because this is what makes an encrypted volume recognizable as one, so
+/// anything that has to be sure a region does not announce itself -- the detector
+/// below, the dry-run header the command-line tool synthesizes, the fixtures the tests
+/// seal -- needs the same six bytes. Two definitions of them would be two chances for
+/// a check to look for something the fixture does not contain, which is how
+/// `the_finished_vault_never_contains_luks_magic` came to be unable to fail.
+pub const LUKS2_MAGIC_PRIMARY: &[u8; 6] = b"LUKS\xba\xbe";
+
+/// LUKS2's secondary header magic, at the start of the second metadata area.
+pub const LUKS2_MAGIC_SECONDARY: &[u8; 6] = b"SKUL\xba\xbe";
+
 /// `--luks2-keyslots-size` for headers we create. Yields six usable keyslots.
 pub const LUKS2_KEYSLOTS_SIZE: usize = 1536 * 1024;
 
@@ -789,18 +802,39 @@ pub fn probe_all(vault: &[u8], unlocker: &Unlocker) -> Result<Option<Unsealed>, 
 /// ever does not, the deniability claim in the documentation is false and the test
 /// suite should fail loudly.
 pub fn find_luks_magic(buf: &[u8]) -> Vec<usize> {
-    const PRIMARY: &[u8; 6] = b"LUKS\xba\xbe";
-    const SECONDARY: &[u8; 6] = b"SKUL\xba\xbe";
     let mut hits = Vec::new();
     if buf.len() < 6 {
         return hits;
     }
     for (offset, window) in buf.windows(6).enumerate() {
-        if window == PRIMARY || window == SECONDARY {
+        if window == LUKS2_MAGIC_PRIMARY || window == LUKS2_MAGIC_SECONDARY {
             hits.push(offset);
         }
     }
     hits
+}
+
+/// A buffer shaped like a LUKS2 detached header: magic where cryptsetup puts it.
+///
+/// Not a usable header -- the metadata is filler and cryptsetup would reject it. What
+/// it has is the two signatures, at the two offsets a real header carries them, which
+/// is the only part that matters to anything asking whether a region announces itself
+/// as encrypted.
+///
+/// Exported because a dry run has no cryptsetup to produce a header and must synthesize
+/// one, and because a synthesized header without the magic makes every test downstream
+/// of it vacuous: the vault is checked for a signature its input never held.
+pub fn luks2_header_shape(len: usize) -> Vec<u8> {
+    let mut h = vec![0x5au8; len];
+    if len >= LUKS2_MAGIC_PRIMARY.len() {
+        h[..LUKS2_MAGIC_PRIMARY.len()].copy_from_slice(LUKS2_MAGIC_PRIMARY);
+    }
+    let secondary = LUKS2_METADATA_SIZE;
+    if len >= secondary + LUKS2_MAGIC_SECONDARY.len() {
+        h[secondary..secondary + LUKS2_MAGIC_SECONDARY.len()]
+            .copy_from_slice(LUKS2_MAGIC_SECONDARY);
+    }
+    h
 }
 
 /// Zeroize a byte buffer in place. Exposed so callers handling header bytes can be
@@ -850,12 +884,7 @@ mod tests {
     /// A stand-in for a real LUKS2 detached header: the magic bytes at the offsets
     /// `cryptsetup` actually writes them to, so the deniability test is meaningful.
     fn fake_luks_header(len: usize) -> Vec<u8> {
-        let mut h = vec![0x5au8; len];
-        h[0..6].copy_from_slice(b"LUKS\xba\xbe");
-        if len > 16384 + 6 {
-            h[16384..16384 + 6].copy_from_slice(b"SKUL\xba\xbe");
-        }
-        h
+        luks2_header_shape(len)
     }
 
     #[test]
