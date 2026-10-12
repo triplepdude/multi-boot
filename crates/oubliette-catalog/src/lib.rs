@@ -754,6 +754,7 @@ pub fn plan(
                     // Slots are assigned below, once the total is known.
                     slot: 0,
                     role: RoleSpec::Normal,
+                    opens: None,
                 });
                 Some(cname)
             }
@@ -778,6 +779,7 @@ pub fn plan(
             bytes: opts.shared_persistence_bytes,
             slot: 0,
             role: RoleSpec::Normal,
+            opens: None,
         });
     }
 
@@ -796,12 +798,25 @@ pub fn plan(
             bytes: opts.decoy_bytes,
             slot: 0,
             role: RoleSpec::Decoy,
+            opens: None,
         });
+        // The duress entry opens the decoy rather than a volume of its own.
+        //
+        // It used to be an ordinary container, with its own extent, its own LUKS2
+        // header and its own empty filesystem. So the duress passphrase opened
+        // something nobody had put anything in, and the duress unlock -- which scrubs
+        // every slot except the one that opened -- destroyed the decoy the user had
+        // prepared. Under coercion that is the worst of both: the plausible volume is
+        // gone and what opens is plainly a decoy nobody uses.
+        //
+        // It also cost `decoy_bytes` of the stick to hold nothing, which is why the
+        // persistence total below gets smaller as well as more correct.
         containers.push(ContainerSpec {
             name: "duress".into(),
-            bytes: opts.decoy_bytes,
+            bytes: 0,
             slot: 0,
             role: RoleSpec::Duress,
+            opens: Some("decoy".into()),
         });
     }
 

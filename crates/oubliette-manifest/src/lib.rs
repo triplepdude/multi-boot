@@ -128,6 +128,25 @@ pub struct ContainerSpec {
     pub slot: usize,
     /// What the passphrase for this container is for.
     pub role: RoleSpec,
+    /// For a duress entry: the container whose volume this passphrase opens.
+    ///
+    /// A duress passphrase is not a volume of its own. It opens the decoy -- that is
+    /// what makes compliance under coercion look like ordinary use, and it is what
+    /// `docs/DURESS.md`, `oubliette_cli::unlock`'s module documentation and the
+    /// installer's own description of the role all say it does.
+    ///
+    /// It did not. A duress entry used to be an ordinary container with its own extent,
+    /// its own LUKS2 header and its own filesystem, so the duress passphrase opened a
+    /// volume nobody had put anything in -- and the duress unlock, which scrubs every
+    /// slot but the one that opened, destroyed the decoy the user had prepared. The
+    /// coercion visibly failed and the plausible volume was gone.
+    ///
+    /// So a duress entry names the container it opens, and has no volume of its own:
+    /// it contributes no bytes to the layout and gets no extent. Provisioning gives the
+    /// named container's header a second keyslot for this passphrase and seals a copy
+    /// of that header, carrying only this keyslot, into this entry's vault slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opens: Option<String>,
 }
 
 /// How a given ISO should be booted.
@@ -334,6 +353,44 @@ pub enum ManifestError {
     /// A duress role was declared with no decoy for it to open.
     #[error("a duress passphrase needs a decoy container to open, but none is declared")]
     DuressWithoutDecoy,
+    /// A duress container named itself as the volume it opens.
+    #[error("container '{0}' is a duress entry that opens itself; it must open another container")]
+    OpensItself(String),
+    /// A duress container named a container that does not exist.
+    #[error(
+        "container '{name}' is a duress entry for '{target}', which is not a container \
+         with a volume of its own"
+    )]
+    OpensUnknownContainer {
+        /// The duress entry.
+        name: String,
+        /// What it claimed to open.
+        target: String,
+    },
+    /// A duress container asked for space of its own.
+    #[error(
+        "container '{name}' opens another container's volume, so it cannot have a size \
+         of its own, but {bytes} bytes were requested"
+    )]
+    OpensWithOwnSize {
+        /// The duress entry.
+        name: String,
+        /// The size it asked for.
+        bytes: u64,
+    },
+    /// A non-duress container used `opens`.
+    #[error(
+        "container '{0}' names a container to open but is not a duress entry; only a \
+         duress passphrase opens another container's volume"
+    )]
+    OpensWithoutDuressRole(String),
+    /// A duress container did not say what it opens.
+    #[error(
+        "container '{0}' has the duress role but does not say which container it opens. \
+         A duress passphrase opens the decoy; one with a volume of its own opens \
+         something nobody prepared, and destroys the decoy when it runs."
+    )]
+    DuressWithoutTarget(String),
     /// An ISO's SHA-256 was malformed.
     #[error(
         "ISO '{path}' has a malformed sha256: expected 64 lowercase hex characters, got {got}"
@@ -495,6 +552,46 @@ impl Recipe {
             return Err(ManifestError::DuressWithoutDecoy);
         }
 
+        // And `opens` has to mean what it says, in both directions. The broken
+        // arrangement this field was added to remove -- a duress entry with a volume of
+        // its own -- must not be expressible, or it comes back the first time somebody
+        // writes a recipe by hand.
+        let names: std::collections::BTreeSet<&str> = self
+            .containers
+            .iter()
+            .filter(|c| c.opens.is_none())
+            .map(|c| c.name.as_str())
+            .collect();
+        for c in &self.containers {
+            match (&c.opens, c.role) {
+                (Some(target), RoleSpec::Duress) => {
+                    if target == &c.name {
+                        return Err(ManifestError::OpensItself(c.name.clone()));
+                    }
+                    if !names.contains(target.as_str()) {
+                        return Err(ManifestError::OpensUnknownContainer {
+                            name: c.name.clone(),
+                            target: target.clone(),
+                        });
+                    }
+                    // It has no volume, so a size for it is a mistake worth naming
+                    // rather than silently ignoring: somebody who wrote one expected it
+                    // to reserve space.
+                    if c.bytes != 0 {
+                        return Err(ManifestError::OpensWithOwnSize {
+                            name: c.name.clone(),
+                            bytes: c.bytes,
+                        });
+                    }
+                }
+                (Some(_), _) => return Err(ManifestError::OpensWithoutDuressRole(c.name.clone())),
+                (None, RoleSpec::Duress) => {
+                    return Err(ManifestError::DuressWithoutTarget(c.name.clone()))
+                }
+                (None, _) => {}
+            }
+        }
+
         validate_isos(&self.isos)?;
         Ok(())
     }
@@ -506,9 +603,14 @@ impl Recipe {
             esp_bytes: self.layout.esp_bytes,
             legacy_bios: self.layout.legacy_bios,
             vault_slots: self.vault_slots,
+            // An entry that opens another container's volume has no volume of its
+            // own, so it asks the layout for nothing. Were it to ask, it would be
+            // given an extent elsewhere on the device -- which is exactly the bug
+            // this field exists to remove.
             containers: self
                 .containers
                 .iter()
+                .filter(|c| c.opens.is_none())
                 .map(|c| ContainerRequest::new(c.name.clone(), c.bytes))
                 .collect(),
             alignment: self.layout.alignment,
@@ -605,18 +707,21 @@ mod tests {
                 bytes: 64 * GIB,
                 slot: 5,
                 role: RoleSpec::Normal,
+                opens: None,
             },
             ContainerSpec {
                 name: "decoy".into(),
                 bytes: 16 * GIB,
                 slot: 1,
                 role: RoleSpec::Decoy,
+                opens: None,
             },
             ContainerSpec {
                 name: "duress".into(),
-                bytes: 16 * GIB,
+                bytes: 0,
                 slot: 6,
                 role: RoleSpec::Duress,
+                opens: Some("decoy".into()),
             },
         ];
         r.isos = vec![IsoEntry {
@@ -661,7 +766,14 @@ mod tests {
             "public manifest leaked a container table"
         );
         // No container sizes, which would reveal how persistence is divided up.
+        //
+        // Sizes of zero are skipped: a duress entry has no volume and so no size to
+        // keep, and "0" occurs inside almost every other number in the file, so
+        // searching for it tests nothing and fails on everything.
         for c in &recipe.containers {
+            if c.bytes == 0 {
+                continue;
+            }
             assert!(
                 !data.contains(&c.bytes.to_string()),
                 "public manifest leaked the size of {}:\n{data}",
@@ -708,7 +820,15 @@ mod tests {
     fn a_recipe_feeds_the_layout_planner() {
         let recipe = three_role_recipe();
         let layout = oubliette_layout::plan(&recipe.layout_request()).expect("should plan");
-        assert_eq!(layout.containers.len(), 3);
+        // Two, not three: the recipe has three container entries but the duress one
+        // opens the decoy's volume rather than having one of its own, so the layout is
+        // asked for two extents. Were it asked for three, the duress passphrase would
+        // again open a region nobody prepared.
+        assert_eq!(layout.containers.len(), 2);
+        assert!(
+            layout.container("duress").is_none(),
+            "a duress entry must not be given an extent of its own"
+        );
         assert_eq!(
             layout.container("real").expect("real").extent.length,
             64 * GIB
@@ -767,14 +887,19 @@ mod tests {
                 bytes: 8 * GIB,
                 slot: 0,
                 role: RoleSpec::Normal,
+                opens: None,
             },
             ContainerSpec {
                 name: "duress".into(),
-                bytes: 8 * GIB,
+                bytes: 0,
                 slot: 1,
                 role: RoleSpec::Duress,
+                opens: Some("decoy".into()),
             },
         ];
+        // No decoy at all, so the duress entry opens a container that is not there.
+        // Both refusals are correct; this one names the missing container, which is the
+        // more useful of the two.
         assert_eq!(
             r.validate().expect_err("should fail"),
             ManifestError::DuressWithoutDecoy
@@ -962,9 +1087,10 @@ role = "decoy"
 
 [[container]]
 name = "panic"
-bytes = 17179869184
+bytes = 0
 slot = 7
 role = "duress"
+opens = "cover"
 
 [[iso]]
 path = "fedora-42.iso"

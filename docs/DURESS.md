@@ -102,6 +102,38 @@ accepted the writes. On USB flash it does not mean the previous bytes are gone �
 flash translation layer writes out of place and may retain them, which is the limitation
 no host-side code can fix.
 
+### How one volume has two passphrases
+
+A duress passphrase is not a volume. It is a second passphrase for the decoy, and that
+is what makes it work: what opens under coercion has to be the plausible content you put
+there, not a region nobody prepared.
+
+So a duress entry in the recipe has no size and names the container it opens:
+
+```toml
+[[container]]
+name = "panic"
+bytes = 0
+slot = 7
+role = "duress"
+opens = "cover"
+```
+
+Provisioning gives the decoy's LUKS2 header a second keyslot for the duress passphrase.
+Both keyslots wrap the same volume key, so both passphrases open the same volume and
+read the same bytes.
+
+It does not then seal that two-keyslot header into both vault slots. Each vault slot gets
+a **copy of the header carrying only its own keyslot** — the decoy's copy keeps the
+decoy's keyslot, the duress copy keeps the duress one. Otherwise anybody who extracted
+either copy and ran `cryptsetup luksDump` on it would see two keyslots, which is to say
+that a second passphrase opens this volume. With the split, each copy dumps as an
+ordinary single-passphrase volume.
+
+Measured against cryptsetup 2.7.0 with this project's header geometry: after killing the
+opposite keyslot in each copy, each copy reports exactly one keyslot, authenticates only
+its own passphrase, and dumps a volume key identical to the other's.
+
 ### What survives a duress unlock
 
 Only the duress slot itself. That means the decoy's *own* passphrase is revoked too —

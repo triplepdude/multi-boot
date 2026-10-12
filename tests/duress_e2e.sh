@@ -84,6 +84,14 @@ fi
 WORK=$(mktemp -d)
 LOOP=""
 cleanup() {
+    # Only the mappings and mountpoint this script makes, by their own distinctive
+    # names. A cleanup that closed "oubliette" -- the production mapper name from
+    # boot.conf -- would tear down a container the operator had open on their own
+    # machine.
+    umount "$WORK/mnt" 2>/dev/null || true
+    for m in duress-e2e-cover duress-e2e-panic duress-e2e-after; do
+        cryptsetup close "$m" 2>/dev/null || true
+    done
     if [ -n "$LOOP" ]; then
         losetup -d "$LOOP" 2>/dev/null || true
     fi
@@ -133,11 +141,15 @@ bytes = $((64 * MIB))
 slot = 0
 role = "decoy"
 
+# The duress passphrase is a second passphrase for the decoy above, not a volume of
+# its own: no size, and "opens" names what it opens. A duress entry with an extent of
+# its own opened a volume nobody had prepared, and destroyed the decoy when it ran.
 [[container]]
 name = "panic"
-bytes = $((64 * MIB))
+bytes = 0
 slot = 7
 role = "duress"
+opens = "cover"
 EOF
 
 printf 'work-passphrase\ncover-passphrase\npanic-passphrase\n' > "$WORK/pw.txt"
@@ -147,7 +159,7 @@ LOOP=$(losetup -fP --show "$WORK/stick.img")
 "$OUBLIETTE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \
     --passphrase-file "$WORK/pw.txt" > "$WORK/provision.log" 2>&1 ||
     { cat "$WORK/provision.log" >&2; fail "provisioning failed"; }
-ok "provisioned a stick with three containers"
+ok "provisioned a stick with two volumes and three passphrases"
 
 MTOOLS_SKIP_CHECK=1 mtype -i "${LOOP}p1" ::/EFI/oubliette/boot.conf > "$WORK/boot.conf" 2>/dev/null ||
     fail "boot.conf was not installed on the ESP"
@@ -174,6 +186,46 @@ ok "each passphrase opens its own container with its own role"
 [ -z "$(role_of definitely-not-a-passphrase)" ] || fail "a wrong passphrase reported a role"
 ok "a wrong passphrase reports nothing"
 
+# THE check this file was missing, and the one the bug lived behind.
+#
+# A duress passphrase must open *the decoy's volume* -- the one with the plausible
+# content in it. It used to open a volume of its own: `plan` gave the duress entry its
+# own extent, its own LUKS2 header and its own empty filesystem, so what opened under
+# coercion was a volume nobody had ever written to, and the duress wipe then destroyed
+# the decoy that had been prepared.
+#
+# Every test of the duress *policy* built its vault by hand and sealed the duress slot
+# with the decoy's extent -- the correct arrangement -- so none of them could see that
+# the planner produced a different one. The only way to catch it is to write through one
+# passphrase and read through the other.
+open_as() {
+    printf '%s' "$1" | "$UNLOCK" --config "$WORK/boot.conf" --open --mapper "$2" \
+        > /dev/null 2>&1
+}
+close_mapper() {
+    cryptsetup close "$1" 2>/dev/null || true
+}
+
+mkdir -p "$WORK/mnt"
+open_as cover-passphrase duress-e2e-cover || fail "the decoy passphrase did not open"
+mount "/dev/mapper/duress-e2e-cover" "$WORK/mnt" || fail "the decoy volume did not mount"
+echo "the plausible content" > "$WORK/mnt/decoy-marker"
+sync
+umount "$WORK/mnt"
+close_mapper duress-e2e-cover
+ok "wrote a marker into the decoy through the decoy passphrase"
+
+open_as panic-passphrase duress-e2e-panic || fail "the duress passphrase did not open"
+mount "/dev/mapper/duress-e2e-panic" "$WORK/mnt" ||
+    fail "the duress passphrase opened something that would not mount"
+[ -f "$WORK/mnt/decoy-marker" ] ||
+    fail "the duress passphrase opened a different volume: the decoy's content is not there"
+[ "$(cat "$WORK/mnt/decoy-marker")" = "the plausible content" ] ||
+    fail "the duress passphrase opened a volume whose content differs from the decoy's"
+umount "$WORK/mnt"
+close_mapper duress-e2e-panic
+ok "the duress passphrase opens the decoy's own volume, with the decoy's content"
+
 # A duress passphrase that is not duress must do nothing.
 printf 'work-passphrase' | "$UNLOCK" --config "$WORK/boot.conf" --execute-duress >/dev/null 2>&1
 [ "$(role_of cover-passphrase)" = "decoy" ] || fail "--execute-duress acted on a non-duress passphrase"
@@ -195,6 +247,19 @@ ok "the other passphrases open nothing after the duress wipe"
 [ "$(role_of panic-passphrase)" = "duress" ] ||
     fail "the duress passphrase stopped working, so repeating it would look abnormal"
 ok "the duress passphrase still works, so repeating it looks unremarkable"
+
+# And it still opens the decoy, with the decoy's content. This is the whole sentence
+# DURESS.md makes: "after a duress unlock, the decoy opens with the duress passphrase
+# and nothing else".
+open_as panic-passphrase duress-e2e-after ||
+    fail "the duress passphrase no longer opens anything after the wipe"
+mount "/dev/mapper/duress-e2e-after" "$WORK/mnt" ||
+    fail "the duress passphrase opened something unmountable after the wipe"
+[ "$(cat "$WORK/mnt/decoy-marker" 2>/dev/null)" = "the plausible content" ] ||
+    fail "after the duress wipe the decoy's content is gone, so the coercion visibly failed"
+umount "$WORK/mnt"
+close_mapper duress-e2e-after
+ok "after the wipe, the duress passphrase still opens the decoy with its content intact"
 
 # And the vault must still look like random bytes.
 magic=$(dd if="${LOOP}p3" bs=1M count=16 2>/dev/null | grep -ac 'LUKS\|SKUL' || true)

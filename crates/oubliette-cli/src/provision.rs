@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use oubliette_layout::{Filesystem, Layout};
-use oubliette_manifest::{Recipe, RoleSpec};
+use oubliette_manifest::{ContainerSpec, Recipe, RoleSpec};
 use oubliette_sys::{Runner, Sys};
 use oubliette_vault::{DataExtent, Keying, Role, Unlocker};
 use zeroize::Zeroizing;
@@ -388,6 +388,82 @@ pub struct Provisioned {
     pub grub_cfg: String,
 }
 
+/// Which LUKS2 keyslot each passphrase of a decoy-with-duress container occupies.
+///
+/// Pinned rather than discovered. `luksFormat` takes the first free slot of a fresh
+/// header, which is 0, and `luksAddKey` is told explicitly to use 1 -- so the numbers
+/// are the same on every machine and `luksKillSlot` below can be given a number rather
+/// than having to parse `luksDump`.
+const DECOY_KEYSLOT: u32 = 0;
+const DURESS_KEYSLOT: u32 = 1;
+
+/// The two single-keyslot copies of a container's detached header.
+///
+/// Named fields rather than a tuple because sealing the wrong one into the wrong vault
+/// slot would give the duress passphrase the decoy's keyslot and vice versa -- and
+/// nothing would complain until somebody typed a passphrase at a boot prompt.
+struct SplitHeaders {
+    /// Carries only the container's own keyslot.
+    own: Vec<u8>,
+    /// Carries only the duress keyslot.
+    duress: Vec<u8>,
+}
+
+/// Split a two-keyslot header into one copy per passphrase.
+///
+/// Both copies unwrap the same volume key and so open the same volume; each carries
+/// only its own keyslot, so an examiner who extracts either one sees a volume with a
+/// single passphrase.
+///
+/// The copies live in the same RAM-backed scratch as the header they came from and are
+/// scrubbed and unlinked on drop.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "splitting a header needs the device, both passphrases and the scratch"
+)]
+fn split_duress_headers<R: Runner>(
+    sys: &mut Sys<R>,
+    spec: &ContainerSpec,
+    loop_dev: &Path,
+    header_file: &crate::scratch::TransientFile,
+    secret: &ContainerSecret,
+    duress: Option<&ContainerSpec>,
+    opts: &Options<'_>,
+) -> Result<Option<SplitHeaders>, ProvisionError> {
+    let Some(d) = duress else {
+        return Ok(None);
+    };
+    let d_secret = opts
+        .secrets
+        .iter()
+        .find(|s| s.name == d.name)
+        .unwrap_or_else(|| unreachable!("checked before provisioning started"));
+
+    let both = header_file.read().map_err(ProvisionError::Scratch)?;
+    let own = opts
+        .scratch
+        .put(&format!("{}.own.hdr", spec.name), &both)
+        .map_err(ProvisionError::Scratch)?;
+    let for_duress = opts
+        .scratch
+        .put(&format!("{}.duress.hdr", spec.name), &both)
+        .map_err(ProvisionError::Scratch)?;
+
+    // Each copy loses the other's keyslot, authorized by the passphrase it keeps.
+    sys.luks_kill_slot(own.path(), loop_dev, &secret.passphrase, DURESS_KEYSLOT)?;
+    sys.luks_kill_slot(
+        for_duress.path(),
+        loop_dev,
+        &d_secret.passphrase,
+        DECOY_KEYSLOT,
+    )?;
+
+    Ok(Some(SplitHeaders {
+        own: own.read().map_err(ProvisionError::Scratch)?,
+        duress: for_duress.read().map_err(ProvisionError::Scratch)?,
+    }))
+}
+
 /// The detached header a dry run seals, since no cryptsetup ran to make one.
 ///
 /// Shaped like the real thing -- both LUKS2 signatures, at the offsets cryptsetup puts
@@ -563,7 +639,20 @@ pub fn run<R: Runner>(
     // Build the vault in memory, then write it once.
     let mut vault = oubliette_vault::create_vault(recipe.vault_slots)?;
 
-    for spec in &recipe.containers {
+    // Which container, if any, each duress passphrase opens.
+    //
+    // A duress entry has no volume of its own, so it is not iterated below; it is dealt
+    // with inside its target's turn, where the bounded loop device is still attached and
+    // both passphrases are in scope. See `ContainerSpec::opens` for why it works this
+    // way: a duress passphrase that opened a volume of its own opened one nobody had
+    // prepared, and the duress unlock destroyed the decoy that had been.
+    let duress_for: std::collections::BTreeMap<&str, &ContainerSpec> = recipe
+        .containers
+        .iter()
+        .filter_map(|c| c.opens.as_deref().map(|target| (target, c)))
+        .collect();
+
+    for spec in recipe.containers.iter().filter(|c| c.opens.is_none()) {
         let planned = layout
             .container(&spec.name)
             .unwrap_or_else(|| unreachable!("planner emits every recipe container"));
@@ -622,10 +711,76 @@ pub fn run<R: Runner>(
             Ok(())
         };
 
+        // A duress passphrase for this container, if one is declared, added while the
+        // bounded loop device is still attached.
+        //
+        // Both keyslots wrap the same volume key, so both passphrases open this same
+        // volume and read the same data. That is the entire point: what opens under
+        // coercion has to be the plausible content the user put here.
+        let duress = duress_for.get(spec.name.as_str()).copied();
+        let add_key_result = if format_result.is_ok() && furnish_result.is_ok() {
+            match duress {
+                Some(d) => {
+                    let d_secret = opts
+                        .secrets
+                        .iter()
+                        .find(|s| s.name == d.name)
+                        .unwrap_or_else(|| unreachable!("checked above"));
+                    (opts.progress)(&format!(
+                        "  adding the '{}' duress passphrase to this container",
+                        d.name
+                    ));
+                    // cryptsetup takes the existing passphrase on stdin and the new one
+                    // only from a file, so the new one goes to the same RAM-backed
+                    // scratch the detached header is already in, and is scrubbed and
+                    // unlinked on drop like everything else there.
+                    let new_key = opts
+                        .scratch
+                        .put(&format!("{}.duresskey", spec.name), &d_secret.passphrase)
+                        .map_err(ProvisionError::Scratch)?;
+                    let r = sys.luks_add_key(
+                        header_file.path(),
+                        &loop_dev,
+                        &secret.passphrase,
+                        new_key.path(),
+                        opts.keyslot_cost.memory_kib,
+                        opts.keyslot_cost.iterations,
+                        opts.keyslot_cost.parallel,
+                    );
+                    drop(new_key);
+                    r
+                }
+                None => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+
+        // Two single-keyslot copies of the header, so neither reveals the other's
+        // passphrase.
+        //
+        // The header now has two keyslots. Sealing it as it stands into both vault slots
+        // would work, and would also mean that an examiner who extracted either copy and
+        // ran `cryptsetup luksDump` on it saw two keyslots -- that a second passphrase
+        // opens this volume. Instead each vault slot gets a copy with only its own
+        // keyslot, so each dumps as an ordinary single-passphrase volume.
+        //
+        // Measured against cryptsetup 2.7.0 with this geometry: after killing the
+        // opposite slot in each copy, each copy reports exactly one keyslot,
+        // authenticates only its own passphrase, and dumps a volume key identical to the
+        // other's -- so both still open the same decoy data.
+        let split = if duress.is_some() && add_key_result.is_ok() && sys.runner().is_live() {
+            split_duress_headers(sys, spec, &loop_dev, &header_file, secret, duress, opts)
+        } else {
+            Ok(None)
+        };
+
         // Detach before propagating, or a failure leaks a loop device.
         let detach = sys.loop_detach(&loop_dev);
         format_result?;
         furnish_result?;
+        add_key_result?;
+        let split = split?;
         detach?;
 
         let header = if sys.runner().is_live() {
@@ -644,22 +799,53 @@ pub fn run<R: Runner>(
             dry_run_header()
         };
 
+        let extent = DataExtent::new(planned.extent.offset, planned.extent.length)?;
+
+        // This container's own slot. `split` holds the single-keyslot copies when a
+        // duress passphrase was added; without one, the header is sealed as it is.
+        let (own_header, duress_header) = match &split {
+            Some(s) => (s.own.as_slice(), Some(s.duress.as_slice())),
+            None => (header.as_slice(), None),
+        };
+
         let role: Role = spec.role.into();
         // One Argon2id evaluation per container, not per slot.
         let unlocker = Unlocker::derive(&secret.passphrase, keying)?;
-        oubliette_vault::seal_slot(
-            &mut vault,
-            spec.slot,
-            &unlocker,
-            role,
-            &header,
-            DataExtent::new(planned.extent.offset, planned.extent.length)?,
-        )?;
+        oubliette_vault::seal_slot(&mut vault, spec.slot, &unlocker, role, own_header, extent)?;
         (opts.progress)(&format!(
             "  sealed into vault slot {} as {}",
             spec.slot,
             role_name(spec.role)
         ));
+
+        // And the duress passphrase's slot, sealing **this container's** extent. That
+        // is the fix: the duress slot used to carry an extent of its own, so the duress
+        // passphrase opened a volume nobody had put anything in, while the duress
+        // unlock scrubbed every other slot -- including this one, destroying the decoy
+        // the user had prepared.
+        if let Some(d) = duress {
+            let d_secret = opts
+                .secrets
+                .iter()
+                .find(|s| s.name == d.name)
+                .unwrap_or_else(|| unreachable!("checked above"));
+            let d_unlocker = Unlocker::derive(&d_secret.passphrase, keying)?;
+            // In a dry run there is no second header to split out, so the synthesized
+            // one stands in for both; what is being exercised is the slot arithmetic.
+            let header_for_duress = duress_header.unwrap_or(own_header);
+            oubliette_vault::seal_slot(
+                &mut vault,
+                d.slot,
+                &d_unlocker,
+                Role::Duress,
+                header_for_duress,
+                extent,
+            )?;
+            (opts.progress)(&format!(
+                "  sealed into vault slot {} as duress, opening '{}'",
+                d.slot, spec.name
+            ));
+        }
     }
 
     // The vault goes down after the fill, never before.
@@ -1109,12 +1295,14 @@ mod tests {
                 bytes: 8 * GIB,
                 slot: 4,
                 role: RoleSpec::Normal,
+                opens: None,
             },
             ContainerSpec {
                 name: "cover".into(),
                 bytes: 2 * GIB,
                 slot: 1,
                 role: RoleSpec::Decoy,
+                opens: None,
             },
         ];
         r
@@ -1748,6 +1936,179 @@ mod tests {
             assert!(!l.contains("real-pass"), "passphrase leaked: {l}");
             assert!(!l.contains("cover-pass"), "passphrase leaked: {l}");
         }
+    }
+
+    /// A recipe whose duress passphrase opens the decoy, the way one is meant to.
+    fn recipe_with_duress() -> Recipe {
+        let mut r = recipe();
+        r.containers.push(ContainerSpec {
+            name: "panic".into(),
+            bytes: 0,
+            slot: 3,
+            role: RoleSpec::Duress,
+            opens: Some("cover".into()),
+        });
+        r
+    }
+
+    fn secrets_with_duress() -> Vec<ContainerSecret> {
+        let mut s = secrets();
+        s.push(ContainerSecret {
+            name: "panic".into(),
+            passphrase: Zeroizing::new(b"panic-pass".to_vec()),
+        });
+        s
+    }
+
+    #[test]
+    fn the_duress_slot_seals_the_decoy_extent_and_not_one_of_its_own() {
+        // The property the whole duress feature rests on, and the one it did not have.
+        //
+        // A duress entry used to be an ordinary container: its own extent, its own LUKS2
+        // header, its own empty filesystem. So the duress passphrase opened a volume
+        // nobody had put anything in, and `plan_action` -- which scrubs every slot
+        // except the one that opened -- destroyed the decoy that had been prepared.
+        // Under coercion that is the worst available outcome: the plausible volume is
+        // gone, and what opens is visibly empty.
+        let r = recipe_with_duress();
+        let scratch = crate::scratch::Scratch::unique_for_test("duress-extent").expect("scratch");
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
+        let mut noise = |_: &str| {};
+        let mut opts = Options {
+            device: PathBuf::from("/dev/sdx"),
+            secrets: secrets_with_duress(),
+            keyslot_cost: KeyslotCost {
+                memory_kib: 32768,
+                iterations: 4,
+                parallel: 1,
+            },
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: false,
+            unlock_helper: Some(helper.path().to_path_buf()),
+        };
+        let mut sys = Sys::new(DryRun::default());
+        let out = run(&mut sys, &r, &mut opts).expect("dry run should succeed");
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
+
+        // The decoy's extent, and the duress slot must seal exactly it.
+        let cover = out.layout.container("cover").expect("cover").extent;
+        let salt = oubliette_manifest::parse_vault_salt(SALT).expect("salt");
+        let keying = Keying::new(&salt, r.kdf.into()).expect("keying");
+
+        let opened = |pass: &[u8]| {
+            oubliette_vault::probe(&out.vault, &Unlocker::derive(pass, keying).expect("derive"))
+                .expect("probe")
+        };
+
+        let duress = opened(b"panic-pass").expect("the duress passphrase must open a slot");
+        assert_eq!(duress.role, Role::Duress, "it must be sealed as duress");
+        assert_eq!(duress.slot, 3, "it must be in the slot the recipe gave it");
+        assert_eq!(
+            (duress.extent.offset, duress.extent.length),
+            (cover.offset, cover.length),
+            "the duress passphrase must open the decoy's volume, not one of its own"
+        );
+
+        // And the decoy's own passphrase opens the same bytes, as a second passphrase
+        // for one volume rather than two volumes.
+        let decoy = opened(b"cover-pass").expect("the decoy passphrase must still open");
+        assert_eq!(decoy.role, Role::Decoy);
+        assert_eq!(
+            (decoy.extent.offset, decoy.extent.length),
+            (duress.extent.offset, duress.extent.length),
+            "the decoy and its duress passphrase must open the same volume"
+        );
+
+        // The real volume is somewhere else entirely, and the duress passphrase must
+        // not be anywhere near it.
+        let real = out.layout.container("real").expect("real").extent;
+        assert_ne!(
+            (duress.extent.offset, duress.extent.length),
+            (real.offset, real.length)
+        );
+    }
+
+    #[test]
+    fn a_duress_entry_consumes_no_space_on_the_stick() {
+        // It is a second passphrase, not a volume. It used to be given `decoy_bytes` of
+        // the device to hold an empty filesystem nobody would ever see.
+        let with = recipe_with_duress();
+        let without = recipe();
+        let a = oubliette_layout::plan(&with.layout_request()).expect("plan");
+        let b = oubliette_layout::plan(&without.layout_request()).expect("plan");
+        assert_eq!(
+            a.persistence().bytes,
+            b.persistence().bytes,
+            "adding a duress passphrase must not grow the persistence partition"
+        );
+        assert!(
+            a.container("panic").is_none(),
+            "a duress entry must get no extent"
+        );
+    }
+
+    #[test]
+    fn the_decoy_gets_a_second_keyslot_and_each_header_copy_keeps_one() {
+        // The mechanism. Both passphrases must open the same volume, so they must be two
+        // keyslots in one LUKS2 header -- and each vault slot gets a copy carrying only
+        // its own keyslot, so an examiner who extracts either one sees a volume with a
+        // single passphrase rather than evidence that a second exists.
+        let r = recipe_with_duress();
+        let scratch = crate::scratch::Scratch::unique_for_test("duress-keyslots").expect("scratch");
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
+        let mut noise = |_: &str| {};
+        let mut opts = Options {
+            device: PathBuf::from("/dev/sdx"),
+            secrets: secrets_with_duress(),
+            keyslot_cost: KeyslotCost {
+                memory_kib: 32768,
+                iterations: 4,
+                parallel: 1,
+            },
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: false,
+            unlock_helper: Some(helper.path().to_path_buf()),
+        };
+        let mut sys = Sys::new(DryRun::default());
+        run(&mut sys, &r, &mut opts).expect("dry run should succeed");
+        let lines = sys.into_runner().lines();
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
+
+        // Exactly one container gets a second passphrase: the decoy named by `opens`.
+        let added: Vec<&String> = lines.iter().filter(|l| l.contains("luksAddKey")).collect();
+        assert_eq!(added.len(), 1, "{lines:?}");
+        assert!(
+            added[0].contains("cover.hdr"),
+            "the second keyslot must go on the decoy's header: {}",
+            added[0]
+        );
+        assert!(
+            added[0].contains("--new-key-slot 1"),
+            "the duress keyslot number must be pinned: {}",
+            added[0]
+        );
+        // And the passphrase must not be in the argument vector.
+        assert!(
+            !added[0].contains("panic-pass"),
+            "the duress passphrase leaked into argv: {}",
+            added[0]
+        );
+
+        // The real volume never gets one.
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.contains("luksAddKey") && l.contains("real.hdr")),
+            "{lines:?}"
+        );
     }
 
     #[test]

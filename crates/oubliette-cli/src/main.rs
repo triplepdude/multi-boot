@@ -744,12 +744,18 @@ fn cmd_boot_install(
     Ok(())
 }
 
-fn cmd_init(device_bytes: u64, name: &str) -> Result<(), CliError> {
+/// The recipe `oubliette init` prints.
+///
+/// A function rather than a literal inside `cmd_init` because the test that checks the
+/// starter recipe parses and plans used to keep its own copy of this text. A copy drifts:
+/// when the duress entry changed shape, the copy in the test went on describing the old
+/// one, and the test went on passing against a template no user would get.
+fn starter_recipe(device_bytes: u64, name: &str) -> String {
     let gib = device_bytes / (1024 * 1024 * 1024);
     // Sized as fractions of the device so the starter recipe plans on first try.
     let real = (device_bytes / 4).max(oubliette_layout::MIN_CONTAINER_BYTES);
     let decoy = (device_bytes / 16).max(oubliette_layout::MIN_CONTAINER_BYTES);
-    println!(
+    format!(
         r#"# oubliette recipe -- PRIVATE. Keep this off the stick.
 #
 # This file records which vault slots hold which containers and what each
@@ -793,16 +799,20 @@ bytes = {decoy}
 slot = 0
 role = "decoy"
 
-# A duress passphrase. Opens the decoy AND scrubs every other vault slot, which
-# revokes the real volume's passphrase. Read docs/DURESS.md before relying on
-# this: it does not erase ciphertext, it is useless against an adversary who
-# imaged the stick first, and on flash media the overwrite may not destroy the
-# old blocks at all.
+# A duress passphrase. Opens the container named by `opens` AND scrubs every
+# other vault slot, which revokes the real volume's passphrase. It has no volume
+# of its own and takes no space: it is a second passphrase for the decoy above,
+# so what opens under coercion is the plausible content you put there.
+#
+# Read docs/DURESS.md before relying on this: it does not erase ciphertext, it is
+# useless against an adversary who imaged the stick first, and on flash media the
+# overwrite may not destroy the old blocks at all.
 [[container]]
 name = "panic"
-bytes = {decoy}
+bytes = 0
 slot = 7
 role = "duress"
+opens = "cover"
 "#,
         gib = gib,
         name = name,
@@ -811,7 +821,11 @@ role = "duress"
         align = oubliette_layout::DEFAULT_ALIGNMENT,
         real = real,
         decoy = decoy,
-    );
+    )
+}
+
+fn cmd_init(device_bytes: u64, name: &str) -> Result<(), CliError> {
+    print!("{}", starter_recipe(device_bytes, name));
     Ok(())
 }
 
@@ -1349,6 +1363,7 @@ mod tests {
             bytes: 8 * 1024 * 1024 * 1024,
             slot: 0,
             role: oubliette_manifest::RoleSpec::Normal,
+            opens: None,
         }];
 
         // No salt: refused, and the message says where to get one.
@@ -1386,48 +1401,34 @@ mod tests {
     fn the_starter_recipe_parses_and_plans() {
         // `oubliette init` output must be immediately usable, or the first thing a new
         // user does is debug our template.
+        //
+        // Against `starter_recipe` itself, not against a copy of it. This test used to
+        // hold its own transcription of the template, and when the duress entry changed
+        // shape the transcription went on describing the old one -- so the test passed
+        // against text no user would ever be given.
         for gib in [8u64, 32, 256, 2048] {
             let bytes = gib * 1024 * 1024 * 1024;
-            // Reproduce what cmd_init prints by capturing it through the same code path.
-            let real = (bytes / 4).max(oubliette_layout::MIN_CONTAINER_BYTES);
-            let decoy = (bytes / 16).max(oubliette_layout::MIN_CONTAINER_BYTES);
-            let toml = format!(
-                r#"
-format_version = 1
-name = "t"
-vault_slots = 8
-[layout]
-device_bytes = {bytes}
-esp_bytes = {esp}
-legacy_bios = false
-alignment = {align}
-[kdf]
-m_cost_kib = 65536
-t_cost = 4
-p_cost = 1
-[[container]]
-name = "work"
-bytes = {real}
-slot = 3
-role = "normal"
-[[container]]
-name = "cover"
-bytes = {decoy}
-slot = 0
-role = "decoy"
-[[container]]
-name = "panic"
-bytes = {decoy}
-slot = 7
-role = "duress"
-"#,
-                esp = oubliette_layout::DEFAULT_ESP_BYTES,
-                align = oubliette_layout::DEFAULT_ALIGNMENT,
-            );
+            let toml = starter_recipe(bytes, "starter");
             let r = Recipe::from_toml(&toml)
                 .unwrap_or_else(|e| panic!("starter recipe for {gib} GiB did not parse: {e}"));
             oubliette_layout::plan(&r.layout_request())
                 .unwrap_or_else(|e| panic!("starter recipe for {gib} GiB did not plan: {e}"));
+
+            // And the duress entry it ships is the shape that actually works: a second
+            // passphrase for the decoy, with no volume of its own.
+            let duress = r
+                .containers
+                .iter()
+                .find(|c| c.role == oubliette_manifest::RoleSpec::Duress)
+                .expect("the starter recipe offers a duress passphrase");
+            assert_eq!(duress.bytes, 0, "a duress entry has no volume of its own");
+            let target = duress.opens.as_deref().expect("it must say what it opens");
+            let decoy = r
+                .containers
+                .iter()
+                .find(|c| c.name == target)
+                .expect("it must open a container that exists");
+            assert_eq!(decoy.role, oubliette_manifest::RoleSpec::Decoy);
         }
     }
 

@@ -192,18 +192,23 @@ fn recipe(device_bytes: u64) -> Recipe {
             bytes: 64 * MIB,
             slot: 2,
             role: RoleSpec::Normal,
+            opens: None,
         },
         ContainerSpec {
             name: "cover".into(),
             bytes: 64 * MIB,
             slot: 0,
             role: RoleSpec::Decoy,
+            opens: None,
         },
+        // The duress passphrase opens the decoy, which is the whole point of it: no
+        // volume of its own, no extent, no size.
         ContainerSpec {
             name: "panic".into(),
-            bytes: 64 * MIB,
+            bytes: 0,
             slot: 3,
             role: RoleSpec::Duress,
+            opens: Some("cover".into()),
         },
     ];
     r
