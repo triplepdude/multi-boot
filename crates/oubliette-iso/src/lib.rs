@@ -97,6 +97,29 @@ pub enum IsoError {
     /// A structural field was impossible.
     #[error("malformed image: {0}")]
     Malformed(String),
+    /// The logical block size is legal in the standard but not 2048.
+    #[error(
+        "the image declares a logical block size of {0} bytes. Every offset in an \
+         ISO9660 image is a block number, and this parser converts them with 2048, \
+         which is what every ISO producer in use emits -- so an image like this would \
+         be read at the wrong offsets throughout rather than read wrongly in one \
+         place. If you have such an image, it is worth hearing about."
+    )]
+    UnsupportedBlockSize(u16),
+    /// The image is shorter than the volume it declares.
+    #[error(
+        "the image declares a volume of {declared} bytes and the file is {actual}, \
+         which is {short} bytes short. The file is incomplete -- an interrupted \
+         download is the usual cause. Fetch it again."
+    )]
+    Truncated {
+        /// Bytes the Primary Volume Descriptor says the volume occupies.
+        declared: u64,
+        /// Bytes the file actually holds.
+        actual: u64,
+        /// How many are missing.
+        short: u64,
+    },
 }
 
 /// What the probe found.
@@ -355,10 +378,41 @@ pub fn probe<R: ImageRead>(image: &mut R) -> Result<Probe, IsoError> {
 
     // A block size that is not 2048 is legal in the standard and essentially unheard of
     // in practice. Rather than silently compute wrong offsets, say so.
-    if logical_block_size == 0 || !logical_block_size.is_power_of_two() {
-        return Err(IsoError::Malformed(format!(
-            "logical block size {logical_block_size} is not a power of two"
-        )));
+    //
+    // "Say so" has to mean 2048 exactly, which is what this used to get wrong: it
+    // accepted any power of two, and then every block-number-to-offset conversion below
+    // -- the El Torito catalog, each directory extent, each file read -- multiplies by
+    // the constant 2048. A 512-byte image would have been read at four times every
+    // offset it meant, which does not fail: it finds no markers, infers no family, and
+    // reports an image as unrecognized that is perfectly bootable, or finds a marker
+    // where there is none.
+    //
+    // Nothing in use emits anything else. El Torito itself is specified in 2048-byte
+    // virtual sectors, and xorriso and genisoimage have no option to change it.
+    if logical_block_size != SECTOR_SIZE as u16 {
+        return Err(IsoError::UnsupportedBlockSize(logical_block_size));
+    }
+
+    // The volume space size against the file length, which nothing compared. An
+    // interrupted download is an ISO9660 image in every respect the parser could see:
+    // the descriptors are at the front, the markers are near the front, so a half-
+    // downloaded image probes as good, gets a digest computed over its own truncated
+    // bytes -- so the digest matches -- and is installed. It then does not boot, and
+    // the reason is not on the stick.
+    //
+    // One-sided, and that is not an oversight. Measured against xorriso 1.5.6: a plain
+    // image and a GPT-hybrid image both declare exactly the file's length, while
+    // `-append_partition` puts data after the volume and leaves the file far larger
+    // than the volume it declares (507904 bytes of file for 69632 declared). Images
+    // with an appended partition are ordinary -- it is how several distributions ship
+    // -- so a longer file than declared is normal and only a shorter one is wrong.
+    let declared = u64::from(volume_blocks) * u64::from(logical_block_size);
+    if size < declared {
+        return Err(IsoError::Truncated {
+            declared,
+            actual: size,
+            short: declared - size,
+        });
     }
 
     let (el_torito, boot_platforms) = probe_el_torito(image, size)?;
@@ -812,11 +866,29 @@ mod tests {
             self
         }
 
+        /// Assemble the image, declaring the volume size it actually has.
+        ///
+        /// `pvd` cannot know it: sectors are added after it is called. So the field is
+        /// patched here, which is also what a real producer does -- it writes the
+        /// volume size once it knows how big the volume turned out.
+        ///
+        /// Before the probe compared the two, every fixture here declared 200 blocks
+        /// and held 24 sectors, and nothing minded. A synthesizer that produces images
+        /// no real tool would produce is a synthesizer the parser can be wrong about
+        /// in company, which is the one failure these fixtures exist to avoid.
         fn build(&self) -> Vec<u8> {
-            self.sectors
+            let mut out: Vec<u8> = self
+                .sectors
                 .iter()
                 .flat_map(|s| s.iter().copied())
-                .collect()
+                .collect();
+            let blocks = self.sectors.len() as u32;
+            let at = PVD_SECTOR as usize * SECTOR_SIZE as usize;
+            if out.len() >= at + 88 {
+                out[at + 80..at + 84].copy_from_slice(&blocks.to_le_bytes());
+                out[at + 84..at + 88].copy_from_slice(&blocks.to_be_bytes());
+            }
+            out
         }
     }
 
@@ -837,7 +909,10 @@ mod tests {
         let p = probe(&mut image.as_slice()).expect("should probe");
         assert_eq!(p.volume_id, "UBUNTU_TEST");
         assert_eq!(p.logical_block_size, 2048);
-        assert_eq!(p.volume_blocks, 200);
+        // The volume the image declares is the volume the image has. The builder used
+        // to declare a fixed 200 blocks for a 24-sector image and this asserted the
+        // 200, which pinned the inconsistency in place.
+        assert_eq!(u64::from(p.volume_blocks) * SECTOR_SIZE, image.len() as u64);
     }
 
     #[test]
@@ -1106,23 +1181,96 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_truncated_image() {
+    fn rejects_a_file_too_short_to_hold_a_descriptor() {
         let short = vec![0u8; 1024];
         let err = probe(&mut short.as_slice()).expect_err("should reject");
         assert!(matches!(err, IsoError::TooShort(1024)), "{err:?}");
     }
 
     #[test]
-    fn rejects_an_impossible_block_size() {
+    fn rejects_any_block_size_but_2048() {
+        // 3000 was rejected before as "not a power of two". 512 and 4096 are powers of
+        // two and were accepted, and then every block number in the image was
+        // converted with 2048 anyway -- so the directory extents, the El Torito catalog
+        // and every file were read at four times, or a quarter of, the offset they
+        // meant. That does not raise an error; it finds the wrong bytes.
+        for bad in [3000u16, 512, 1024, 4096, 0] {
+            let mut b = IsoBuilder::new();
+            b.pvd("X", 18, SECTOR_SIZE as u32)
+                .terminator(17)
+                .directory(18, &[]);
+            let mut image = b.build();
+            let at = PVD_SECTOR as usize * SECTOR_SIZE as usize + 128;
+            image[at..at + 2].copy_from_slice(&bad.to_le_bytes());
+            let Err(err) = probe(&mut image.as_slice()) else {
+                panic!("block size {bad} must be rejected");
+            };
+            assert!(
+                matches!(err, IsoError::UnsupportedBlockSize(got) if got == bad),
+                "block size {bad}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_an_image_shorter_than_the_volume_it_declares() {
+        // What an interrupted download is. Every structure the probe reads lives at the
+        // front of the image -- the descriptors at sector 16, the root directory just
+        // after, the markers one level in -- so a half-downloaded image probes as a
+        // perfectly good one. Its digest is then computed over its own truncated bytes,
+        // so the digest matches, and it is installed and does not boot.
         let mut b = IsoBuilder::new();
-        b.pvd("X", 18, SECTOR_SIZE as u32)
+        b.pvd("CUT", 18, SECTOR_SIZE as u32)
             .terminator(17)
-            .directory(18, &[]);
+            .directory(18, &[("CASPER", 19, true)])
+            .directory(19, &[("VMLINUZ", 20, false)]);
+        let full = b.build();
+        // It probes as a casper image when whole, which is what makes the truncated
+        // case dangerous rather than merely broken.
+        assert_eq!(
+            probe(&mut full.as_slice()).expect("whole").recipe,
+            BootRecipe::Casper
+        );
+
+        // The last four sectors gone, as a connection dropped near the end would leave
+        // it. Not cut to the front: that is the `TooShort` case, where there is no
+        // descriptor to read and the image is obviously not an image. The dangerous
+        // truncation is the one that leaves every structure the probe reads intact.
+        let cut = &full[..full.len() - 4 * SECTOR_SIZE as usize];
+        let err = probe(&mut &cut[..]).expect_err("a truncated image must be rejected");
+        let IsoError::Truncated {
+            declared,
+            actual,
+            short,
+        } = err
+        else {
+            panic!("expected Truncated, got {err:?}");
+        };
+        assert_eq!(declared, full.len() as u64);
+        assert_eq!(actual, cut.len() as u64);
+        assert_eq!(short, declared - actual);
+    }
+
+    #[test]
+    fn accepts_an_image_longer_than_the_volume_it_declares() {
+        // Measured against xorriso 1.5.6: `-append_partition` writes data after the
+        // ISO9660 volume and leaves the file far larger than the volume the descriptor
+        // declares -- 507904 bytes of file for 69632 declared, in the case that was
+        // measured. Several distributions ship images built that way, so the check has
+        // to be one-sided or it rejects them all.
+        let mut b = IsoBuilder::new();
+        b.pvd("APPENDED", 18, SECTOR_SIZE as u32)
+            .terminator(17)
+            .directory(18, &[("CASPER", 19, true)])
+            .directory(19, &[("VMLINUZ", 20, false)]);
         let mut image = b.build();
-        let at = PVD_SECTOR as usize * SECTOR_SIZE as usize + 128;
-        image[at..at + 2].copy_from_slice(&3000u16.to_le_bytes());
-        let err = probe(&mut image.as_slice()).expect_err("should reject");
-        assert!(matches!(err, IsoError::Malformed(_)), "{err:?}");
+        image.extend(std::iter::repeat_n(0x5au8, 256 * 1024));
+        assert_eq!(
+            probe(&mut image.as_slice())
+                .expect("an appended image is good")
+                .recipe,
+            BootRecipe::Casper
+        );
     }
 
     /// The property that matters most: a hostile image must not hang or panic.

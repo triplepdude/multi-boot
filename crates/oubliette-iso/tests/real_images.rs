@@ -101,6 +101,117 @@ fn build_iso(
 }
 
 #[test]
+fn a_real_image_declares_the_volume_it_has() {
+    // The probe refuses an image shorter than the volume its descriptor declares,
+    // because that is what an interrupted download looks like and it is otherwise
+    // indistinguishable from a good image. That check is only safe if a real producer's
+    // output does not trip it, so the claim is measured here against xorriso rather
+    // than reasoned about.
+    if skip() {
+        return;
+    }
+    let s = Scratch::new("declared-size");
+
+    // A plain image, and one with the GPT a hybrid distribution image carries. Both
+    // declared exactly their own length when this was measured against xorriso 1.5.6.
+    for (tag, extra) in [
+        ("plain", vec![]),
+        (
+            "hybrid",
+            vec!["-isohybrid-gpt-basdat", "-e", "boot.img", "-no-emul-boot"],
+        ),
+    ] {
+        let iso = build_iso(&s, tag, "DECLARED", &["casper/vmlinuz", "boot.img"], &extra);
+        let actual = std::fs::metadata(&iso).expect("stat").len();
+        let mut image = FileImage::open(&iso).expect("open");
+        let p = probe(&mut image).expect("a real image must probe");
+        let declared = u64::from(p.volume_blocks) * u64::from(p.logical_block_size);
+        assert!(
+            declared <= actual,
+            "{tag}: declares {declared} bytes and the file is {actual}, so the check \
+             that refuses a truncated image would refuse this one"
+        );
+    }
+}
+
+#[test]
+fn a_real_image_with_an_appended_partition_is_accepted() {
+    // Why the truncation check is one-sided. `-append_partition` writes data after the
+    // ISO9660 volume, so the file is far larger than the volume the descriptor declares
+    // -- 507904 bytes of file for 69632 declared, measured with xorriso 1.5.6. Several
+    // distributions ship images built this way, so a check on "the file is not the size
+    // it says" rather than "the file is shorter than it says" would reject them all.
+    if skip() {
+        return;
+    }
+    let s = Scratch::new("appended");
+    let extra_img = s.path().join("extra.img");
+    std::fs::write(&extra_img, vec![0x5au8; 256 * 1024]).expect("write appended partition");
+
+    let iso = build_iso(
+        &s,
+        "appended",
+        "APPENDED",
+        &["casper/vmlinuz", "casper/filesystem.squashfs"],
+        &[
+            "-append_partition",
+            "2",
+            "0x83",
+            extra_img.to_str().expect("utf-8 path"),
+        ],
+    );
+
+    let actual = std::fs::metadata(&iso).expect("stat").len();
+    let mut image = FileImage::open(&iso).expect("open");
+    let p = probe(&mut image).expect("an appended image must still probe");
+    let declared = u64::from(p.volume_blocks) * u64::from(p.logical_block_size);
+    assert!(
+        actual > declared,
+        "the appended partition did not make the file longer than the volume: \
+         {actual} vs {declared}"
+    );
+    assert_eq!(p.recipe, BootRecipe::Casper, "markers were {:?}", p.markers);
+}
+
+#[test]
+fn a_real_image_truncated_is_refused() {
+    // The same image, whole and then with its tail removed, through a real producer
+    // rather than the synthesizer -- because the synthesizer was itself declaring a
+    // volume size it did not have until this check was added, which is exactly the
+    // class of agreement these tests exist to break.
+    if skip() {
+        return;
+    }
+    let s = Scratch::new("truncated");
+    let iso = build_iso(
+        &s,
+        "whole",
+        "WHOLE",
+        &[
+            "casper/vmlinuz",
+            "casper/initrd",
+            "casper/filesystem.squashfs",
+        ],
+        &[],
+    );
+    let bytes = std::fs::read(&iso).expect("read");
+    let mut image = FileImage::open(&iso).expect("open");
+    assert_eq!(
+        probe(&mut image).expect("whole").recipe,
+        BootRecipe::Casper,
+        "the whole image must probe as casper, or the truncated case proves nothing"
+    );
+
+    let cut = s.path().join("cut.iso");
+    std::fs::write(&cut, &bytes[..bytes.len() - 8 * 1024]).expect("write truncated");
+    let mut image = FileImage::open(&cut).expect("open");
+    let err = probe(&mut image).expect_err("a truncated real image must be refused");
+    let text = err.to_string();
+    assert!(text.contains("incomplete"), "{text}");
+    assert!(text.contains("Fetch it again"), "{text}");
+}
+
+#[test]
 fn probes_a_real_ubuntu_shaped_image() {
     if skip() {
         return;
