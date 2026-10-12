@@ -674,9 +674,27 @@ fn cmd_boot_install(
     dry_run: bool,
     unlock_helper: Option<PathBuf>,
 ) -> Result<(), CliError> {
-    let mut recipe = load_recipe(recipe_path, None)?;
+    // No placeholder salt here, which is what this did:
+    //
+    //     if recipe.vault_salt.is_none() { recipe.vault_salt = Some("0".repeat(64)); }
+    //
+    // `boot menu` does that legitimately -- it renders a menu, the salt is not in a
+    // menu, and a menu can be wanted before a stick exists. `boot install` is not that.
+    // The salt goes into `boot.conf` on the ESP, via `manifest.salt_bytes()`, and the
+    // initramfs helper derives every slot key from it. Thirty-two zero bytes derive
+    // keys that match nothing provisioning sealed, so the stick installed perfectly and
+    // then no passphrase on earth opened its persistence -- and the helper is
+    // deliberately silent about why a passphrase did not match, so there was nothing to
+    // go on.
+    //
+    // The salt is also not something to invent here: it is the one provisioning minted
+    // and recorded, and it is public, so it is in the recipe provisioning wrote and in
+    // the public manifest already on the stick.
+    let recipe = load_recipe(recipe_path, None)?;
     if recipe.vault_salt.is_none() {
-        recipe.vault_salt = Some("0".repeat(64));
+        return Err(CliError::Manifest(
+            oubliette_manifest::ManifestError::MissingVaultSalt,
+        ));
     }
     let layout = oubliette_layout::plan(&recipe.layout_request())?;
     let manifest = recipe.public_manifest()?;
@@ -1311,6 +1329,57 @@ mod tests {
         assert_eq!(human(1024), "1.0 KiB");
         assert_eq!(human(1536), "1.5 KiB");
         assert_eq!(human(64 * 1024 * 1024 * 1024), "64.0 GiB");
+    }
+
+    #[test]
+    fn boot_install_refuses_a_recipe_with_no_vault_salt() {
+        // The salt goes into boot.conf on the ESP and the initramfs helper derives every
+        // slot key from it. This used to substitute thirty-two zero bytes -- copied from
+        // `boot menu`, where a placeholder is legitimate because a menu does not contain
+        // the salt. Here it produced a stick that installed perfectly and whose
+        // persistence no passphrase could ever open, with the helper deliberately silent
+        // about why a passphrase did not match.
+        let dir = std::env::temp_dir().join(format!("oubliette-salt-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut recipe = oubliette_manifest::Recipe::new("t", 64 * 1024 * 1024 * 1024);
+        recipe.containers = vec![oubliette_manifest::ContainerSpec {
+            name: "real".into(),
+            bytes: 8 * 1024 * 1024 * 1024,
+            slot: 0,
+            role: oubliette_manifest::RoleSpec::Normal,
+        }];
+
+        // No salt: refused, and the message says where to get one.
+        let path = dir.join("no-salt.toml");
+        std::fs::write(&path, recipe.to_toml().unwrap()).unwrap();
+        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), true, None)
+            .expect_err("a recipe with no vault salt must be refused");
+        assert!(
+            matches!(
+                err,
+                CliError::Manifest(oubliette_manifest::ManifestError::MissingVaultSalt)
+            ),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("provision the stick first"),
+            "{err}"
+        );
+
+        // And the control: with the salt provisioning would have recorded, it proceeds
+        // far enough to prove the refusal above is about the salt and nothing else.
+        recipe.vault_salt = Some("ab".repeat(32));
+        let ok_path = dir.join("with-salt.toml");
+        std::fs::write(&ok_path, recipe.to_toml().unwrap()).unwrap();
+        if let Err(CliError::Manifest(oubliette_manifest::ManifestError::MissingVaultSalt)) =
+            cmd_boot_install(&ok_path, PathBuf::from("/dev/sdx"), true, None)
+        {
+            panic!("a recipe that has a salt must not be refused for lacking one");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
