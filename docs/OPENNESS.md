@@ -64,8 +64,9 @@ not auditable by version.
 worth keeping straight, since it is a different set of maintainers and it brings
 `curve25519-dalek`, `signature` and `fiat-crypto` with it. That chain is most of the
 twelve crates the graph grew by when signing was added. The project's own crypto code is
-a thin, documented wrapper, and the reasoning for every part of it — including why there
-is no MAC — is in `crates/oubliette-vault/src/lib.rs`.
+a thin, documented wrapper, and the reasoning for every part of it — including what the
+slot tag covers and what it deliberately leaves to LUKS2 — is in
+`crates/oubliette-vault/src/lib.rs`.
 
 **`openssl-sys` is banned outright.** Every primitive here comes from a pure-Rust crate,
 so a dependency on the system OpenSSL means something unintended crept in. Better to fail the build than to

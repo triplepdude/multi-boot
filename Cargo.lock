@@ -498,6 +498,7 @@ dependencies = [
  "argon2",
  "chacha20",
  "hkdf",
+ "hmac",
  "rand_core",
  "sha2",
  "subtle",

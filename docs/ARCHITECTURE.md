@@ -130,16 +130,34 @@ the extent and the header. The honest claim is precisely this: **the number of r
 containers is not observable; the vault's maximum capacity is.** A fixed-size region of
 high-entropy bytes already implies the latter and we do not pretend otherwise.
 
-### Why a stream cipher and no MAC
+### Why a stream cipher, and what the tag covers
 
-Slots are encrypted with raw XChaCha20, not an AEAD. Two reasons:
+Slots are encrypted with raw XChaCha20, not an AEAD, and the preamble carries a separate
+32-byte HMAC-SHA256 tag verified before anything in the slot is decrypted.
 
-- **Length preservation.** A tag would make slots longer than their plaintext, and exact
-  slot arithmetic is worth more than a tag here.
-- **Integrity is already inherited.** LUKS2 checksums its own metadata, so `cryptsetup`
-  rejects a tampered header, and our own magic plus the length field catch garbage
-  first. A tag would buy nothing an attacker without the key could not already be
-  denied.
+This used to say no tag was needed, for two reasons that were both wrong where it
+counted:
+
+- **"A tag would make slots longer than their plaintext."** It does not. A slot is a
+  fixed size chosen with room to spare, and the tag sits inside it between the nonce and
+  the ciphertext. The slot arithmetic is unchanged.
+- **"Integrity is already inherited: LUKS2 checksums its own metadata."** LUKS2
+  checksums the LUKS2 header. The role byte and the data extent are *our* fields and
+  nothing checksummed them — and a raw stream cipher makes every plaintext byte
+  malleable by anyone holding the stick, with no key. `Normal` is 0 and `Duress` is 2,
+  so flipping one bit at a fixed, published offset turned the owner's own slot into a
+  duress slot: they would boot, type their real passphrase, and watch nothing happen
+  while every other slot was scrubbed. A duress unlock is indistinguishable from a
+  normal one by design, which is what made it silent.
+
+The tag covers the 32-byte preamble, not the whole slot, and that is a cost decision
+with a test behind it: over two megabytes it would be an HMAC per slot on every probe,
+measured at 7.8 seconds for a 64-slot vault. The LUKS2 header is still left to LUKS2's
+own checksums, which is where the original argument held — corrupting header bytes is a
+denial of service indistinguishable from a failing stick, not a way to make the tool act.
+
+A tag mismatch reads as "no match", exactly like a wrong passphrase and a scrubbed slot,
+so it adds no signal an examiner could use.
 
 Nonce reuse is the real hazard with a stream cipher: re-sealing a slot under the same
 key and nonce would let an observer XOR two versions together and recover plaintext

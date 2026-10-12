@@ -84,15 +84,41 @@
 //! account, including the flash-translation-layer problems that limit every
 //! overwrite-based guarantee on USB media.
 //!
-//! ## On the absence of a MAC
+//! ## What authenticates a slot
 //!
-//! Slots are encrypted with a raw stream cipher, not an AEAD, for two reasons. A tag
-//! would make slots longer than their plaintext, and length-preserving slots keep the
-//! layout arithmetic exact. More importantly, integrity is already inherited: LUKS2
-//! checksums its own metadata, so a tampered header is rejected by `cryptsetup`, and
-//! our `OUBLSLOT` magic plus the length field catch garbage before we ever call it.
-//! Adding our own tag would buy nothing an attacker without the key could not already
-//! be denied.
+//! The preamble -- magic, version, role, header length and data extent -- carries a
+//! 32-byte HMAC-SHA256 tag, keyed separately from the slot's cipher key and verified
+//! before anything in the slot is decrypted or read.
+//!
+//! This file used to argue that no tag was needed, on two grounds: that "a tag would
+//! make slots longer than their plaintext", and that "integrity is already inherited:
+//! LUKS2 checksums its own metadata". Both were wrong in the way that mattered.
+//!
+//! The tag is not an extra byte on disk. A slot is a fixed [`SLOT_SIZE`], chosen with
+//! room to spare, and the tag sits inside it between the nonce and the ciphertext; the
+//! layout arithmetic is as exact as it was.
+//!
+//! And LUKS2's checksums cover the LUKS2 header. The role byte and the extent are this
+//! format's fields, and nothing checksummed them -- while the body is a raw stream
+//! cipher, so every plaintext byte is malleable by anyone holding the stick, with no key
+//! and no knowledge of any passphrase. `Role` is `Normal = 0`, `Duress = 2`, and the
+//! role byte sits at a fixed, published offset, so XOR 0x02 there rewrote the owner's
+//! own slot into a duress slot. The owner would boot, type their real passphrase, and
+//! the unlock would scrub every other slot -- the decoy, the read-only slot, and on a
+//! multi-OS stick every other system's persistence -- in silence, because a duress
+//! unlock is deliberately indistinguishable from a normal one. Eight more bytes
+//! redirected a slot's extent at another container.
+//!
+//! The tag covers the preamble and not the whole slot, which is a cost decision with a
+//! test behind it: over two megabytes it would be an HMAC per slot per probe, measured
+//! at 7.8 seconds for 64 slots. Over 56 bytes it is free. The LUKS2 header is still
+//! left to LUKS2's own checksums, which is where the original argument was right:
+//! corrupting header bytes is a denial of service indistinguishable from a failing
+//! stick, not a way to make the tool do something.
+//!
+//! A tag mismatch returns `Ok(None)` -- the same answer as a wrong passphrase and as a
+//! scrubbed slot -- so it adds no signal an examiner could use, and HMAC output is
+//! indistinguishable from the random bytes an unused slot is full of.
 //!
 //! Nonce reuse is the real hazard with a stream cipher, so a fresh random 24-byte
 //! nonce is drawn on **every** seal and stored in the clear at the head of the slot.
@@ -244,17 +270,26 @@ pub const NONCE_LEN: usize = 24;
 /// Length of the public, per-vault salt.
 pub const VAULT_SALT_LEN: usize = 32;
 
+/// Length of the keyed tag that authenticates a slot.
+pub const SLOT_TAG_LEN: usize = 32;
+
+/// Byte offset of the slot's tag, straight after the nonce.
+pub const SLOT_TAG_OFFSET: usize = NONCE_LEN;
+
 /// Byte offset of the sealed plaintext within a slot.
-pub const SLOT_BODY_OFFSET: usize = NONCE_LEN;
+pub const SLOT_BODY_OFFSET: usize = NONCE_LEN + SLOT_TAG_LEN;
 
 /// Bytes of sealed plaintext available in one slot.
-pub const SLOT_BODY_SIZE: usize = SLOT_SIZE - NONCE_LEN;
+pub const SLOT_BODY_SIZE: usize = SLOT_SIZE - SLOT_BODY_OFFSET;
 
 /// Magic marking a successfully decrypted slot.
 const SLOT_MAGIC: &[u8; 8] = b"OUBLSLOT";
 
 /// Current slot plaintext format version.
-const SLOT_FORMAT_VERSION: u8 = 1;
+///
+/// 2 since the slot gained its tag. A version 1 slot fails the tag check and so reads
+/// as "no match", which is what a wrong passphrase and a scrubbed slot read as too.
+const SLOT_FORMAT_VERSION: u8 = 2;
 
 /// Size of the fixed slot preamble.
 ///
@@ -274,6 +309,12 @@ pub const MAX_HEADER_LEN: usize = SLOT_BODY_SIZE - PREAMBLE_LEN;
 
 /// HKDF info prefix for per-slot key derivation.
 const INFO_SLOT_KEY: &[u8] = b"oubliette:vault:slot";
+
+/// HKDF info prefix for the per-slot tag key.
+///
+/// A separate label, so the key that encrypts a slot and the key that authenticates it
+/// are independent even though both come from one Argon2id evaluation.
+const INFO_SLOT_MAC: &[u8] = b"oubliette:vault:slot-mac";
 
 /// Where a container's ciphertext lives.
 ///
@@ -588,9 +629,18 @@ impl Unlocker {
 
     /// Derive slot `index`'s key. Cheap: one HKDF expansion.
     fn slot_key(&self, index: usize) -> Zeroizing<[u8; 32]> {
+        self.subkey(INFO_SLOT_KEY, index)
+    }
+
+    /// The key that authenticates slot `index`.
+    fn slot_mac_key(&self, index: usize) -> Zeroizing<[u8; 32]> {
+        self.subkey(INFO_SLOT_MAC, index)
+    }
+
+    fn subkey(&self, label: &[u8], index: usize) -> Zeroizing<[u8; 32]> {
         let hk = Hkdf::<Sha256>::new(None, self.master.as_ref());
-        let mut info = Vec::with_capacity(INFO_SLOT_KEY.len() + 4);
-        info.extend_from_slice(INFO_SLOT_KEY);
+        let mut info = Vec::with_capacity(label.len() + 4);
+        info.extend_from_slice(label);
         info.extend_from_slice(&(index as u32).to_le_bytes());
         let mut key = Zeroizing::new([0u8; 32]);
         hk.expand(&info, key.as_mut())
@@ -603,6 +653,38 @@ impl Unlocker {
 fn apply_keystream(key: &[u8; 32], nonce: &[u8; NONCE_LEN], body: &mut [u8]) {
     let mut cipher = XChaCha20::new(key.into(), nonce.into());
     cipher.apply_keystream(body);
+}
+
+/// The tag authenticating a slot's preamble: HMAC-SHA256 over the nonce and the
+/// encrypted preamble.
+///
+/// Encrypt-then-MAC, so nothing in the preamble is read before it has been
+/// authenticated.
+///
+/// The preamble and not the whole slot, which is a deliberate line and worth stating.
+/// Over the whole body this would be an HMAC of two megabytes on every slot of every
+/// probe, and `rejecting_a_slot_does_not_decrypt_the_whole_slot` exists precisely
+/// because probing must not cost a full pass per slot -- measured at 7.8 seconds for 64
+/// slots when this tag covered everything. Over 56 bytes it is free and constant.
+///
+/// What that leaves uncovered is the LUKS2 header, and there the crate's original
+/// argument is sound: LUKS2 checksums its own metadata, so a tampered header is
+/// rejected by `cryptsetup`. The argument was only ever wrong about the preamble -- the
+/// role byte and the extent are this format's fields, not LUKS2's, and nothing
+/// checksummed them. Corrupting header bytes is a denial of service indistinguishable
+/// from a failing stick; rewriting the role byte made the owner's own passphrase run a
+/// wipe.
+fn slot_tag(
+    mac_key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN],
+    preamble_ciphertext: &[u8],
+) -> [u8; SLOT_TAG_LEN] {
+    use hmac::Mac;
+    let mut mac = <hmac::Hmac<Sha256> as hmac::Mac>::new_from_slice(mac_key)
+        .unwrap_or_else(|_| unreachable!("HMAC-SHA256 accepts a key of any length"));
+    mac.update(nonce);
+    mac.update(preamble_ciphertext);
+    mac.finalize().into_bytes().into()
 }
 
 /// Seal a LUKS2 detached header into `slot` of `vault`.
@@ -650,8 +732,14 @@ pub fn seal_slot(
     OsRng.fill_bytes(&mut nonce);
     apply_keystream(&key, &nonce, &mut body);
 
+    // Encrypt-then-MAC, so the tag covers the ciphertext rather than the plaintext and
+    // nothing is decrypted before it is authenticated.
+    let mac_key = unlocker.slot_mac_key(index);
+    let tag = slot_tag(&mac_key, &nonce, &body[..PREAMBLE_LEN]);
+
     let base = index * SLOT_SIZE;
     vault[base..base + NONCE_LEN].copy_from_slice(&nonce);
+    vault[base + SLOT_TAG_OFFSET..base + SLOT_TAG_OFFSET + SLOT_TAG_LEN].copy_from_slice(&tag);
     vault[base + SLOT_BODY_OFFSET..base + SLOT_SIZE].copy_from_slice(&body);
     Ok(())
 }
@@ -701,16 +789,49 @@ pub fn try_slot(
     let mut nonce = [0u8; NONCE_LEN];
     nonce.copy_from_slice(&vault[base..base + NONCE_LEN]);
 
-    let key = unlocker.slot_key(index);
     let body = &vault[base + SLOT_BODY_OFFSET..base + SLOT_SIZE];
+
+    // Step zero: the tag, before anything is decrypted or read.
+    //
+    // This is what stops a one-byte edit from rewriting the slot. The body is a raw
+    // stream cipher, so every plaintext byte is malleable by anyone holding the stick,
+    // with no key: the role byte sits at a fixed, published offset and `Role` is
+    // Normal = 0, Duress = 2, so XOR 0x02 there used to rewrite the owner's own slot
+    // into a duress slot. The owner would then boot, type their real passphrase, and
+    // the unlock would scrub every other slot -- the decoy, the read-only slot, and on
+    // a multi-OS stick every other system's persistence -- silently, because a duress
+    // unlock is deliberately indistinguishable from a normal one. Eight more bytes
+    // redirected a slot's extent at a different container.
+    //
+    // None of the checks below could see it. They are computed over bytes an attacker
+    // has no need to touch, and the LUKS2 header comes back byte-identical, so
+    // cryptsetup's own metadata checksums see nothing either -- which is where this
+    // crate's original claim that "integrity is already inherited" broke down: LUKS2
+    // checksums the header blob, and the role and the extent are ours, not its.
+    //
+    // A mismatch is `Ok(None)`, the same answer as a wrong passphrase and a scrubbed
+    // slot, so the refusal still tells an examiner nothing. The comparison is
+    // constant-time.
+    //
+    // The tag covers the preamble, not the whole slot: see `slot_tag` for why, and for
+    // what the LUKS2 header's own checksums cover instead.
+    let mac_key = unlocker.slot_mac_key(index);
+    let want = slot_tag(&mac_key, &nonce, &body[..PREAMBLE_LEN]);
+    let have = &vault[base + SLOT_TAG_OFFSET..base + SLOT_TAG_OFFSET + SLOT_TAG_LEN];
+    if want.ct_eq(have).unwrap_u8() != 1 {
+        return Ok(None);
+    }
+
+    let key = unlocker.slot_key(index);
 
     // Step one: the preamble only.
     let mut preamble = Zeroizing::new([0u8; PREAMBLE_LEN]);
     preamble.copy_from_slice(&body[..PREAMBLE_LEN]);
     apply_keystream(&key, &nonce, preamble.as_mut());
 
-    // Constant-time magic comparison. A timing signal here would only distinguish
-    // "wrong passphrase" from "wrong passphrase", but the discipline is free.
+    // Constant-time magic comparison. Redundant now that the tag has already proved
+    // both that this passphrase owns the slot and that nothing in it has been altered;
+    // kept because it costs nothing and catches a format mistake on our own side.
     if preamble[0..8].ct_eq(SLOT_MAGIC).unwrap_u8() != 1 {
         return Ok(None);
     }
@@ -721,12 +842,13 @@ pub fn try_slot(
     // the magic and version checks above. None of them may report an error, and the
     // reason is the whole point of the vault.
     //
-    // The magic check gates this code: it compares plaintext after decryption, so it
-    // only matches when the candidate passphrase owns this slot. Everything below is
-    // therefore reached ONLY on a key match. The slot body is a raw stream cipher with
-    // no MAC -- deliberately, see the note at the top of this file -- so it is
-    // bit-for-bit malleable: an adversary can flip a bit of the length field, or the
-    // role byte, or the extent, while leaving the magic and version intact.
+    // Everything below is reached only once the tag above has verified, so a passphrase
+    // that does not own this slot and a slot that has been edited both stopped there.
+    //
+    // These arms still matter, and still all return Ok(None). The tag makes the
+    // preamble unforgeable by somebody without the key; it does not make it correct.
+    // A length or an extent this code wrote wrongly, or a slot from a future format
+    // version, still has to be refused, and refused the same way as everything else.
     //
     // While these arms returned Err, that gave a per-slot passphrase oracle. Flip one
     // bit of slot i's length field and the tool answers differently depending on who
@@ -1125,6 +1247,96 @@ mod tests {
         let v = create_vault(8).expect("8 slots is a vault");
         assert_eq!(v.len(), 8 * SLOT_SIZE);
         assert_eq!(slot_count(&v).expect("count"), 8);
+    }
+
+    #[test]
+    fn flipping_one_ciphertext_byte_cannot_turn_a_normal_slot_into_a_duress_slot() {
+        // The slot body is a raw stream cipher, so every plaintext byte is malleable by
+        // anyone holding the stick, with no key and no knowledge of any passphrase. The
+        // role byte sits at a fixed, publicly known offset, and `Role` is
+        // Normal = 0, Duress = 2 -- so XOR 0x02 at that offset rewrote the owner's own
+        // slot into a duress slot.
+        //
+        // What that bought an attacker with brief physical access: the owner boots,
+        // types their real passphrase, and the unlock scrubs every other slot --
+        // destroying the decoy, the read-only slot and, on a multi-OS stick, every
+        // other operating system's persistence. Silently, because a duress unlock is
+        // deliberately indistinguishable from a normal one; that stealth is the feature.
+        //
+        // The magic, version, length and extent checks could not catch it: they are
+        // computed over bytes the attacker has no need to touch, and the LUKS2 header
+        // comes back byte-identical, so cryptsetup's own metadata checksums see nothing
+        // either.
+        let salt = generate_vault_salt();
+        let mut vault = create_vault(4).expect("vault");
+        let header = luks2_header_shape(LUKS2_HEADER_SIZE);
+        let extent = DataExtent::new(16 * 1024 * 1024, 64 * 1024 * 1024).expect("extent");
+        seal_slot(
+            &mut vault,
+            0,
+            &unlock(b"real", &salt),
+            Role::Normal,
+            &header,
+            extent,
+        )
+        .expect("seal");
+
+        // Before: the owner's passphrase opens a normal slot.
+        let before = probe(&vault, &unlock(b"real", &salt))
+            .expect("probe")
+            .expect("the real passphrase opens its slot");
+        assert_eq!(before.role, Role::Normal);
+
+        // The tamper: one byte, at the role's offset in the body, with no key.
+        let role_at = SLOT_BODY_OFFSET + 9;
+        vault[role_at] ^= Role::Duress as u8;
+
+        // After: the slot must not read as duress. Returning nothing at all is the
+        // correct answer -- a tampered slot is not a slot -- and it is also what a
+        // wrong passphrase and a scrubbed slot return, so the refusal says nothing an
+        // examiner could use.
+        let after = probe(&vault, &unlock(b"real", &salt)).expect("probe");
+        // The role, not the whole record: a failure here would otherwise print a
+        // 1.5 MiB header.
+        assert!(
+            !matches!(after, Some(ref u) if u.role == Role::Duress),
+            "a one-byte flip turned a normal slot into a duress slot (role now {:?})",
+            after.map(|u| u.role)
+        );
+    }
+
+    #[test]
+    fn tampering_with_a_slots_extent_cannot_redirect_it_at_another_container() {
+        // The same malleability against the eight bytes of the extent offset. A slot
+        // redirected at another container's ciphertext means a passphrase that opens
+        // the wrong volume -- and, through the duress path, scrubs on behalf of a slot
+        // it does not own.
+        let salt = generate_vault_salt();
+        let mut vault = create_vault(4).expect("vault");
+        let header = luks2_header_shape(LUKS2_HEADER_SIZE);
+        let real = DataExtent::new(16 * 1024 * 1024, 64 * 1024 * 1024).expect("extent");
+        seal_slot(
+            &mut vault,
+            0,
+            &unlock(b"real", &salt),
+            Role::Normal,
+            &header,
+            real,
+        )
+        .expect("seal");
+
+        // Flip a high bit of the offset, which moves the slot a long way without
+        // changing its length.
+        let offset_at = SLOT_BODY_OFFSET + 16;
+        vault[offset_at + 3] ^= 0x08;
+
+        let after = probe(&vault, &unlock(b"real", &salt)).expect("probe");
+        assert!(
+            !matches!(after, Some(ref u) if u.extent.offset != real.offset),
+            "a tampered extent was accepted and points at {:?} instead of {}",
+            after.map(|u| u.extent.offset),
+            real.offset
+        );
     }
 
     /// The load-bearing deniability property. A raw header region would fail this.
