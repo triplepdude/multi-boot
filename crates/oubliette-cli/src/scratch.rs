@@ -29,9 +29,31 @@ impl Scratch {
     /// to the system temp directory, which may well be on disk — [`Self::ram_backed`]
     /// reports that so the caller can warn.
     pub fn discover() -> std::io::Result<Self> {
-        for base in PREFERRED {
+        Self::discover_with(PREFERRED, MOUNTS.as_ref())
+    }
+
+    /// [`Self::discover`], with the candidate locations and the mount table as
+    /// parameters.
+    ///
+    /// Parameterized so a test can prove that `discover` consults the mount table at
+    /// all. A test that only called `is_ram_backed` directly would have gone on passing
+    /// if the call here were deleted, which is the mistake that produced this bug: the
+    /// question was being answered correctly somewhere and not asked here.
+    fn discover_with(bases: &[&str], mounts: &Path) -> std::io::Result<Self> {
+        for base in bases {
             let dir = Path::new(base).join("oubliette");
-            if std::fs::create_dir_all(&dir).is_ok() && Self::writable(&dir) {
+            if std::fs::create_dir_all(&dir).is_ok()
+                && Self::writable(&dir)
+                // Asked of the filesystem, not assumed from the path. `ram_backed` was
+                // set to true for anything under /run or /dev/shm purely because the
+                // path was in the list above -- so on a host where /run is not a tmpfs,
+                // or where something has been mounted over it, this reported RAM-backed,
+                // the caller skipped its warning, and detached LUKS2 headers went to
+                // disk with nobody told. The headers are scrubbed on drop, but a scrub
+                // is a request on flash, not a guarantee, which is exactly why the
+                // warning exists.
+                && is_ram_backed(mounts, &dir)
+            {
                 Self::restrict(&dir)?;
                 return Ok(Self {
                     dir,
@@ -109,8 +131,17 @@ impl Scratch {
 
     /// Write `bytes` to a 0600 file under this directory and return a handle that
     /// scrubs and removes it on drop.
+    ///
+    /// `name` goes through [`sanitize_tag`] as well. It was not, and these names are
+    /// built from container names -- `format!("{}.hdr", spec.name)` -- which are checked
+    /// for being non-empty and unique and nothing else. A container called `../../x` in
+    /// a hand-written recipe put a detached LUKS2 header outside the scratch directory,
+    /// and found out about it after the partition table had been rewritten, every
+    /// filesystem made and the persistence partition filled. The namespace tag was
+    /// already reduced for exactly this reason; the file name was the other half of the
+    /// same path.
     pub fn put(&self, name: &str, bytes: &[u8]) -> std::io::Result<TransientFile> {
-        let path = self.dir.join(name);
+        let path = self.dir.join(sanitize_file_name(name));
         {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
@@ -132,7 +163,7 @@ impl Scratch {
     /// Reserve a path for a file a subprocess will create, cleaned up the same way.
     pub fn reserve(&self, name: &str, expected_len: usize) -> TransientFile {
         TransientFile {
-            path: self.dir.join(name),
+            path: self.dir.join(sanitize_file_name(name)),
             len: expected_len,
         }
     }
@@ -184,6 +215,76 @@ fn sanitize_tag(tag: &str) -> String {
     } else {
         safe
     }
+}
+
+/// Where the kernel lists what is mounted where.
+const MOUNTS: &str = "/proc/self/mounts";
+
+/// Filesystems that keep their contents in RAM and never write them to a block device.
+///
+/// `ramfs` and `tmpfs` only. Not `overlay`, whose upper layer is usually on disk, and
+/// not `devtmpfs`, which is not a place to put a file.
+const RAM_FILESYSTEMS: &[&str] = &["tmpfs", "ramfs"];
+
+/// Whether `dir` is on a RAM-backed filesystem, according to `mounts`.
+///
+/// The mount table is parsed rather than `statfs` called, so this needs no libc binding
+/// and can be tested against a fixture. The answer is the filesystem type of the
+/// longest mount point that is a prefix of `dir`, which is the one actually serving it:
+/// a tmpfs mounted at `/run` is shadowed by anything later mounted at `/run/oubliette`,
+/// and comparing against the first match found would get that backwards.
+///
+/// Unreadable or absent mount table means false. Not knowing is not the same as knowing
+/// it is in RAM, and the only cost of the pessimistic answer is a warning the user did
+/// not strictly need.
+fn is_ram_backed(mounts: &Path, dir: &Path) -> bool {
+    let Ok(table) = std::fs::read_to_string(mounts) else {
+        return false;
+    };
+    let mut best: Option<(usize, String)> = None;
+    for line in table.lines() {
+        // device mountpoint fstype options dump pass
+        let mut f = line.split_whitespace();
+        let (Some(_dev), Some(point), Some(fstype)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        // The kernel escapes spaces and a few other characters as octal in this field.
+        let point = point.replace("\\040", " ");
+        if !dir.starts_with(&point) && point != "/" {
+            continue;
+        }
+        if point == "/" || dir.starts_with(&point) {
+            let depth = Path::new(&point).components().count();
+            if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
+                best = Some((depth, fstype.to_string()));
+            }
+        }
+    }
+    best.is_some_and(|(_, fstype)| RAM_FILESYSTEMS.contains(&fstype.as_str()))
+}
+
+/// Reduce `name` to one safe path component, keeping the dot in `real.hdr`.
+///
+/// Separate from [`sanitize_tag`], which maps `.` to `_` so that `..` cannot survive in
+/// any form. A file name wants its extension, so dots are kept and the two names that
+/// are directory references rather than names -- `.` and `..`, and anything made only
+/// of dots -- are replaced outright. Separators still go, so whatever comes in, exactly
+/// one component comes out.
+fn sanitize_file_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe.chars().all(|c| c == '.') {
+        return "default".to_string();
+    }
+    safe
 }
 
 /// A file that is scrubbed and unlinked when dropped.
@@ -337,6 +438,151 @@ mod tests {
             );
             assert_ne!(tail.as_os_str(), "..", "tag {tag:?} traverses upwards");
         }
+    }
+
+    fn mounts_fixture(label: &str, lines: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("oubliette-mounts-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let path = dir.join("mounts");
+        std::fs::write(&path, lines).expect("write fixture");
+        path
+    }
+
+    #[test]
+    fn ram_backed_is_read_from_the_mount_table_not_from_the_path() {
+        // `ram_backed` used to be true for anything under /run or /dev/shm purely
+        // because the path was in the preferred list. On a host where /run is not a
+        // tmpfs, or where something has been mounted over it, that reported RAM-backed,
+        // the caller skipped its warning, and detached LUKS2 headers went to disk with
+        // nobody told.
+        let m = mounts_fixture(
+            "plain",
+            "tmpfs /run tmpfs rw,nosuid 0 0\n/dev/sda1 / ext4 rw 0 0\n",
+        );
+        assert!(is_ram_backed(&m, Path::new("/run/oubliette")));
+        assert!(!is_ram_backed(&m, Path::new("/var/tmp/oubliette")));
+
+        // The longest matching mount point wins, which is the one actually serving the
+        // directory. A disk mounted over the tmpfs must read as not RAM-backed; taking
+        // the first match would answer with the tmpfs.
+        let shadowed = mounts_fixture(
+            "shadowed",
+            "tmpfs /run tmpfs rw 0 0\n/dev/sdb1 /run/oubliette ext4 rw 0 0\n/dev/sda1 / ext4 rw 0 0\n",
+        );
+        assert!(
+            !is_ram_backed(&shadowed, Path::new("/run/oubliette")),
+            "a disk mounted over the tmpfs must not read as RAM-backed"
+        );
+
+        // And the other way round: a tmpfs mounted inside a disk-backed tree is
+        // RAM-backed.
+        let nested = mounts_fixture(
+            "nested",
+            "/dev/sda1 / ext4 rw 0 0\ntmpfs /var/run/oubliette tmpfs rw 0 0\n",
+        );
+        assert!(is_ram_backed(&nested, Path::new("/var/run/oubliette")));
+
+        // ramfs counts; overlay and devtmpfs do not.
+        let others = mounts_fixture(
+            "others",
+            "ramfs /a ramfs rw 0 0\noverlay /b overlay rw 0 0\ndevtmpfs /c devtmpfs rw 0 0\n/dev/sda1 / ext4 rw 0 0\n",
+        );
+        assert!(is_ram_backed(&others, Path::new("/a/x")));
+        assert!(!is_ram_backed(&others, Path::new("/b/x")));
+        assert!(!is_ram_backed(&others, Path::new("/c/x")));
+
+        // An absent mount table is "not known to be in RAM", which is the safe answer:
+        // the cost is a warning the user may not have needed.
+        assert!(!is_ram_backed(
+            Path::new("/nonexistent/mounts"),
+            Path::new("/run/oubliette")
+        ));
+
+        for d in [m, shadowed, nested, others] {
+            std::fs::remove_dir_all(d.parent().expect("parent")).ok();
+        }
+    }
+
+    #[test]
+    fn discover_asks_the_mount_table_before_claiming_ram_backed() {
+        // The call site, not just the helper. `ram_backed` was true for anything under
+        // the preferred paths, so the question was never asked -- and a test that only
+        // exercised `is_ram_backed` would keep passing if the call were removed again.
+        let base = std::env::temp_dir().join(format!("oubliette-disc-{}", std::process::id()));
+        std::fs::create_dir_all(&base).expect("base");
+        let base_str = base.to_str().expect("utf-8").to_string();
+
+        // A mount table that says this location is on a disk.
+        let disk = mounts_fixture(
+            "disc-disk",
+            &format!("/dev/sda1 {base_str} ext4 rw 0 0\n/dev/sda1 / ext4 rw 0 0\n"),
+        );
+        let s = Scratch::discover_with(&[&base_str], &disk).expect("discover");
+        assert!(
+            !s.ram_backed(),
+            "a disk-backed location must not be reported as RAM-backed"
+        );
+
+        // The same location, with a mount table that says it is a tmpfs.
+        let ram = mounts_fixture(
+            "disc-ram",
+            &format!("tmpfs {base_str} tmpfs rw 0 0\n/dev/sda1 / ext4 rw 0 0\n"),
+        );
+        let s = Scratch::discover_with(&[&base_str], &ram).expect("discover");
+        assert!(
+            s.ram_backed(),
+            "a tmpfs location must be reported as RAM-backed, or the warning fires always"
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+        for d in [disk, ram] {
+            std::fs::remove_dir_all(d.parent().expect("parent")).ok();
+        }
+    }
+
+    #[test]
+    fn a_header_name_cannot_escape_the_scratch_directory() {
+        // These names are built from container names -- `format!("{}.hdr", spec.name)`
+        // -- and a container name is checked for being non-empty and unique and nothing
+        // else. A container called `../../x` in a hand-written recipe put a detached
+        // LUKS2 header outside the scratch directory, and the failure arrived after the
+        // partition table had been rewritten and the persistence partition filled.
+        let dir = std::env::temp_dir().join(format!("oubliette-escape-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let scratch = Scratch::at(dir.clone(), true).expect("scratch");
+
+        for bad in [
+            "../../etc/shadow.hdr",
+            "..",
+            ".",
+            "/etc/passwd",
+            "a/b.hdr",
+            "..\\..\\x.hdr",
+        ] {
+            let f = scratch.reserve(bad, 0);
+            let path = f.path().to_path_buf();
+            assert_eq!(
+                path.parent(),
+                Some(dir.as_path()),
+                "{bad:?} escaped to {}",
+                path.display()
+            );
+            // And it is still a file name, not a directory reference.
+            let name = path.file_name().expect("a file name");
+            assert_ne!(name, std::ffi::OsStr::new(".."));
+            assert_ne!(name, std::ffi::OsStr::new("."));
+        }
+
+        // An ordinary name keeps its extension, because `real_hdr` instead of
+        // `real.hdr` would be a gratuitous change to every log line and test.
+        let good = scratch.reserve("real.hdr", 0);
+        assert_eq!(
+            good.path().file_name().and_then(|n| n.to_str()),
+            Some("real.hdr")
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

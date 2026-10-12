@@ -322,10 +322,17 @@ mod tests {
         };
 
         let scratch = crate::scratch::Scratch::at(work.join("scratch"), true).expect("scratch");
+        // Removing the directory out from under it is what makes `scratch.put` fail.
+        //
+        // This used to be done with a mapper name containing a separator, which no
+        // longer works: `Scratch::put` reduces a name to one safe path component now,
+        // because these names are built from container names and a container called
+        // `../../x` wrote a detached LUKS2 header outside the scratch directory. So the
+        // write has to be made to fail for a reason that is still a reason.
+        std::fs::remove_dir_all(scratch.dir()).expect("remove the scratch directory");
         let mut noted = |_: &str| {};
         let mut opts = Options {
-            // The separator is what makes scratch.put fail.
-            mapper_name: "nested/name".into(),
+            mapper_name: "nested-name".into(),
             force_read_only: false,
             scratch: &scratch,
             progress: &mut noted,
