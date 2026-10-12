@@ -92,6 +92,15 @@ cleanup() {
     for m in duress-e2e-cover duress-e2e-panic duress-e2e-after; do
         cryptsetup close "$m" 2>/dev/null || true
     done
+    # The helper attaches a bounded loop device per open and `cryptsetup close` does not
+    # detach it, so each open leaves one behind. Only the ones backed by this test's own
+    # image, found by backing file rather than by `losetup -D`, which would detach every
+    # loop device on the machine.
+    if [ -n "${WORK:-}" ] && [ -e "$WORK/stick.img" ]; then
+        for l in $(losetup -j "$WORK/stick.img" -O NAME --noheadings 2>/dev/null || true); do
+            losetup -d "$l" 2>/dev/null || true
+        done
+    fi
     if [ -n "$LOOP" ]; then
         losetup -d "$LOOP" 2>/dev/null || true
     fi
@@ -215,16 +224,11 @@ umount "$WORK/mnt"
 close_mapper duress-e2e-cover
 ok "wrote a marker into the decoy through the decoy passphrase"
 
-open_as panic-passphrase duress-e2e-panic || fail "the duress passphrase did not open"
-mount "/dev/mapper/duress-e2e-panic" "$WORK/mnt" ||
-    fail "the duress passphrase opened something that would not mount"
-[ -f "$WORK/mnt/decoy-marker" ] ||
-    fail "the duress passphrase opened a different volume: the decoy's content is not there"
-[ "$(cat "$WORK/mnt/decoy-marker")" = "the plausible content" ] ||
-    fail "the duress passphrase opened a volume whose content differs from the decoy's"
-umount "$WORK/mnt"
-close_mapper duress-e2e-panic
-ok "the duress passphrase opens the decoy's own volume, with the decoy's content"
+# The duress passphrase is deliberately NOT opened here. `--open` runs the duress
+# action first and unconditionally -- that is the whole of what the initramfs hooks
+# call -- so opening with the duress passphrase performs the wipe. Reading the marker
+# back through it belongs after the wipe section below, where that is what is being
+# tested anyway.
 
 # A duress passphrase that is not duress must do nothing.
 printf 'work-passphrase' | "$UNLOCK" --config "$WORK/boot.conf" --execute-duress >/dev/null 2>&1
