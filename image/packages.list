@@ -104,12 +104,29 @@ grub-common
 # the desktop one — and it ships a `drm` platform module that draws directly on a KMS
 # device. That means no X server, no Wayland compositor and no desktop environment:
 # the whole graphical stack is this browser and Mesa. It also ships a `headless`
-# platform, which is how the UI gets exercised in a test with no display at all.
+# platform, which would be the way to exercise the UI with no display at all -- there
+# is no such test yet, and this comment used to claim there was.
 cog
 # Mesa's drivers, including the software rasterizer, so the UI still renders on a
 # machine whose GPU has no accelerated driver.
 libgl1-mesa-dri
 libegl-mesa0
+# The GLES dispatch library, which nothing above depends on and WebKit cannot render
+# without.
+#
+# libepoxy loads GL at runtime by name -- libEGL.so.1, libGL.so.1, libGLESv2.so.2,
+# libOpenGL.so.0 -- so none of them is a link-time dependency of cog or WPE WebKit,
+# and apt pulled in everything they declared while leaving this one out. The image
+# looked complete and the browser could not start: on a real machine WPE's renderer
+# printed
+#
+#     Couldn't open libGLESv2.so.2: cannot open shared object file
+#     Crash!: The renderer process crashed.
+#
+# in a loop, and on the hardware renderer it came out as a NULL dereference inside
+# cog's own DRM platform module instead. "Couldn't open %s: %s" is libepoxy's own
+# format string, which is how this was traced.
+libgles2
 # Keyboard layouts, for typing a passphrase.
 xkb-data
 # Inter for the interface, DejaVu for the monospaced log and as the fallback that

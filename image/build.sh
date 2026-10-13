@@ -765,6 +765,34 @@ fi
 # both paths, so a root built today can be checked against the overlay tomorrow.
 overlay_files > "$OVERLAY_MANIFEST"
 
+# The libraries the browser loads by name, which apt cannot be asked for.
+#
+# libepoxy resolves GL at runtime with dlopen -- libEGL.so.1, libGL.so.1,
+# libGLESv2.so.2, libOpenGL.so.0 -- so none of them is a link-time dependency of cog
+# or WPE WebKit. apt installed everything those packages declared and left libgles2
+# out, which no dependency check could notice: the image was complete by apt's
+# reckoning and the browser could not render. On a real machine WPE's renderer
+# printed "Couldn't open libGLESv2.so.2" and crashed in a loop, and the DRM platform
+# turned the same missing library into a NULL dereference and a SIGSEGV with no
+# message at all.
+#
+# So the finished root filesystem is asked directly, by the name the loader will use,
+# rather than by package. ldconfig's own cache is the thing that answers at runtime,
+# which is why it is what gets consulted here.
+say "checking the libraries the browser loads by name"
+chroot "$ROOT" ldconfig
+missing_gl=()
+for lib in libEGL.so.1 libGLESv2.so.2 libgbm.so.1; do
+    chroot "$ROOT" /sbin/ldconfig -p 2> /dev/null | grep -q "	$lib " ||
+        missing_gl+=("$lib")
+done
+if [ ${#missing_gl[@]} -ne 0 ]; then
+    die "the image has no ${missing_gl[*]}, which WPE WebKit loads by name at runtime.
+Nothing in packages.list declares a dependency on them -- libepoxy dlopens them -- so
+apt will not pull them in on its own. libGLESv2.so.2 comes from libgles2,
+libEGL.so.1 from libegl1, libgbm.so.1 from libgbm1."
+fi
+
 # What went in, recorded next to the image. Someone auditing a built image should not
 # have to unpack it to find out.
 say "recording the manifest"
