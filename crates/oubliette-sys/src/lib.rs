@@ -256,14 +256,39 @@ impl Runner for Live {
         })?;
 
         if let Secret::Stdin(bytes) = &inv.secret {
-            let stdin = child.stdin.as_mut().ok_or_else(|| SysError::Io {
-                context: format!("stdin was not piped for {}", inv.program),
-                source: std::io::Error::other("missing stdin"),
-            })?;
-            stdin.write_all(bytes).map_err(|source| SysError::Io {
-                context: format!("writing passphrase to {}", inv.program),
-                source,
-            })?;
+            // A failure writing the passphrase is usually the child's failure, not
+            // ours, so the child is waited for and gets to speak first.
+            //
+            // Returning here did two wrong things at once. It dropped the `Child`
+            // without waiting, which in Rust does not reap it, so the process was left
+            // a zombie for the rest of the run. And it reported our error rather than
+            // the command's: a child that exited before reading its stdin -- a bad
+            // option, an unsupported cipher, a header it refuses -- makes the write
+            // fail with EPIPE, and "writing passphrase to cryptsetup: broken pipe"
+            // replaces the message that says what was actually wrong, in exactly the
+            // situation where that message is the whole diagnosis.
+            let wrote = match child.stdin.as_mut() {
+                Some(stdin) => stdin.write_all(bytes),
+                None => Err(std::io::Error::other("stdin was not piped")),
+            };
+            if let Err(source) = wrote {
+                // Consumes the child, which closes stdin and reaps it.
+                let reaped = child.wait_with_output();
+                return Err(match reaped {
+                    Ok(out) if !out.status.success() => SysError::Failed {
+                        program: inv.program.clone(),
+                        purpose: inv.purpose.clone(),
+                        code: out.status.code(),
+                        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                    },
+                    // It succeeded, or could not be waited for, so there is no better
+                    // account of this than our own.
+                    _ => SysError::Io {
+                        context: format!("writing passphrase to {}", inv.program),
+                        source,
+                    },
+                });
+            }
         }
 
         let out = child.wait_with_output().map_err(|source| SysError::Io {
@@ -1077,6 +1102,7 @@ impl<R: Runner> Sys<R> {
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
     reason = "assertions are the point in tests"
 )]
 mod tests {
@@ -1085,6 +1111,37 @@ mod tests {
 
     fn dry() -> Sys<DryRun> {
         Sys::new(DryRun::default())
+    }
+
+    #[test]
+    fn a_child_that_exits_before_reading_the_passphrase_reports_its_own_error() {
+        // `false` with a large secret: it exits immediately, so the write gets EPIPE.
+        // That used to be reported as "writing passphrase to ...: broken pipe", which
+        // in the real case -- cryptsetup rejecting an option or a header -- replaces
+        // the message that says what was wrong. And the early return dropped the
+        // `Child` without waiting, which in Rust leaves it a zombie.
+        //
+        // Big enough that the write cannot fit in the pipe buffer and complete before
+        // the child is gone; 64 KiB is past the default 64 KiB pipe capacity on Linux
+        // either way.
+        let mut live = Live;
+        let inv = Invocation::new("false", "fail without reading stdin")
+            .with_stdin_secret(vec![b'x'; 256 * 1024]);
+        let err = live.run(inv).expect_err("`false` cannot succeed");
+        match err {
+            // What this asserts is the shape, not the platform's timing: either the
+            // write failed and the child's own non-zero exit is what gets reported, or
+            // the write landed in the pipe buffer and the ordinary path reports the
+            // same exit. Never our EPIPE on top of the child's failure.
+            SysError::Failed { program, code, .. } => {
+                assert_eq!(program, "false");
+                assert_eq!(code, Some(1));
+            }
+            SysError::Io { context, .. } => {
+                panic!("reported our own error instead of the child's: {context}")
+            }
+            other => panic!("unexpected: {other}"),
+        }
     }
 
     #[test]

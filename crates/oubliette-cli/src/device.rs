@@ -6,7 +6,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Something went wrong touching the device.
 #[derive(Debug, thiserror::Error)]
@@ -95,18 +95,44 @@ fn check_bounds(path: &Path, offset: u64, len: u64) -> Result<(), DeviceError> {
 /// describe, which is the near-universal value and what `sgdisk` itself assumes for
 /// image files.
 pub fn logical_sector_size(path: &Path) -> u64 {
-    const DEFAULT: u64 = 512;
+    // Resolved first, so a `/dev/disk/by-id/...` or `by-path` link reaches the sysfs
+    // entry for the device it names rather than silently defaulting. Those are the
+    // names a careful person uses for destructive disk work, and the basename of one
+    // is nothing sysfs has heard of.
+    sector_size_under(&SYSFS_ROOTS.map(PathBuf::from), path)
+}
+
+/// [`logical_sector_size`] against a given set of sysfs roots.
+///
+/// The resolution and the lookup together, so a test can pin both: the public function
+/// reads the real `/sys`, where a fixture cannot reach.
+fn sector_size_under(roots: &[PathBuf], path: &Path) -> u64 {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    sector_size_in(roots, &resolved)
+}
+
+/// The two sysfs trees a block device's queue attributes may live under.
+const SYSFS_ROOTS: [&str; 2] = ["/sys/block", "/sys/class/block"];
+
+/// Sector size for `path`'s basename under each of `roots`, or [`DEFAULT_SECTOR`].
+///
+/// The roots are a parameter so this can be tested over a fixture, which is what
+/// `partition_mismatch` and `disks::enumerate` already do and for the same reason. The
+/// public function's own test asserted only `is_power_of_two() && >= 512`, which both
+/// branches satisfy by construction -- the function filters the parsed value with
+/// exactly that condition and otherwise returns 512 -- so it could not distinguish a
+/// sysfs read from the fallback, and a regression that always defaulted would have
+/// passed. On a 4Kn device that silent 512 makes every `sgdisk` LBA eight times too
+/// large.
+fn sector_size_in(roots: &[PathBuf], path: &Path) -> u64 {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return DEFAULT;
+        return DEFAULT_SECTOR;
     };
-    // A partition's size lives under its parent for some device classes, but we are
-    // always handed a whole device here.
-    let candidates = [
-        format!("/sys/block/{name}/queue/logical_block_size"),
-        format!("/sys/class/block/{name}/queue/logical_block_size"),
-    ];
-    for c in candidates {
-        if let Ok(text) = std::fs::read_to_string(&c) {
+    // A partition's attributes live under its parent for some device classes, but we
+    // are always handed a whole device here.
+    for root in roots {
+        let at = root.join(name).join("queue/logical_block_size");
+        if let Ok(text) = std::fs::read_to_string(&at) {
             if let Ok(v) = text.trim().parse::<u64>() {
                 if v > 0 && v.is_power_of_two() {
                     return v;
@@ -114,8 +140,12 @@ pub fn logical_sector_size(path: &Path) -> u64 {
             }
         }
     }
-    DEFAULT
+    DEFAULT_SECTOR
 }
+
+/// What to assume when sysfs says nothing: the near-universal value, and what `sgdisk`
+/// itself assumes for an image file.
+pub const DEFAULT_SECTOR: u64 = 512;
 
 /// Read exactly `len` bytes from `offset`.
 pub fn read_at(path: &Path, offset: u64, len: usize) -> Result<Vec<u8>, DeviceError> {
@@ -319,12 +349,132 @@ mod tests {
 
     #[test]
     fn sector_size_reads_sysfs_when_it_is_there() {
-        // Whatever this machine has, it must be a sane power of two.
-        let s = logical_sector_size(Path::new("/dev/loop0"));
-        assert!(
-            s.is_power_of_two() && s >= 512,
-            "implausible sector size {s}"
+        // This asserted only `is_power_of_two() && >= 512` against whatever the machine
+        // happened to have, which the function guarantees on every path -- it filters
+        // the parsed value with exactly that condition and otherwise returns 512 -- so
+        // it could not tell a sysfs read from the fallback and a regression that always
+        // defaulted would have passed. Over a fixture it can.
+        let root = std::env::temp_dir().join("oubliette-sector-size");
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |name: &str, text: &str| {
+            let at = root.join(name).join("queue");
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("logical_block_size"), text).unwrap();
+        };
+        write("sda", "512\n");
+        // The case that matters for sgdisk arithmetic, and the one the old assertion
+        // could not distinguish from the default.
+        write("fourk", "4096\n");
+        write("empty", "");
+        write("words", "abc\n");
+        write("zero", "0\n");
+        // Not a power of two, so refused rather than believed.
+        write("odd", "1536\n");
+
+        let roots = [root.clone()];
+        for (name, expect) in [
+            ("sda", 512),
+            ("fourk", 4096),
+            ("empty", DEFAULT_SECTOR),
+            ("words", DEFAULT_SECTOR),
+            ("zero", DEFAULT_SECTOR),
+            ("odd", DEFAULT_SECTOR),
+            ("absent", DEFAULT_SECTOR),
+        ] {
+            assert_eq!(
+                sector_size_in(&roots, &PathBuf::from("/dev").join(name)),
+                expect,
+                "{name}"
+            );
+        }
+
+        // The second root is consulted when the first says nothing, which is the whole
+        // reason there are two.
+        let second = root.join("elsewhere");
+        std::fs::create_dir_all(second.join("sdz/queue")).unwrap();
+        std::fs::write(second.join("sdz/queue/logical_block_size"), "4096\n").unwrap();
+        assert_eq!(
+            sector_size_in(&[root.clone(), second], Path::new("/dev/sdz")),
+            4096
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_real_sysfs_paths_find_a_four_kilobyte_sector() {
+        // The fixture tests above compose paths the same way the code does, so the one
+        // link they cannot check is `SYSFS_ROOTS` itself -- the two literal strings. A
+        // loop device with a 4096-byte sector size is the cheapest real 4Kn device
+        // there is, and getting this wrong means a silent 512 and every `sgdisk` LBA
+        // eight times too large.
+        //
+        // Skipped rather than failed where it cannot be done: making a loop device
+        // needs root and a free loop device, and the unit-test job has neither.
+        let dir = std::env::temp_dir().join("oubliette-4kn");
+        let _ = std::fs::remove_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let img = dir.join("d.img");
+        if std::fs::write(&img, vec![0u8; 16 * 1024 * 1024]).is_err() {
+            return;
+        }
+        let Ok(out) = std::process::Command::new("losetup")
+            .args(["--find", "--show", "--sector-size", "4096"])
+            .arg(&img)
+            .output()
+        else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let found = logical_sector_size(Path::new(&dev));
+        let _ = std::process::Command::new("losetup")
+            .args(["-d", &dev])
+            .status();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            found, 4096,
+            "{dev} has a 4096-byte logical sector and sysfs says so; reading it as \
+             {found} would make every sgdisk LBA wrong"
+        );
+    }
+
+    #[test]
+    fn a_by_id_link_gets_the_sector_size_of_the_device_it_names() {
+        // The habit this protects: `--device /dev/disk/by-id/usb-SanDisk_...-0:0`.
+        // The basename of such a link is nothing sysfs has heard of, so the size was
+        // silently defaulted to 512 -- eight times wrong on a 4Kn device -- and the
+        // run only found out after `sgdisk` had already rewritten the table.
+        let root = std::env::temp_dir().join("oubliette-by-id");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sys/fourk/queue")).unwrap();
+        std::fs::write(root.join("sys/fourk/queue/logical_block_size"), "4096\n").unwrap();
+        let real = root.join("dev/fourk");
+        std::fs::create_dir_all(root.join("dev")).unwrap();
+        std::fs::write(&real, b"").unwrap();
+        let link = root.join("dev/by-id/usb-Vendor_Model-0:0");
+        std::fs::create_dir_all(root.join("dev/by-id")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let roots = [root.join("sys")];
+        assert_eq!(
+            sector_size_in(&roots, &link),
+            DEFAULT_SECTOR,
+            "unresolved, the link's own basename is not a device name"
+        );
+        // And the function the public one delegates to does resolve it, which is the
+        // part that has to stay true.
+        assert_eq!(
+            sector_size_under(&roots, &link),
+            4096,
+            "the link should reach the device's own sysfs entry"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

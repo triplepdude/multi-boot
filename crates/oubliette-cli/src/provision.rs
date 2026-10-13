@@ -84,6 +84,19 @@ pub enum ProvisionError {
         /// Device path.
         path: String,
     },
+    /// The device given is a partition, not a whole disk.
+    #[error(
+        "{path} is a partition of {disk}, not a whole disk. Provisioning rewrites the \
+         partition table of whatever it is given, so it needs the disk: pass \
+         /dev/{disk}.\n  \
+         Nothing was written."
+    )]
+    NotAWholeDisk {
+        /// What was given.
+        path: String,
+        /// The disk it belongs to.
+        disk: String,
+    },
     /// A container in the recipe has no passphrase supplied.
     #[error("no passphrase supplied for container '{0}'")]
     MissingPassphrase(String),
@@ -272,6 +285,26 @@ pub fn partition_path(device: &Path, number: u32) -> PathBuf {
     } else {
         PathBuf::from(format!("{s}{number}"))
     }
+}
+
+/// The whole disk `device` is a partition of, or `None` if it is not a partition.
+///
+/// sysfs marks a partition with a `partition` file and puts it inside its disk's
+/// directory, which is how [`crate::disks`] recognizes one too. The root is a parameter
+/// so this is testable over a fixture.
+fn partition_of(sysfs_class_block: &Path, device: &Path) -> Option<String> {
+    let name = device.file_name()?;
+    let entry = sysfs_class_block.join(name);
+    if !entry.join("partition").exists() {
+        return None;
+    }
+    Some(
+        std::fs::canonicalize(entry.join(".."))
+            .ok()?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// Wait for the kernel to show the partitions the plan just wrote.
@@ -498,6 +531,29 @@ pub fn run<R: Runner>(
     recipe: &Recipe,
     opts: &mut Options<'_>,
 ) -> Result<Provisioned, ProvisionError> {
+    // Resolved before anything reads it, because every later use of it is by string.
+    //
+    // `/dev/disk/by-id/...` is the habit a careful person brings to destructive disk
+    // work, and nothing was resolving one. `logical_sector_size` looked for its
+    // basename in sysfs, found nothing and silently assumed 512 -- eight times wrong
+    // on a 4Kn device, which makes every `sgdisk` LBA wrong -- and `partition_path`
+    // appended to the literal string, producing `/dev/disk/by-id/usb-...-0:0p1`, which
+    // does not exist (and because such names commonly end in a digit, with a `p`
+    // inserted as well). `size_of` follows the link and succeeds, so the size
+    // pre-flight passed: the run wiped the partition table, wrote three partitions and
+    // then failed in `wait_for_partition_nodes`, naming a path the user never typed.
+    if let Ok(resolved) = std::fs::canonicalize(&opts.device) {
+        if resolved != opts.device {
+            let note = format!(
+                "{} is {}, which is what will be written",
+                opts.device.display(),
+                resolved.display()
+            );
+            (opts.progress)(&note);
+            opts.device = resolved;
+        }
+    }
+
     recipe.validate()?;
     let layout = oubliette_layout::plan(&recipe.layout_request())?;
     let salt = {
@@ -513,6 +569,18 @@ pub fn run<R: Runner>(
     for c in &recipe.containers {
         if !opts.secrets.iter().any(|s| s.name == c.name) {
             return Err(ProvisionError::MissingPassphrase(c.name.clone()));
+        }
+    }
+
+    // Refuse a partition. Everything below rewrites the partition table of whatever
+    // it is given, and given `/dev/sdb1` it would compose `/dev/sdb1p1` -- the trailing
+    // digit also triggers the `p` -- and find out only once the table was gone.
+    if sys.runner().is_live() {
+        if let Some(disk) = partition_of(Path::new("/sys/class/block"), &opts.device) {
+            return Err(ProvisionError::NotAWholeDisk {
+                path: opts.device.display().to_string(),
+                disk,
+            });
         }
     }
 
@@ -568,11 +636,14 @@ pub fn run<R: Runner>(
 
     // sgdisk speaks in sectors, so find out how big one is on this device rather
     // than assuming 512.
-    let sector_size = if sys.runner().is_live() {
-        crate::device::logical_sector_size(&opts.device)
-    } else {
-        512
-    };
+    //
+    // Asked unconditionally. This was gated on a live runner, which made a dry run
+    // print sgdisk LBAs that the real run would not use -- eight times out on a 4Kn
+    // device -- and a dry run is exactly the plan an operator reads before letting
+    // this touch a disk. The function needs no runner: it reads sysfs and falls back
+    // to 512 for anything it cannot describe, which covers an image file and a device
+    // that is not attached.
+    let sector_size = crate::device::logical_sector_size(&opts.device);
 
     (opts.progress)("writing a fresh GPT");
     sys.wipe_partition_table(&opts.device)?;
@@ -942,17 +1013,30 @@ pub fn run<R: Runner>(
 /// development container, where the node exists, `/proc/devices` is silent, and the
 /// open fails with `ENODEV`.
 fn check_device_mapper() -> Result<(), ProvisionError> {
+    check_device_mapper_at(Path::new(DM_CONTROL))
+}
+
+/// [`check_device_mapper`] against a given control node.
+///
+/// The path is a parameter so the three shapes a host can be in -- a character device,
+/// a regular file, and nothing at all -- can each be tested. None of them were: both
+/// this and [`check_tools`] are reached only inside `if sys.runner().is_live()`, and
+/// every unit test in this module uses a dry runner, so the two lines that keep a host
+/// without device-mapper or without cryptsetup from losing its disk had no coverage in
+/// a file that asserts the same property three times over for the boot menu.
+fn check_device_mapper_at(dm_control: &Path) -> Result<(), ProvisionError> {
     // A character device, specifically. Opening a path that happens to exist is not the
     // question: a regular file at /dev/mapper/control opens perfectly and means
     // device-mapper is broken, not present. An earlier version of the shell probe in
     // tests/lib-device-mapper.sh created exactly such a file, so this is a shape a real
     // machine can be in.
     use std::os::unix::fs::FileTypeExt;
-    match std::fs::metadata(DM_CONTROL) {
+    match std::fs::metadata(dm_control) {
         Ok(m) if m.file_type().is_char_device() => {}
         Ok(_) => {
             return Err(ProvisionError::NoDeviceMapper(format!(
-                "{DM_CONTROL} exists but is not a character device"
+                "{} exists but is not a character device",
+                dm_control.display()
             )));
         }
         Err(e) => return Err(ProvisionError::NoDeviceMapper(e.to_string())),
@@ -961,7 +1045,7 @@ fn check_device_mapper() -> Result<(), ProvisionError> {
     // Then open it, which is what faults the module in on a host where nothing has
     // needed device-mapper yet. No `create`: a missing node must stay missing rather
     // than become a regular file that the next run would happily open.
-    match std::fs::OpenOptions::new().read(true).open(DM_CONTROL) {
+    match std::fs::OpenOptions::new().read(true).open(dm_control) {
         Ok(_) => Ok(()),
         Err(e) => Err(ProvisionError::NoDeviceMapper(e.to_string())),
     }
@@ -1497,6 +1581,88 @@ mod tests {
             before,
             "two containers were mapped under the same name: {names:?}"
         );
+    }
+
+    #[test]
+    fn the_device_mapper_check_tells_the_three_host_shapes_apart() {
+        // Untested until now, like `check_tools`: both are reached only inside
+        // `if sys.runner().is_live()`, and every unit test in this module uses a dry
+        // runner. These two lines are what keeps a host without device-mapper from
+        // losing its disk at the very end of a provisioning run.
+        let dir = std::env::temp_dir().join("oubliette-dm-check");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Nothing there.
+        let absent = dir.join("absent");
+        let err = check_device_mapper_at(&absent).expect_err("a missing node is not usable");
+        assert!(matches!(err, ProvisionError::NoDeviceMapper(_)), "{err:?}");
+
+        // A regular file, which opens perfectly and means device-mapper is broken
+        // rather than present. The comment on the check says a real machine has been
+        // in this shape -- an earlier version of tests/lib-device-mapper.sh created
+        // exactly such a file.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        let err = check_device_mapper_at(&plain).expect_err("a regular file is not a dm node");
+        let text = err.to_string();
+        assert!(text.contains("not a character device"), "{text}");
+        assert!(
+            text.contains("plain"),
+            "the path belongs in the message: {text}"
+        );
+
+        // And a real character device is accepted. /dev/null is one on any host this
+        // runs on, which is what makes this half assertable without root.
+        let real = Path::new("/dev/null");
+        if real.exists() {
+            assert!(
+                check_device_mapper_at(real).is_ok(),
+                "a readable character device must be accepted"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_partition_is_refused_and_names_the_disk_to_use_instead() {
+        // Everything below the pre-flight rewrites the partition table of whatever it
+        // is handed. Given `/dev/sdb1` it would compose `/dev/sdb1p1` -- the trailing
+        // digit also triggers the `p` -- and find out only once the table was gone.
+        let root = std::env::temp_dir().join("oubliette-partition-of");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sdb/sdb1")).unwrap();
+        std::fs::write(root.join("sdb/sdb1/partition"), "1\n").unwrap();
+        std::os::unix::fs::symlink(root.join("sdb/sdb1"), root.join("sdb1")).unwrap();
+
+        assert_eq!(
+            partition_of(&root, Path::new("/dev/sdb1")).as_deref(),
+            Some("sdb"),
+            "a partition has to be recognized, and name its disk"
+        );
+        assert_eq!(
+            partition_of(&root, Path::new("/dev/sdb")),
+            None,
+            "a whole disk is not a partition"
+        );
+        assert_eq!(
+            partition_of(&root, Path::new("/dev/sdz9")),
+            None,
+            "something sysfs has never heard of is not a partition either"
+        );
+
+        // And the message says what to do instead, which is the point of refusing
+        // rather than failing later.
+        let err = ProvisionError::NotAWholeDisk {
+            path: "/dev/sdb1".into(),
+            disk: "sdb".into(),
+        };
+        let text = err.to_string();
+        assert!(text.contains("pass /dev/sdb"), "{text}");
+        assert!(text.contains("Nothing was written"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

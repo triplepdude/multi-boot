@@ -393,13 +393,20 @@ pub enum ManifestError {
     DuressWithoutTarget(String),
     /// An ISO's SHA-256 was malformed.
     #[error(
-        "ISO '{path}' has a malformed sha256: expected 64 lowercase hex characters, got {got}"
+        "ISO '{path}' has a malformed sha256: expected 64 lowercase hex characters, \
+         {problem}"
     )]
     BadIsoDigest {
         /// Which ISO.
         path: String,
-        /// What was supplied.
-        got: usize,
+        /// What was wrong with it.
+        ///
+        /// A length was all this carried, which for the commonest mistake said
+        /// "expected 64 lowercase hex characters, got 64" -- the length is right, and
+        /// the one thing the reader needed to know, which character offended and why,
+        /// was the part left out. An uppercase digest pasted from a publisher's page
+        /// is exactly that shape.
+        problem: String,
     },
     /// Two ISO entries share a path.
     #[error("duplicate ISO path '{0}'")]
@@ -418,6 +425,31 @@ pub fn parse_vault_salt(s: &str) -> Result<[u8; VAULT_SALT_LEN], ManifestError> 
     let mut out = [0u8; VAULT_SALT_LEN];
     out.copy_from_slice(&bytes);
     Ok(out)
+}
+
+/// What is wrong with a string that should be 64 lowercase hex characters, if anything.
+///
+/// Phrased as the tail of a sentence beginning "expected 64 lowercase hex characters,".
+/// The point is to name the offending character and its position: a length alone said
+/// "got 64" for a digest that was the right length and the wrong alphabet, which is the
+/// commonest way to get this wrong.
+fn digest_fault(digest: &str) -> Option<String> {
+    if digest.len() != 64 {
+        return Some(format!("got {}", digest.len()));
+    }
+    for (i, c) in digest.char_indices() {
+        if c.is_ascii_digit() || ('a'..='f').contains(&c) {
+            continue;
+        }
+        return Some(if c.is_ascii_hexdigit() {
+            // `normalize_digest` lowercases at the parsing boundary, so an uppercase
+            // one here came from somewhere that bypassed it.
+            format!("got {c:?} at position {i}, which is uppercase")
+        } else {
+            format!("got {c:?} at position {i}, which is not a hex digit")
+        });
+    }
+    None
 }
 
 /// Canonicalize a recorded SHA-256: trimmed, and lowercase.
@@ -454,15 +486,10 @@ fn validate_isos(isos: &[IsoEntry]) -> Result<(), ManifestError> {
         // while looking perfectly correct in the recipe. The error message has claimed
         // "lowercase" since it was written, which is the right claim -- it was just not
         // being checked.
-        if iso.sha256.len() != 64
-            || !iso
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if let Some(problem) = digest_fault(&iso.sha256) {
             return Err(ManifestError::BadIsoDigest {
                 path: iso.path.clone(),
-                got: iso.sha256.len(),
+                problem,
             });
         }
         if !seen.insert(iso.path.as_str()) {
@@ -948,6 +975,41 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_digest_says_which_character_is_wrong() {
+        // The message carried only a length, so the commonest mistake -- a digest
+        // pasted from a publisher's page in uppercase -- read "expected 64 lowercase
+        // hex characters, got 64". Right length, wrong alphabet, and the one fact the
+        // reader needed was the one left out.
+        let mut r = three_role_recipe();
+        let good = "a".repeat(64);
+
+        r.isos[0].sha256 = good.to_uppercase();
+        let err = r.validate().expect_err("uppercase is not accepted");
+        let text = err.to_string();
+        assert!(text.contains("uppercase"), "{text}");
+        assert!(text.contains("position 0"), "{text}");
+        assert!(
+            !text.contains("got 64"),
+            "a bare length says nothing: {text}"
+        );
+
+        let mut with_a_typo = good.clone();
+        with_a_typo.replace_range(40..41, "z");
+        r.isos[0].sha256 = with_a_typo;
+        let text = r.validate().expect_err("z is not hex").to_string();
+        assert!(text.contains("not a hex digit"), "{text}");
+        assert!(text.contains("position 40"), "{text}");
+
+        // A length is still the right answer when the length is what is wrong.
+        r.isos[0].sha256 = "abc".into();
+        let text = r.validate().expect_err("too short").to_string();
+        assert!(text.contains("got 3"), "{text}");
+
+        r.isos[0].sha256 = good;
+        r.validate().expect("64 lowercase hex characters is fine");
+    }
+
+    #[test]
     fn rejects_a_malformed_iso_digest() {
         let mut r = three_role_recipe();
         r.isos[0].sha256 = "short".into();
@@ -955,7 +1017,7 @@ mod tests {
             r.validate().expect_err("should fail"),
             ManifestError::BadIsoDigest {
                 path: "fedora-42-workstation.iso".into(),
-                got: 5
+                problem: "got 5".into()
             }
         );
     }
