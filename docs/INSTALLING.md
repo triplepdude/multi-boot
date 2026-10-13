@@ -35,6 +35,25 @@ cd multi-boot
 sudo ./image/build.sh
 ```
 
+Everything in the image is linked statically against musl, so you also need Rust with
+that target. Add it **for root**, because the build runs under `sudo` and rustup is
+per-user — a target added as yourself lives in `~/.rustup`, while `sudo` sets
+`HOME=/root` and so reads `/root/.rustup`:
+
+```sh
+sudo rustup target add x86_64-unknown-linux-musl
+```
+
+If your Rust is installed only for your own user, keep it when elevating instead:
+
+```sh
+sudo -E env "PATH=$PATH" ./image/build.sh
+```
+
+The build checks this before it starts and says which of the two you need, so a
+missing target costs you a second rather than the several minutes it takes to download
+a Debian root filesystem first.
+
 That produces `out/oubliette-installer.iso`, around a gigabyte, alongside a
 `.packages` file listing every package in it and a `.sha256`. The build prints the
 non-free firmware it included — see [the image's own README](../image/README.md) for

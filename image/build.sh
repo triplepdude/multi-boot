@@ -39,6 +39,7 @@
 #
 # ## Usage
 #
+#   sudo rustup target add x86_64-unknown-linux-musl   # once, and as root: see below
 #   sudo ./image/build.sh                       # build out/oubliette-installer.iso
 #   sudo OUBLIETTE_FREE_FIRMWARE_ONLY=1 ./image/build.sh    # omit non-free firmware
 #   sudo OUBLIETTE_SKIP_GROUPS=ui ./image/build.sh   # no graphical stack, ~400 MB smaller
@@ -120,6 +121,11 @@ overlay_files() {
 
 # ------------------------------------------------------------------ preflight
 
+# Spelled once. It appeared in both cargo invocations below and nowhere else, so the
+# preflight check added here would have been free to drift away from what is actually
+# built.
+MUSL_TARGET=x86_64-unknown-linux-musl
+
 [ "$(id -u)" = 0 ] || die "this needs root: mmdebstrap installs packages into a chroot."
 
 missing=()
@@ -133,6 +139,55 @@ On Debian or Ubuntu:
 
 [ -d /usr/lib/grub/x86_64-efi ] || die "no GRUB x86_64-efi modules.
   apt-get install grub-efi-amd64-bin"
+
+# The musl target, proved by compiling for it rather than by asking rustup.
+#
+# `cargo` being on PATH says nothing about whether it can build for musl, and that is
+# the one target everything in this image is built for. The checks above would pass,
+# mmdebstrap would spend several minutes downloading a Debian root filesystem, and the
+# build would then die at the cargo step with
+#
+#     error[E0463]: can't find crate for `core`
+#     note: the `x86_64-unknown-linux-musl` target may not be installed
+#
+# naming whichever dependency happened to compile first -- serde_core, typenum, subtle
+# -- rather than the actual cause.
+#
+# It is easy to hit, because this script runs as root and rustup is per-user. A target
+# added as your own user lives in ~/.rustup, and `sudo` resets HOME to /root, so cargo
+# reads /root/.rustup and finds no musl there. CI never saw it: the workflow adds the
+# target explicitly in both jobs that need it.
+#
+# Compiled rather than inferred, for the same reason the GRUB check above looks for the
+# module directory: `rustup target list --installed` describes rustup's bookkeeping,
+# and what matters is whether the sysroot this toolchain resolves to actually has the
+# standard library for the target. Run from $REPO so rust-toolchain.toml selects the
+# same toolchain the cargo invocations below will use.
+rust_probe=$(mktemp -d)
+printf 'fn main() {}\n' > "$rust_probe/probe.rs"
+if ! ( cd "$REPO" && rustc --target "$MUSL_TARGET" --crate-type bin \
+        -o "$rust_probe/probe" "$rust_probe/probe.rs" ) 2> "$rust_probe/err"; then
+    probe_err=$(cat "$rust_probe/err")
+    rm -rf "$rust_probe"
+    die "cannot compile for $MUSL_TARGET, which every binary in this image needs.
+
+rustc said:
+$probe_err
+
+This script runs as root, and rustup is per-user: a target added as your own user
+lives in ~/.rustup, while sudo sets HOME=/root and so reads /root/.rustup. Either add
+it for root:
+
+    sudo rustup target add $MUSL_TARGET
+
+or keep your own rustup when elevating:
+
+    sudo -E env \"PATH=\$PATH\" ./image/build.sh
+
+In use now: $(command -v rustc), $(rustc -vV 2>/dev/null | sed -n 's/^release: /rustc /p'), \
+HOME=$HOME, RUSTUP_HOME=${RUSTUP_HOME:-\$HOME/.rustup}"
+fi
+rm -rf "$rust_probe"
 
 # ------------------------------------------------------------------ the archive keys
 #
@@ -373,13 +428,13 @@ say "building the oubliette binaries"
 # Statically linked against musl so they do not depend on the build host's glibc
 # being older than the image's. Nothing here links to C, so no cross C toolchain is
 # needed.
-( cd "$REPO" && cargo build --release --target x86_64-unknown-linux-musl \
+( cd "$REPO" && cargo build --release --target "$MUSL_TARGET" \
     -p oubliette-cli -p oubliette-installer )
-( cd "$REPO" && cargo build --profile initramfs --target x86_64-unknown-linux-musl \
+( cd "$REPO" && cargo build --profile initramfs --target "$MUSL_TARGET" \
     -p oubliette-unlock )
 
-BIN_DIR="$REPO/target/x86_64-unknown-linux-musl/release"
-UNLOCK_BIN="$REPO/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock"
+BIN_DIR="$REPO/target/$MUSL_TARGET/release"
+UNLOCK_BIN="$REPO/target/$MUSL_TARGET/initramfs/oubliette-unlock"
 for b in "$BIN_DIR/oubliette" "$BIN_DIR/oubliette-installer" "$UNLOCK_BIN"; do
     [ -x "$b" ] || die "expected $b to have been built"
 done
