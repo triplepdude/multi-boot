@@ -200,6 +200,37 @@ pub fn check_unlock_helper(
     Ok(helper)
 }
 
+/// Prove `grub-mkimage` can build the image, while nothing has been written.
+///
+/// The pre-flight required the `grub-mkimage` *binary* and nothing more. The modules it
+/// needs are a separate package: on Debian and Ubuntu the binary is in `grub-common`
+/// and `/usr/lib/grub/x86_64-efi/` is in `grub-efi-amd64-bin`. A host with one and not
+/// the other passed [`crate::provision::REQUIRED_TOOLS`], had its disk repartitioned,
+/// formatted, filled with CSPRNG output and sealed, and then failed here:
+///
+/// ```text
+/// grub-mkimage: error: cannot open `/usr/lib/grub/x86_64-efi/moddep.lst': No such file
+/// ```
+///
+/// Checked by building a throwaway image rather than by looking for a directory,
+/// because that proves what is actually needed and nothing more: the binary, the module
+/// tree wherever this host keeps it, and every name in `grub_modules()` -- a list this
+/// code owns and could get wrong. Measured at 13 ms for all 29 modules, against the
+/// tens of minutes the random fill takes.
+///
+/// The image is built into the scratch directory and dropped. It is not reused for the
+/// real install: that one is built from the same inputs a moment later, and keeping
+/// this one would mean the thing installed was the thing the pre-flight made rather
+/// than the thing `install` makes.
+pub fn check_grub_modules<R: Runner>(
+    sys: &mut Sys<R>,
+    scratch: &crate::scratch::Scratch,
+) -> Result<(), BootInstallError> {
+    let probe = scratch.reserve("grub-preflight.efi", 0);
+    sys.grub_mkimage(probe.path(), GRUB_PREFIX, Sys::<R>::grub_modules())?;
+    Ok(())
+}
+
 /// Install the boot chain onto `esp_device`.
 ///
 /// `payload_fs_uuid` is the filesystem UUID of the payload partition. It is required:
@@ -317,6 +348,60 @@ pub fn install<R: Runner>(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_grub_pre_flight_builds_with_every_module_the_install_uses() {
+        // The point of the check is that it proves the real build will work, so it has
+        // to ask for the same list. A module `grub_modules()` names and the host does
+        // not have is a `grub-mkimage` failure, and before this check existed that
+        // failure happened after the disk had been repartitioned, filled and sealed.
+        let mut sys = Sys::new(oubliette_sys::DryRun::default());
+        let scratch = crate::scratch::Scratch::unique_for_test("grub-preflight").expect("scratch");
+        check_grub_modules(&mut sys, &scratch).expect("a dry runner executes nothing");
+
+        let lines: Vec<String> = sys
+            .runner()
+            .recorded
+            .iter()
+            .map(|inv| inv.redacted())
+            .collect();
+        let built: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("grub-mkimage"))
+            .collect();
+        assert_eq!(built.len(), 1, "{lines:?}");
+        for module in Sys::<oubliette_sys::DryRun>::grub_modules() {
+            assert!(
+                built[0].split_whitespace().any(|w| w == *module),
+                "{module} is in grub_modules() but not in what the pre-flight builds: {}",
+                built[0]
+            );
+        }
+        assert!(built[0].contains("-O x86_64-efi"), "{}", built[0]);
+    }
+
+    #[test]
+    fn the_grub_modules_this_host_has_can_actually_be_built() {
+        // The other half, against the real tool: the module tree is a different Debian
+        // package from the binary (`grub-efi-amd64-bin` against `grub-common`), so
+        // `grub-mkimage` being on PATH says nothing about whether it can build
+        // anything. Skipped where grub-mkimage is absent, since then there is nothing
+        // to check and the tool list already refuses.
+        if ![
+            "/usr/bin/grub-mkimage",
+            "/bin/grub-mkimage",
+            "/sbin/grub-mkimage",
+        ]
+        .iter()
+        .any(|p| Path::new(p).exists())
+        {
+            return;
+        }
+        let mut sys = Sys::new(oubliette_sys::Live);
+        let scratch = crate::scratch::Scratch::unique_for_test("grub-live").expect("scratch");
+        check_grub_modules(&mut sys, &scratch)
+            .expect("this host has grub-mkimage, so it should have the modules too");
+    }
     use oubliette_manifest::{BootRecipe, IsoEntry, KdfSpec, LayoutSpec};
     use oubliette_sys::DryRun;
 

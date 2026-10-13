@@ -634,6 +634,21 @@ pub fn run<R: Runner>(
     )
     .map_err(|e| ProvisionError::Boot(e.to_string()))?;
 
+    // And that GRUB can actually be built here, which the tool list cannot establish:
+    // it looks for the `grub-mkimage` binary, and the modules that binary needs are a
+    // separate package. See `crate::boot::check_grub_modules`. Thirteen milliseconds,
+    // and it is the difference between finding out now and finding out after the fill.
+    //
+    // Gated on a live runner, like the tool and device-mapper checks beside it. A dry
+    // runner executes nothing, so there is nothing for this to establish under one --
+    // and recording it would put a second `grub-mkimage` line in the dry-run plan
+    // ahead of the real build, which is the line `the_boot_chain_is_installed_after_
+    // the_filesystems_exist` looks for.
+    if sys.runner().is_live() {
+        crate::boot::check_grub_modules(sys, opts.scratch)
+            .map_err(|e| ProvisionError::Boot(e.to_string()))?;
+    }
+
     // sgdisk speaks in sectors, so find out how big one is on this device rather
     // than assuming 512.
     //
