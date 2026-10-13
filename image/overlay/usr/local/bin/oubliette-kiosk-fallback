@@ -8,11 +8,21 @@ cat <<'MSG'
   oubliette installer
 
   The graphical interface could not start on this machine. Everything still works
-  from the command line, and the reason is in the journal:
+  from the command line, and the reason is usually here:
 
       journalctl -u oubliette-kiosk -u oubliette-installer --no-pager
 
-  The most common cause is a GPU with no kernel driver.
+  If that shows only "code=killed, signal=SEGV" and nothing else, the browser
+  crashed rather than refusing, and the journal has no reason in it to find. What
+  crashed and where is in the kernel's log instead:
+
+      dmesg | grep -i segfault | tail -3
+
+  Two causes account for most of it. A GPU with no kernel driver, and a laptop with
+  switchable graphics whose panel is wired to the other GPU -- there the driver loads
+  and the screen still is not reachable, which this reports as no connector being
+  connected. A BIOS setting naming hybrid, switchable or discrete graphics is what
+  changes that one.
 
   The web interface cannot be reached from another machine. The installer listens on
   loopback only and this image ships no ssh server, both deliberately: it formats

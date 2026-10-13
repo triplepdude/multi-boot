@@ -35,6 +35,36 @@ if [ ! -e /dev/dri/card0 ] && [ ! -e /dev/dri/card1 ]; then
     exit 1
 fi
 
+# A card node is not a screen. Every card needs a *connected* connector, and on a
+# hybrid-graphics laptop the one with a driver often has none: the panel is wired to
+# the discrete GPU, the integrated one gets /dev/dri/card0 with every connector
+# reading "disconnected", and cog's drm platform then walks a list that is empty and
+# dereferences NULL. Measured on an HP with Raptor Lake graphics beside an RTX 5000
+# Ada: `segfault at 0 ... error 4 in libcogplatform-drm.so`, three times, 175 ms after
+# start, with /dev/dri holding only card0.
+#
+# Checked here so that case says what it is, rather than arriving as a signal with no
+# message at all -- which is what the text fallback then had to explain without any
+# information to explain it with.
+connected=""
+for status in /sys/class/drm/card*-*/status; do
+    [ -r "$status" ] || continue
+    if [ "$(cat "$status" 2> /dev/null)" = "connected" ]; then
+        connected="${status%/status}"
+        break
+    fi
+done
+if [ -z "$connected" ]; then
+    echo "oubliette-kiosk: a DRM device exists but no connector on it is connected," >&2
+    echo "so there is no screen to draw on. On a laptop with switchable graphics this" >&2
+    echo "usually means the panel is wired to the other GPU; look for a BIOS setting" >&2
+    echo "naming hybrid, switchable or discrete graphics." >&2
+    for status in /sys/class/drm/card*-*/status; do
+        [ -r "$status" ] && echo "  $status: $(cat "$status" 2> /dev/null)" >&2
+    done
+    exit 1
+fi
+
 # WebKit's accelerated compositing wants a GL context per layer, which llvmpipe makes
 # slow and some drivers refuse outright. The installer is text, forms and a log, so
 # nothing is lost by turning it off and it starts reliably everywhere.
@@ -46,4 +76,45 @@ export XDG_CACHE_HOME=/run/oubliette-kiosk/cache
 export XDG_RUNTIME_DIR=/run/oubliette-kiosk
 mkdir -p "$XDG_CACHE_HOME"
 
-exec cog --platform=drm "$URL"
+# Hardware rendering first, software second, rather than one attempt and a signal.
+#
+# `exec cog` meant that anything cog did to itself -- including the NULL dereference
+# above -- reached the journal as nothing but systemd's "code=killed, signal=SEGV",
+# and the text fallback then told the reader the reason was in the journal when the
+# journal had no reason in it. Running it as a child instead lets this say what
+# happened, and lets a failure be retried with llvmpipe, which is in the image for
+# exactly the machines whose GPU driver cannot do it.
+try_cog() {
+    cog --platform=drm "$URL"
+}
+
+# `|| status=$?` rather than `try_cog; status=$?`, because this script runs under
+# `set -e`, where a bare failing command ends the script before the next line -- which
+# would skip the retry and reproduce the very thing being fixed. Caught by testing the
+# retry against a cog stub that kills itself with SIGSEGV.
+status=0
+try_cog || status=$?
+[ "$status" = 0 ] && exit 0
+
+if [ "$status" -gt 128 ]; then
+    echo "oubliette-kiosk: cog was killed by signal $((status - 128)) on the hardware \
+renderer; retrying with software rendering" >&2
+else
+    echo "oubliette-kiosk: cog exited $status on the hardware renderer; retrying with \
+software rendering" >&2
+fi
+
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+status=0
+try_cog || status=$?
+[ "$status" = 0 ] && exit 0
+
+if [ "$status" -gt 128 ]; then
+    echo "oubliette-kiosk: cog was killed by signal $((status - 128)) with software \
+rendering too. The last segfault address and library are in dmesg:" >&2
+    echo "    dmesg | grep -i segfault | tail -3" >&2
+else
+    echo "oubliette-kiosk: cog exited $status with software rendering too" >&2
+fi
+exit "$status"
