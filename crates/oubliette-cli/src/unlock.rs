@@ -51,6 +51,15 @@ pub enum UnlockError {
     /// real passphrase afterwards.
     #[error("no volume opened with that passphrase")]
     NoMatch,
+    /// The manifest's slot count does not describe a readable size.
+    #[error(
+        "the manifest asks for {slots} vault slots, which is not a readable size. The \
+         manifest on this stick is wrong."
+    )]
+    UnreadableVaultSize {
+        /// What the manifest claimed.
+        slots: usize,
+    },
     /// The manifest was unreadable.
     #[error("manifest: {0}")]
     Manifest(#[from] oubliette_manifest::ManifestError),
@@ -117,7 +126,18 @@ pub fn read_vault(
     persistence_device: &Path,
     manifest: &PublicManifest,
 ) -> Result<Vec<u8>, UnlockError> {
-    let bytes = manifest.vault_slots * oubliette_vault::SLOT_SIZE;
+    // Checked, like the helper's copy of this multiply and `create_vault`'s. The count
+    // comes from the stick's own manifest, so a wrapped product reads a buffer smaller
+    // than the slot count it was derived from -- and `slot_count` then derives the
+    // authoritative count from that buffer's length, so the two silently disagree.
+    // This is the last of the three instances; the other two were already checked and
+    // this one was not.
+    let bytes = manifest
+        .vault_slots
+        .checked_mul(oubliette_vault::SLOT_SIZE)
+        .ok_or(UnlockError::UnreadableVaultSize {
+            slots: manifest.vault_slots,
+        })?;
     Ok(crate::device::read_at(persistence_device, 0, bytes)?)
 }
 
@@ -261,6 +281,41 @@ pub fn unlock<R: Runner>(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slot_count_that_is_not_a_readable_size_is_refused_by_name() {
+        // The last of three copies of `slots * SLOT_SIZE`; the other two were already
+        // checked. A wrapped product reads a buffer smaller than the slot count it came
+        // from, and `slot_count` then takes that buffer's length as authoritative, so
+        // the two disagree silently -- in the helper that means a duress scrub covering
+        // fewer slots than the vault has.
+        let mut m = PublicManifest {
+            format_version: 1,
+            name: "absurd".into(),
+            layout: oubliette_manifest::LayoutSpec::for_device(64 * 1024 * 1024 * 1024),
+            // Enough that multiplying by the 2 MiB slot size cannot be represented.
+            vault_slots: usize::MAX / 2,
+            kdf: oubliette_manifest::KdfSpec::default(),
+            vault_salt: "0".repeat(64),
+            isos: vec![],
+        };
+        let missing = std::path::Path::new("/nonexistent/oubliette-persistence");
+        let err = read_vault(missing, &m).expect_err("that size cannot be read");
+        assert!(
+            matches!(err, UnlockError::UnreadableVaultSize { .. }),
+            "refused for the wrong reason: {err:?}"
+        );
+        assert!(err.to_string().contains("not a readable size"), "{err}");
+
+        // A sane count gets past the multiply and fails on the device instead, which
+        // is the right place for it to fail.
+        m.vault_slots = 8;
+        let err = read_vault(missing, &m).expect_err("there is no such device");
+        assert!(
+            !matches!(err, UnlockError::UnreadableVaultSize { .. }),
+            "8 slots is a readable size: {err:?}"
+        );
+    }
     use oubliette_sys::DryRun;
     use oubliette_vault::DataExtent;
 

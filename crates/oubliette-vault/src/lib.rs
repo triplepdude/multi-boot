@@ -1041,6 +1041,29 @@ pub fn wipe(buf: &mut [u8]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_cipher_wipes_its_own_key_when_it_is_dropped() {
+        // chacha20's `impl Drop for ChaChaCore`, which zeroes the state array holding
+        // the cipher key -- for XChaCha20 the HChaCha20-derived per-slot subkey -- is
+        // `#[cfg(feature = "zeroize")]`, and that is not a default feature. It was off,
+        // so the one thing `apply_keystream` must not leave behind was the one thing it
+        // left behind: every buffer this crate owns is `Zeroizing`, and then each
+        // cipher instance was dropped with the subkey still in it. One failed unlock
+        // probes every slot, so that is one leaked subkey per slot -- and the nonces
+        // are stored in the clear at the head of every slot on disk, so subkey plus
+        // nonce regenerates the keystream and reveals how many slots are real and what
+        // role each holds.
+        //
+        // The feature is what this asserts, by its only visible consequence: with the
+        // `Drop` compiled in the type needs dropping, and without it the type is plain
+        // arrays and does not.
+        assert!(
+            std::mem::needs_drop::<XChaCha20>(),
+            "chacha20's zeroize feature is off, so the cipher is leaving its key in \
+             freed memory"
+        );
+    }
+
     /// Keying for the cheap test parameters.
     fn keying(salt: &[u8]) -> Keying<'_> {
         Keying::new(salt, fast_kdf()).expect("valid salt")

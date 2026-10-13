@@ -10,7 +10,19 @@ authors.workspace = true
 
 [dependencies]
 argon2 = { workspace = true }
-chacha20 = { version = "0.9", default-features = false }
+# `zeroize` is not a default feature, and without it the one thing `apply_keystream`
+# must not leave behind is the one thing it leaves behind: chacha20's
+# `impl Drop for ChaChaCore`, which zeroes the state array holding the cipher key --
+# for XChaCha20 the HChaCha20-derived per-slot subkey -- is `#[cfg(feature =
+# "zeroize")]`, as is `ZeroizeOnDrop` for the buffered partial keystream block. Every
+# buffer this crate owns is already `Zeroizing`; these were the copies the cipher makes
+# internally. One failed unlock probes every slot, so it constructed and dropped one
+# cipher per slot and left each subkey in freed memory -- and the nonces are stored in
+# the clear at the head of every slot on disk, so subkey plus nonce regenerates the
+# keystream and reveals how many slots are real and what role each holds, which is the
+# count-deniability this crate exists to provide. The workspace already does this for
+# ed25519-dalek.
+chacha20 = { version = "0.9", default-features = false, features = ["zeroize"] }
 hkdf = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
