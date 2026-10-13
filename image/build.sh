@@ -126,6 +126,37 @@ overlay_files() {
 # built.
 MUSL_TARGET=x86_64-unknown-linux-musl
 
+# The modules the image's own GRUB binary is built from.
+#
+# A separate list from `Sys::grub_modules()` in oubliette-sys, and legitimately so:
+# that one builds the GRUB that goes onto a provisioned stick, which loopback-mounts
+# ISO images, and this one builds the GRUB that boots this installer image off its own
+# squashfs. They need different things. What they share is that a name in either list
+# which the host's grub-efi-amd64-bin does not carry is a build that dies at
+# grub-mkimage, so both are checked -- that one by `boot::check_grub_modules`, this one
+# in the preflight below.
+GRUB_MODULES=(
+    part_gpt part_msdos fat iso9660
+    normal linux linux16 chain configfile
+    search search_fs_uuid search_fs_file search_label test echo
+    all_video video video_fb gfxterm gfxmenu gzio efi_gop
+    loadenv minicmd reboot halt ls cat help boot
+)
+
+# Modules that newer GRUB has removed, included when the host still has them.
+#
+# `efi_uga` is the UGA draw protocol, the fallback for UEFI firmware predating GOP.
+# GRUB 2.14 dropped it: checked by listing the modules in both packages, where
+# Debian trixie's grub-efi-amd64-bin 2.12-9+deb13u2 ships 269 modules including
+# efi_uga, and sid's 2.14-4 ships 293 without it -- and of everything this script asks
+# for, that is the only name 2.14 no longer has.
+#
+# Optional rather than removed, because it costs nothing on a host that has it and
+# only matters on firmware old enough to lack GOP. `efi_gop` above is the modern path
+# and `all_video` pulls in whatever video drivers the host's GRUB actually ships, so
+# nothing is lost where it is absent.
+GRUB_MODULES_OPTIONAL=(efi_uga)
+
 [ "$(id -u)" = 0 ] || die "this needs root: mmdebstrap installs packages into a chroot."
 
 missing=()
@@ -139,6 +170,54 @@ On Debian or Ubuntu:
 
 [ -d /usr/lib/grub/x86_64-efi ] || die "no GRUB x86_64-efi modules.
   apt-get install grub-efi-amd64-bin"
+
+# Every module this script will ask grub-mkimage for, before the slow part.
+#
+# The directory check above is not enough: it passed, mmdebstrap spent three minutes
+# bootstrapping, the root filesystem was compressed, and only then did the build die
+# with
+#
+#     grub-mkimage: error: cannot open `.../efi_uga.mod': No such file or directory.
+#
+# on a host whose GRUB is 2.14, which no longer ships that module.
+GRUB_MODULE_DIR=/usr/lib/grub/x86_64-efi
+grub_missing=()
+for m in "${GRUB_MODULES[@]}"; do
+    [ -f "$GRUB_MODULE_DIR/$m.mod" ] || grub_missing+=("$m")
+done
+if [ ${#grub_missing[@]} -ne 0 ]; then
+    die "this host's GRUB does not have: ${grub_missing[*]}
+Those are in $GRUB_MODULE_DIR on a machine with grub-efi-amd64-bin installed. If they
+are genuinely gone from a newer GRUB, move them to GRUB_MODULES_OPTIONAL in this
+script -- but check first that the image still boots without them."
+fi
+
+# The optional ones, kept only if they are there.
+GRUB_MODULES_FINAL=("${GRUB_MODULES[@]}")
+grub_dropped=()
+for m in "${GRUB_MODULES_OPTIONAL[@]}"; do
+    if [ -f "$GRUB_MODULE_DIR/$m.mod" ]; then
+        GRUB_MODULES_FINAL+=("$m")
+    else
+        grub_dropped+=("$m")
+    fi
+done
+[ ${#grub_dropped[@]} -eq 0 ] ||
+    warn "this host's GRUB has no ${grub_dropped[*]}, so the image is built without \
+it. That is expected on GRUB 2.14 and later, and only affects UEFI firmware too old \
+to support GOP."
+
+# And that grub-mkimage actually links that list, which existence cannot establish.
+# Thirteen milliseconds, against the minutes the bootstrap takes.
+grub_probe=$(mktemp -d)
+if ! grub-mkimage -O x86_64-efi -p /EFI/BOOT -o "$grub_probe/probe.efi" \
+        "${GRUB_MODULES_FINAL[@]}" 2> "$grub_probe/err"; then
+    probe_err=$(cat "$grub_probe/err")
+    rm -rf "$grub_probe"
+    die "grub-mkimage cannot build from this host's modules:
+$probe_err"
+fi
+rm -rf "$grub_probe"
 
 # The musl target, proved by compiling for it rather than by asking rustup.
 #
@@ -804,14 +883,13 @@ EOF
 say "building BOOTX64.EFI from GRUB's modules"
 # Compiled here from the modules in grub-efi-amd64-bin rather than copied from
 # anywhere prebuilt, which is the same rule the provisioning path follows.
+# The list the preflight checked and proved grub-mkimage can link, so a module this
+# host does not have has already been reported by name rather than arriving here.
 grub-mkimage \
     -O x86_64-efi \
     -p /EFI/BOOT \
     -o "$STAGE/EFI/BOOT/BOOTX64.EFI" \
-    part_gpt part_msdos fat iso9660 normal linux linux16 chain configfile \
-    search search_fs_uuid search_fs_file search_label test echo \
-    all_video video video_fb gfxterm gfxmenu gzio efi_gop efi_uga \
-    loadenv minicmd reboot halt ls cat help boot
+    "${GRUB_MODULES_FINAL[@]}"
 
 # ------------------------------------------------- normalizing the staging dates
 
