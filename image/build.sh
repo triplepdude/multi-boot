@@ -278,8 +278,45 @@ Supply one yourself instead:
 
     OUBLIETTE_KEYRING="$keydir/trixie.gpg"
     rm -f "$OUBLIETTE_KEYRING"
-    cat "$keydir"/*.asc | gpg --no-default-keyring --keyring "$OUBLIETTE_KEYRING" \
-        --quiet --import 2>/dev/null
+
+    # Dearmored, not imported into a keyring.
+    #
+    # `gpg --keyring FILE --import` is the obvious way to write this and it produces
+    # the wrong thing: modern GnuPG (2.4.4 here) creates a GnuPG *keybox* database,
+    # and apt refuses one --
+    #
+    #     W: The key(s) in the keyring .../keys/trixie.gpg are ignored as the file has
+    #        an unsupported filetype.
+    #
+    # after which it falls back to the host's keyring, finds no Debian keys there and
+    # stops with NO_PUBKEY for every signature. On an Ubuntu host building trixie that
+    # is the whole point of this function, so the build died exactly where this code
+    # exists to prevent.
+    #
+    # It took a newer apt to show it: apt 2.8 accepts a keybox with only a deprecation
+    # warning, and the apt in trixie and later does not. Dearmoring produces the
+    # legacy binary keyring that every version accepts, and that apt's own
+    # documentation prescribes.
+    if ! cat "$keydir"/*.asc | gpg --dearmor > "$OUBLIETTE_KEYRING" 2> "$keydir/dearmor.err"; then
+        die "could not dearmor the fetched keys: $(cat "$keydir/dearmor.err")"
+    fi
+    [ -s "$OUBLIETTE_KEYRING" ] || die "dearmoring the fetched keys produced nothing"
+
+    # Checked against what apt will accept, not against what gpgv will accept.
+    #
+    # This is why the bug survived: the verification below uses gpgv, which reads a
+    # keybox happily and reported three good signatures on the archive's own InRelease.
+    # The self-check passed and the consumer rejected the file. A keybox carries "KBXf"
+    # at offset 8, which is the one thing apt looks at and gpgv does not.
+    printf 'KBXf' > "$keydir/.keybox-magic"
+    if head -c 12 "$OUBLIETTE_KEYRING" | tail -c 4 |
+        cmp -s - "$keydir/.keybox-magic"; then
+        die "the keyring came out as a GnuPG keybox, which apt will not read.
+This should not happen now that it is written with --dearmor; if it does, the gpg on
+this host is doing something unexpected and the build would otherwise fail later with
+NO_PUBKEY."
+    fi
+    rm -f "$keydir/.keybox-magic"
 
     # Every fingerprint that arrived.
     local got
