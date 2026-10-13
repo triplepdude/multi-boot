@@ -79,8 +79,16 @@ and needs no installation:
    it is the safe choice here — it will not offer you your system disk.
 3. **Select** the `.iso`.
 4. If Rufus offers an **Image option** menu, set it to **DD Image** rather than
-   *ISO Image*. This image already carries its own partition table and bootloader;
-   ISO mode would rebuild both and replace them with Rufus's.
+   *ISO Image*: that writes the image byte for byte, which is what the tests here
+   exercise.
+
+   Recent Rufus versions may not offer that menu for this image at all — it appears
+   only for images Rufus classifies as writable both ways, and this one is a hybrid
+   with no GPT, which it reads as a plain ISO. **Leave the defaults and press Start.**
+   ISO mode extracts the files onto a FAT32 partition it creates, and that works here:
+   the extracted tree keeps `/EFI/BOOT/BOOTX64.EFI`, `grub.cfg` and `/live` together on
+   one partition, which is all the boot menu's relative paths need. Confirmed twice —
+   under UEFI firmware against a stick built that way, and on real hardware.
 5. Press **Start** and accept the warning that the drive will be erased.
 
 [balenaEtcher](https://etcher.balena.io/) is the other tool people reach for, and at
