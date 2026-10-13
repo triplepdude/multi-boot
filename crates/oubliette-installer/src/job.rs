@@ -181,11 +181,16 @@ fn check_scratch_space(
         .iter()
         .try_fold(0u64, |total, d| total.checked_add(d.bytes))
         .and_then(|total| total.checked_add(MARGIN))
-        .ok_or_else(|| "the selected images add up to more bytes than can be counted".to_string())?;
+        .ok_or_else(|| {
+            "the selected images add up to more bytes than can be counted".to_string()
+        })?;
 
-    let free = sys
-        .free_bytes(scratch)
-        .map_err(|e| format!("could not check the free space on {}: {e}", scratch.display()))?;
+    let free = sys.free_bytes(scratch).map_err(|e| {
+        format!(
+            "could not check the free space on {}: {e}",
+            scratch.display()
+        )
+    })?;
     if free >= needed {
         return Ok(());
     }
@@ -208,12 +213,7 @@ fn check_scratch_space(
 /// digest-mismatch branch in the caller already deletes for exactly this reason: "a
 /// half-trusted image with a correct name is exactly the thing that gets used later by
 /// mistake". The path that produces such a file follows the same policy.
-fn fetch_image(
-    sys: &mut Sys<Live>,
-    url: &str,
-    dest: &Path,
-    name: &str,
-) -> Result<(), String> {
+fn fetch_image(sys: &mut Sys<Live>, url: &str, dest: &Path, name: &str) -> Result<(), String> {
     match sys.fetch(url, dest) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -252,7 +252,10 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 /// assembled on it, or a different disk can be plugged in and take the kernel name the
 /// one that left has given up. A check that decides whether a disk may be erased
 /// belongs next to the erasure.
-fn check_target(device: &str, confirmed: Option<&crate::disks::Disk>) -> Result<crate::disks::Disk, String> {
+fn check_target(
+    device: &str,
+    confirmed: Option<&crate::disks::Disk>,
+) -> Result<crate::disks::Disk, String> {
     let disks = crate::disks::current();
     let target = disks
         .iter()
@@ -836,7 +839,10 @@ mod tests {
         };
         assert!(why.contains("staging space"), "{why}");
         assert!(why.contains("Nothing was written to the disk."), "{why}");
-        assert!(why.contains(&std::env::temp_dir().display().to_string()), "{why}");
+        assert!(
+            why.contains(&std::env::temp_dir().display().to_string()),
+            "{why}"
+        );
     }
 
     #[test]

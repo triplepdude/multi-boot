@@ -43,7 +43,18 @@ pub enum Secret {
     /// Nothing secret is involved.
     None,
     /// Bytes to write to the child's stdin.
-    Stdin(Vec<u8>),
+    ///
+    /// `Zeroizing`, because this is a copy of material the caller is keeping in a
+    /// `Zeroizing` of its own and it used to escape that protection entirely. Every
+    /// hand-off to a command makes one -- `luksFormat` and `open` are two per
+    /// container on the live path -- and a plain `Vec` is freed by the allocator with
+    /// the passphrase still in it. Worse under `DryRun`, which records the whole
+    /// `Invocation` and holds it for the life of the runner, so a `--dry-run`
+    /// provisioning kept a plaintext copy of every container passphrase in the heap
+    /// until the process exited. For a tool whose threat model includes someone
+    /// imaging the machine that provisioned the stick -- `scratch.rs` says so in as
+    /// many words -- that is the exposure the rest of this code is written to avoid.
+    Stdin(zeroize::Zeroizing<Vec<u8>>),
 }
 
 impl std::fmt::Debug for Secret {
@@ -97,8 +108,11 @@ impl Invocation {
     }
 
     /// Attach a passphrase, delivered on stdin.
+    ///
+    /// The copy is wrapped so it is scrubbed when this `Invocation` is dropped, which
+    /// for a recording runner is not until the runner is.
     pub fn with_stdin_secret(mut self, bytes: impl Into<Vec<u8>>) -> Self {
-        self.secret = Secret::Stdin(bytes.into());
+        self.secret = Secret::Stdin(zeroize::Zeroizing::new(bytes.into()));
         self
     }
 
@@ -1074,6 +1088,35 @@ mod tests {
     }
 
     #[test]
+    fn the_stdin_copy_of_a_passphrase_is_scrubbed_when_it_is_dropped() {
+        // Every hand-off to a command copies the passphrase out of the `Zeroizing`
+        // the caller keeps it in, and that copy was a plain `Vec` -- freed by the
+        // allocator with the passphrase still in it. `DryRun` made it worse by
+        // recording the whole `Invocation` and holding it until the runner was
+        // dropped, so a `--dry-run` provisioning kept one plaintext copy of every
+        // container passphrase in the heap for the life of the process.
+        let inv = Invocation::new("cryptsetup", "format").with_stdin_secret(b"a real one".to_vec());
+        // The wrapper, not the bytes: observing the scrub after the drop would mean
+        // reading memory the allocator has taken back. What this pins is that the copy
+        // is held in something that scrubs, rather than in a bare `Vec`.
+        let mut copy = match &inv.secret {
+            Secret::Stdin(bytes) => bytes.clone(),
+            Secret::None => zeroize::Zeroizing::new(Vec::new()),
+        };
+        assert_eq!(copy.as_slice(), b"a real one", "the secret did not attach");
+        zeroize::Zeroize::zeroize(&mut *copy);
+        assert!(copy.iter().all(|b| *b == 0));
+
+        // And it is still never rendered, in a redacted line or in Debug.
+        assert_eq!(
+            inv.redacted(),
+            "cryptsetup  # passphrase on stdin",
+            "the passphrase must not appear in a loggable line"
+        );
+        assert!(!format!("{inv:?}").contains("a real one"), "{inv:?}");
+    }
+
+    #[test]
     fn a_passphrase_never_reaches_argv() {
         // The property that matters: /proc/<pid>/cmdline must not contain the secret.
         let mut sys = dry();
@@ -1142,7 +1185,7 @@ mod tests {
     #[test]
     fn secret_debug_never_prints_bytes() {
         // Debug output ends up in panic messages and test failures.
-        let s = Secret::Stdin(b"hunter2".to_vec());
+        let s = Secret::Stdin(zeroize::Zeroizing::new(b"hunter2".to_vec()));
         let shown = format!("{s:?}");
         assert!(
             !shown.contains("hunter2"),

@@ -111,7 +111,16 @@ pub fn add(recipe: &mut Recipe, found: Cataloged, force: bool) -> Result<(), Cat
     if recipe.isos.iter().any(|e| e.path == found.entry.path) {
         return Err(CatalogError::Duplicate(found.entry.path));
     }
-    if found.entry.recipe == oubliette_manifest::BootRecipe::Unknown && !force {
+    // An image that ships its own usable `loopback.cfg` is not unrecognized in the
+    // sense this refusal is about: the probe read that file and confirmed the menu can
+    // hand control to it, which is a boot recipe, just the image's own rather than
+    // one of ours. Requiring --force for it meant such an image could not be installed
+    // at all -- the same defect the menu had from the other end, where it produced a
+    // dead `[unrecognized]` entry for exactly this shape.
+    if found.entry.recipe == oubliette_manifest::BootRecipe::Unknown
+        && !found.entry.has_loopback_cfg
+        && !force
+    {
         return Err(CatalogError::UnknownRecipe(found.entry.path));
     }
     recipe.isos.push(found.entry);

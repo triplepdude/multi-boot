@@ -138,6 +138,53 @@ def duress_entries_say_what_they_open() -> list[str]:
     return problems
 
 
+def initramfs_hooks_get_the_files_they_source() -> list[str]:
+    """Every `/usr/lib/oubliette/` file a boot hook sources must be installed with it.
+
+    The dracut module installed the pre-mount hook, the helper and boot.conf -- and not
+    `prompt.sh`, the file the hook sources to ask for a passphrase. Nothing in the
+    repository builds that module, so no test could catch it: the hook tests
+    `[ -r /usr/lib/oubliette/prompt.sh ]`, finds nothing, prints "prompt.sh is missing;
+    persistence not unlocked" and returns 0. dmsquash-live-root then falls back to a RAM
+    overlay, and the session saves nothing with no passphrase ever asked for -- silent
+    loss of persistence from an initramfs where everything else was present.
+
+    The invariant is mechanical and cheap, which is the only reason this is here rather
+    than left to a reader: a hook that sources a path under /usr/lib/oubliette needs
+    whatever installs that hook to install that path too.
+    """
+    module = REPO / "boot/initramfs/dracut-module-setup.sh"
+    if not module.is_file():
+        return [f"{module}: missing, so nothing checks what the hooks are given"]
+    # Only the paths an `inst*` directive actually names, and only on lines that are
+    # not comments. Scanning the whole file for the path would let a comment mentioning
+    # it satisfy the check -- which the comment explaining this very fix does.
+    installed: set[str] = set()
+    for line in module.read_text("utf-8").splitlines():
+        if not re.match(r"\s*inst(_simple|_multiple|_hook)?\s", line):
+            continue
+        installed.update(re.findall(r"(/usr/lib/oubliette/[\w.\-/]+)", line))
+
+    problems: list[str] = []
+    for name in ("oubliette-pre-mount.sh", "casper-premount.sh"):
+        hook = REPO / "boot/initramfs" / name
+        if not hook.is_file():
+            continue
+        for sourced in sorted(
+            set(re.findall(r"^\s*\.\s+(/usr/lib/oubliette/[\w.\-/]+)", hook.read_text("utf-8"), re.M))
+        ):
+            # The casper hook is delivered by the ESP cpio archive, which ships
+            # prompt.sh; the dracut module is the one that has to be told. Both are
+            # checked against the module because it is the only installer in the tree
+            # that can be read, and the two hooks source the same file.
+            if sourced not in installed:
+                problems.append(
+                    f"boot/initramfs/{name} sources {sourced}, which "
+                    f"dracut-module-setup.sh does not install"
+                )
+    return problems
+
+
 def main() -> int:
     third, total = lock_counts()
     systems = catalog_count()
@@ -152,6 +199,7 @@ def main() -> int:
             problems.append(f"{name}: {remedy}")
 
     problems.extend(duress_entries_say_what_they_open())
+    problems.extend(initramfs_hooks_get_the_files_they_source())
 
     print(f"Cargo.lock: {third} third-party crates, {total} entries")
     print(f"{CATALOG}: {systems} operating systems")
@@ -166,6 +214,7 @@ def main() -> int:
         return 1
     print(f"checked {len(claims(third, total, systems))} counted claims")
     print("checked every duress container example")
+    print("checked that every boot hook is installed with the files it sources")
     print("the documentation agrees with the repository")
     return 0
 

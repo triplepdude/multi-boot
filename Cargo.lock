@@ -481,6 +481,7 @@ dependencies = [
  "oubliette-layout",
  "oubliette-vault",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]

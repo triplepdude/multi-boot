@@ -200,8 +200,23 @@ pub struct Options<'a> {
     /// a progress bar for the operations slow enough to need one. See
     /// [`parse_progress`], which is the only place that format is defined.
     pub progress: &'a mut dyn FnMut(&str),
-    /// Skip the random fill. Dishonest unless the caller explains itself; see
-    /// [`Options::fill_persistence`].
+    /// Overwrite the whole persistence partition with CSPRNG output before anything
+    /// is written into it.
+    ///
+    /// `true` performs the fill, `false` skips it. The documentation here said "Skip
+    /// the random fill" -- the opposite of what the code does with it -- and pointed
+    /// at this same field for the explanation, so a reader following the reference
+    /// arrived back at the inverted sentence. The `--no-random-fill` flag it was
+    /// copied from is the one that means skip.
+    ///
+    /// Skipping is dishonest unless the caller says so, because the fill is what makes
+    /// the vault's count-deniability mean anything: a LUKS2 container's data area is
+    /// already indistinguishable from random, but unallocated space is not, so an
+    /// unfilled partition shows where the written containers end and the number of
+    /// real ones can be read off the disk whatever the vault claims. The crate-level
+    /// documentation in `oubliette-layout` has the full reasoning and the cost.
+    ///
+    /// The tests skip it to stay fast; a user who skips it has been told what it buys.
     pub fill_persistence: bool,
     /// The statically linked `oubliette-unlock`, for the initramfs archive.
     ///
@@ -1085,6 +1100,74 @@ impl Drop for FurnishMapping {
     }
 }
 
+/// A mount of a furnished container, released even if the thread unwinds.
+///
+/// [`furnish_container`] documents the mount as torn down "on every path that reached
+/// them, including a panic". [`FurnishMapping`] made that true of the mapping; the
+/// unmount was a plain call, which an unwind between the mount and it skips by
+/// construction -- an explicit call is not panic-safe, whatever the sentence asserted.
+///
+/// And it does not stop at a leaked mount. `FurnishMapping::drop` then runs
+/// `luks_close` against a filesystem that is still mounted, which fails, so it prints
+/// a `cryptsetup close` line that cannot succeed until someone unmounts; and the
+/// `loop_detach` further up is never reached either. One unwind left a mount, an open
+/// mapping and an attached loop device over a byte range of the stick, with a warning
+/// naming only the middle one.
+///
+/// Modeled on `FurnishMapping` down to the detail of not holding `sys`: the drop makes
+/// its own live one, so the guard costs nothing at the call site.
+struct FurnishMount {
+    mountpoint: PathBuf,
+    /// False under a dry runner, where nothing was really mounted.
+    live: bool,
+    unmounted: bool,
+}
+
+impl FurnishMount {
+    /// Mount `mapper` at `mountpoint`.
+    fn mount<R: Runner>(
+        sys: &mut Sys<R>,
+        mapper: &Path,
+        mountpoint: PathBuf,
+    ) -> Result<Self, ProvisionError> {
+        let live = sys.runner().is_live();
+        sys.mount(mapper, &mountpoint, "ext4")?;
+        Ok(Self {
+            mountpoint,
+            live,
+            unmounted: false,
+        })
+    }
+
+    /// Unmount now, reporting failure, rather than swallowing it at drop.
+    fn unmount<R: Runner>(mut self, sys: &mut Sys<R>) -> Result<(), ProvisionError> {
+        sys.unmount(&self.mountpoint)?;
+        // Only after it succeeded, so an unmount that fails because something is still
+        // holding the filesystem still gets the drop handler's warning.
+        self.unmounted = true;
+        Ok(())
+    }
+}
+
+impl Drop for FurnishMount {
+    fn drop(&mut self) {
+        if self.unmounted || !self.live {
+            return;
+        }
+        // Best effort, and never a panic, for the same reason as above.
+        let mut sys = Sys::new(oubliette_sys::Live);
+        if let Err(e) = sys.unmount(&self.mountpoint) {
+            eprintln!(
+                "warning: could not unmount {}: {e}\n  \
+                 Run `umount {}` before provisioning again. Until it is unmounted the \
+                 temporary mapping over it cannot be closed either.",
+                self.mountpoint.display(),
+                self.mountpoint.display()
+            );
+        }
+    }
+}
+
 /// A mapper name no other container, run, or process is using.
 ///
 /// The name is machine-global, so a fixed one collides three ways: with a mapping left
@@ -1150,8 +1233,10 @@ fn furnish_mapper_name(container: &str) -> String {
 ///
 /// The mount is released first and the mapping second -- that order and not the other,
 /// because closing a mapping whose filesystem is still mounted fails. Both are torn
-/// down on every path that reached them, including a panic, via [`FurnishMapping`] and
-/// the explicit unmount below.
+/// down on every path that reached them, including a panic, via [`FurnishMount`] and
+/// [`FurnishMapping`]. The mount's half of that was an explicit call until recently,
+/// which this sentence already claimed was panic-safe and which is not: see
+/// [`FurnishMount`] for what an unwind between the mount and the unmount left behind.
 fn furnish_container<R: Runner>(
     sys: &mut Sys<R>,
     container: &str,
@@ -1211,14 +1296,14 @@ fn furnish_open_container<R: Runner>(
     // mount and the unmount out of it under-reported the plan by two commands of five
     // -- and it meant no unit test could notice the unmount going missing, because
     // there was nothing in the recorded list to assert about.
-    sys.mount(mapper, &mountpoint, "ext4")?;
+    let mount = FurnishMount::mount(sys, mapper, mountpoint.clone())?;
 
     let populated = if sys.runner().is_live() {
         populate_container(&mountpoint)
     } else {
         Ok(())
     };
-    let unmounted = sys.unmount(&mountpoint);
+    let unmounted = mount.unmount(sys);
     if sys.runner().is_live() {
         let _ = std::fs::remove_dir(&mountpoint);
     }

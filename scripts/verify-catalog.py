@@ -3,9 +3,13 @@
 
 The shipped catalog makes one claim that nothing in the repository can check: that
 every `sha256` was copied from a checksum file its publisher publishes, and every
-`bytes` from the server's own `Content-Length`. Transcribing 38 digests by hand is
-exactly the task where a swapped pair of characters survives review, and the symptom
+`bytes` from the server's own `Content-Length`. Transcribing dozens of digests by hand
+is exactly the task where a swapped pair of characters survives review, and the symptom
 would be a download that is rejected for no visible reason on someone else's machine.
+
+Phrased without a number deliberately: it said 38, the catalog has grown past 72, and a
+count stated in prose beside data that changes is a claim that goes stale between
+refreshes. The run below prints the real figure every time.
 
 So this fetches each publisher's checksum file, finds the entry's filename in it, and
 compares. It does not change the catalog: a disagreement is either a transcription

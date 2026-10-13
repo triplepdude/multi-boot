@@ -903,10 +903,7 @@ mod tests {
     fn a_stalled_read_is_a_timeout_not_a_malformed_request() {
         // The two deserve different answers: one client gave up, the other sent
         // nonsense. `WouldBlock` is what an expired `set_read_timeout` gives on Unix.
-        for kind in [
-            std::io::ErrorKind::WouldBlock,
-            std::io::ErrorKind::TimedOut,
-        ] {
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::TimedOut] {
             let e = ReadError::from(std::io::Error::new(kind, "slow"));
             assert!(matches!(e, ReadError::TimedOut), "{kind:?} became {e:?}");
         }

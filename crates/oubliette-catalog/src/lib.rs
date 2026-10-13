@@ -89,9 +89,20 @@ pub fn host_is_excluded(url: &str) -> Option<&'static str> {
         .next()?
         .trim_end_matches('.')
         .to_ascii_lowercase();
+    // One rule for both spellings of an entry. The dotted entries (`.ir`, `.cn`) carry
+    // their own label boundary; the bare ones (`deepin.com`) did not, and `ends_with`
+    // alone has none -- so `notdeepin.com` and `my-deepin.com` were refused as
+    // deepin.com hosts. The consequence is the false positive this function's own test
+    // says matters in its own right: an entry served from an unrelated domain that
+    // merely ends in those characters fails the shipped-catalog check with "is served
+    // from deepin.com", sending whoever added it to look for a jurisdiction problem
+    // that does not exist.
     EXCLUDED_HOSTS
         .iter()
-        .find(|bad| host == bad.trim_start_matches('.') || host.ends_with(**bad))
+        .find(|bad| {
+            let domain = bad.trim_start_matches('.');
+            host == domain || host.ends_with(&format!(".{domain}"))
+        })
         .copied()
 }
 
@@ -135,11 +146,19 @@ pub enum DigestStrength {
     Weaker,
     /// At least as strong as a publisher-published SHA-256.
     ///
-    /// Tails is the case this exists for: it publishes no checksum file, but it signs
-    /// each image with an OpenPGP key it has used since 2015 and documents. A
-    /// signature over the image by the publisher's long-lived key is better evidence
-    /// than an unsigned list of digests served from the same host as the image, so
-    /// marking it as a caution would be actively misleading.
+    /// For a publisher that signs its images instead of publishing a digest for them:
+    /// a signature over the image by the publisher's own long-lived key is better
+    /// evidence than an unsigned list of digests served from the same host as the
+    /// image, so marking such an entry as a caution would be actively misleading.
+    ///
+    /// Nothing in the shipped catalog claims this today, and the entry that looked
+    /// like it would is the near miss worth recording. Tails appeared to publish no
+    /// checksum file, and this variant's documentation used to name it as the case
+    /// the variant exists for -- then it turned out to serve its digest in its
+    /// update-channel JSON, which `scripts/verify-catalog.py` reads, so the Tails
+    /// entry is an ordinary one with a `checksum_url` and no strength claim at all.
+    /// The installer's own test comment has recorded that since; this did not, which
+    /// left the public API documenting as settled fact something the data contradicts.
     Equivalent,
 }
 
@@ -400,7 +419,12 @@ pub struct InstallPlan {
     pub container_for: Vec<(String, Option<String>)>,
     /// Bytes the images will occupy on the payload partition.
     pub image_bytes: u64,
-    /// Bytes the containers and vault will occupy.
+    /// Bytes the containers will occupy.
+    ///
+    /// The containers only. The vault sits in front of them in the same partition and
+    /// is not part of this; [`InstallPlan::required_bytes`] adds it. The doc here used
+    /// to say "containers and vault", which is what led to the vault being left out of
+    /// the one figure that decides whether a device is big enough.
     pub persistence_bytes: u64,
 }
 
@@ -410,11 +434,25 @@ impl InstallPlan {
     pub fn required_bytes(&self) -> u64 {
         self.image_bytes
             .saturating_add(self.persistence_bytes)
+            .saturating_add(self.vault_bytes())
             .saturating_add(self.recipe.layout.esp_bytes)
             // Filesystem metadata plus GPT and alignment slack. Deliberately generous:
             // telling someone they need slightly more space than they do is a much
             // smaller problem than failing most of the way through writing a stick.
             .saturating_add(256 * 1024 * 1024)
+    }
+
+    /// Bytes the vault occupies at the front of the persistence partition.
+    ///
+    /// Left out of [`Self::required_bytes`], which is the sole device-size gate in
+    /// [`plan`], so the vault came out of the 256 MiB margin instead. At the page's
+    /// own slider range that margin covers it; at a hand-made 200 slots it is 400 MiB
+    /// and does not, and the plan was accepted anyway -- the install then wiped the
+    /// device, provisioned the vault and containers, and ran out of room part way
+    /// through copying the last image, which is precisely the failure the margin's
+    /// comment says it is generous in order to avoid.
+    fn vault_bytes(&self) -> u64 {
+        (self.recipe.vault_slots as u64).saturating_mul(oubliette_layout::SLOT_SIZE as u64)
     }
 }
 
@@ -962,6 +1000,19 @@ mod tests {
         ] {
             assert!(host_is_excluded(bad).is_some(), "{bad} should be refused");
         }
+        // The boundary must not have been bought by letting a real subdomain through.
+        for bad in [
+            "https://deepin.com/x.iso",
+            "https://cdn.deepin.com/x.iso",
+            "https://mirrors.cdn.deepin.com/x.iso",
+            "https://altlinux.org/x.iso",
+            "https://ftp.altlinux.org/x.iso",
+        ] {
+            assert!(
+                host_is_excluded(bad).is_some(),
+                "{bad} is genuinely one of these hosts and must still be refused"
+            );
+        }
         for fine in [
             // The suffix must be a label boundary: none of these is a `.ir` host.
             "https://mirrors.edge.kernel.org/x.iso",
@@ -975,6 +1026,13 @@ mod tests {
             "https://user@mirror.example.com/x.iso",
             // Not a URL at all.
             "ftp://mirror.example.ir/x.iso",
+            // The bare-domain entries need the boundary just as much, and had none:
+            // `ends_with("deepin.com")` refused every one of these.
+            "https://notdeepin.com/x.iso",
+            "https://my-deepin.com/x.iso",
+            "https://deepin.com.example.org/x.iso",
+            "https://xaltlinux.org/x.iso",
+            "https://notpredatoros.com/x.iso",
         ] {
             assert!(
                 host_is_excluded(fine).is_none(),
@@ -1117,6 +1175,51 @@ mod tests {
         assert!(
             err.to_string().contains("shared encryption"),
             "advice missing: {err}"
+        );
+    }
+
+    #[test]
+    fn the_vault_counts_toward_what_a_device_must_hold() {
+        // The vault sits in front of the containers in the same partition and was left
+        // out of `required_bytes`, which is the only device-size gate there is. At the
+        // page's slider range the 256 MiB margin absorbs it; at a hand-made 200 slots
+        // it is 400 MiB and does not, so a plan was accepted whose payload partition
+        // the images did not fit -- and the install found out part way through copying
+        // the last one, having already wiped the device.
+        let sels = vec![pick("ubuntu-24-04", Encryption::PerOs, 8 * GIB)];
+
+        let mut few = opts(128);
+        few.vault_slots = 8;
+        let mut many = opts(128);
+        many.vault_slots = 200;
+
+        let small = plan(&catalog(), &sels, &few)
+            .expect("plan")
+            .required_bytes();
+        let large = plan(&catalog(), &sels, &many)
+            .expect("plan")
+            .required_bytes();
+        let slot = oubliette_layout::SLOT_SIZE as u64;
+        assert_eq!(
+            large - small,
+            192 * slot,
+            "192 extra slots of {slot} bytes have to show up in the requirement"
+        );
+
+        // And the figure has to bound what the layout then actually consumes.
+        let p = plan(&catalog(), &sels, &many).expect("plan");
+        let layout = oubliette_layout::plan(&p.recipe.layout_request()).expect("layout");
+        let payload = layout
+            .partitions
+            .iter()
+            .find(|part| part.name == "payload")
+            .expect("every layout has a payload partition")
+            .bytes;
+        assert!(
+            p.image_bytes <= payload,
+            "images {} do not fit the payload partition {payload} the accepted plan \
+             produced",
+            p.image_bytes,
         );
     }
 

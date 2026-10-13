@@ -57,7 +57,15 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use oubliette_vault::{DataExtent, SLOT_SIZE};
+use oubliette_vault::DataExtent;
+
+/// Bytes one vault slot occupies.
+///
+/// Re-exported because the vault is part of what a layout consumes, and a caller
+/// sizing a device has to be able to account for it without taking a dependency on the
+/// vault itself. `oubliette-catalog` was estimating a device's required bytes without
+/// it, so a plan could be accepted whose payload partition the images did not fit.
+pub use oubliette_vault::SLOT_SIZE;
 
 /// A GPT partition type GUID, as the string form `sgdisk --typecode` accepts.
 pub mod type_guid {

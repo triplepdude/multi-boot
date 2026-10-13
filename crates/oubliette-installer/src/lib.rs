@@ -313,17 +313,31 @@ mod tests {
         // decides, and the part of that decision a script can make is checked.
         let cat = oubliette_catalog::Catalog::from_toml(BUILTIN_CATALOG).unwrap();
         for e in &cat.entries {
-            if let Some(bad) = oubliette_catalog::host_is_excluded(&e.url) {
-                panic!("{}: {} is served from {bad}", e.id, e.url);
-            }
+            // Every URL the catalog records, not just the image's.
+            //
+            // `checksum_url` was the omission that mattered: it is the file every
+            // `sha256` here was copied from, scripts/verify-catalog.py fetches it
+            // ahead of any sibling guess, and the digest it serves is what decides
+            // whether an entry "agrees with its publisher". An entry could have named
+            // a checksum file on an excluded host and passed the whole suite, which
+            // would have put the authenticity re-check for that image in exactly the
+            // supply chain this floor exists to keep out.
+            //
+            // `website` is here because the page shows it to the user.
+            let mut urls: Vec<&String> = vec![&e.url];
+            urls.extend(e.checksum_url.iter());
+            urls.extend(e.website.iter());
             if let Some(pgp) = &e.openpgp {
                 // The key and the signature decide whether the image is genuine, so
                 // they matter at least as much as the image's own host.
-                for url in [&pgp.key, &pgp.signature] {
-                    if let Some(bad) = oubliette_catalog::host_is_excluded(url) {
-                        panic!("{}: {url} is served from {bad}", e.id);
-                    }
+                urls.push(&pgp.key);
+                urls.push(&pgp.signature);
+            }
+            for url in urls {
+                if let Some(bad) = oubliette_catalog::host_is_excluded(url) {
+                    panic!("{}: {url} is served from {bad}", e.id);
                 }
+                assert!(url.starts_with("https://"), "{}: {url} is not https", e.id);
             }
         }
     }

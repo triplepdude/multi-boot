@@ -675,7 +675,15 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
 
     // Unknown images are listed but refuse to boot, rather than guessing a command
     // line that will fail confusingly.
-    if iso.recipe == BootRecipe::Unknown {
+    //
+    // Unless the image ships its own usable `loopback.cfg`, in which case there is
+    // nothing to guess: `has_loopback_cfg` means `oubliette_iso` read the file and
+    // confirmed it can be handed control, and the branch below does exactly that.
+    // Without this condition an image whose only bootable thing was its own config
+    // got the dead entry instead, discarding the one piece of information that would
+    // have booted it -- and `EfiChainload`, which is checked after the loopback
+    // branch, already has the ordering this restores.
+    if iso.recipe == BootRecipe::Unknown && !iso.has_loopback_cfg {
         out.push_str(&format!(
             "menuentry '{}{}  [unrecognized]' {{\n",
             menu_title(&label),
@@ -1542,6 +1550,30 @@ mod tests {
             !cfg.contains("linux (loop)"),
             "it should not try to boot: {cfg}"
         );
+    }
+
+    #[test]
+    fn an_unrecognized_image_with_its_own_loopback_cfg_is_handed_control() {
+        // `has_loopback_cfg` means `oubliette_iso` read the file and confirmed the
+        // menu can hand control to it, which is not a guess -- it is the image's
+        // authors' own command line. The `Unknown` early return came first, so that
+        // information was discarded and the entry was the dead `[unrecognized]` one,
+        // although the field's own documentation says "the boot menu should hand
+        // control to it rather than construct a command line".
+        let mut odd = iso("odd.iso", BootRecipe::Unknown);
+        odd.has_loopback_cfg = true;
+        let cfg = generate(&manifest(vec![odd]), &opts()).expect("generate");
+        assert!(
+            cfg.contains("configfile /boot/grub/loopback.cfg"),
+            "the hand-off is missing: {cfg}"
+        );
+        assert!(
+            !cfg.contains("[unrecognized]"),
+            "it is recognized, by its own config: {cfg}"
+        );
+        // And the menu still restores $root afterwards, or every entry below this one
+        // breaks when configfile returns.
+        assert!(cfg.contains("set root=$oubliette_root"), "{cfg}");
     }
 
     #[test]

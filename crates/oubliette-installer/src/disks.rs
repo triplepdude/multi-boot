@@ -707,13 +707,7 @@ mod tests {
             .disk("sdb", 1024, true, "Stick");
         let swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n\
                      /dev/sda2                               partition\t8388604\t0\t-2\n";
-        let disks = enumerate(
-            &f.root,
-            InUse {
-                mounts: "",
-                swaps,
-            },
-        );
+        let disks = enumerate(&f.root, InUse { mounts: "", swaps });
         let sda = disks.iter().find(|d| d.name == "sda").unwrap();
         assert_eq!(
             sda.blocked.as_deref(),
@@ -727,7 +721,8 @@ mod tests {
         // The header line and a swap *file* both have to be skipped: the file lives on
         // a filesystem that is itself mounted, and the mount is the better message.
         let f = Fixture::new("swapfile");
-        f.disk("sda", 2048, false, "System").partition("sda", "sda1");
+        f.disk("sda", 2048, false, "System")
+            .partition("sda", "sda1");
         let disks = enumerate(
             &f.root,
             InUse {
@@ -848,7 +843,10 @@ mod tests {
         f.disk("sdb", 2 * 1024 * 1024, true, "Cruzer");
         f.dm("dm-0", "vg-root", &["sda3"]);
 
-        let disks = enumerate(&f.root, InUse::mounted("/dev/mapper/vg-root / ext4 rw 0 0\n"));
+        let disks = enumerate(
+            &f.root,
+            InUse::mounted("/dev/mapper/vg-root / ext4 rw 0 0\n"),
+        );
         let sda = disks.iter().find(|d| d.name == "sda").expect("sda listed");
         assert!(
             !sda.usable(),
@@ -904,7 +902,10 @@ mod tests {
         f.dm("dm-0", "vg-root", &["nvme0n1p3"]);
         f.dm("dm-1", "root-crypt", &["dm-0"]);
 
-        let disks = enumerate(&f.root, InUse::mounted("/dev/mapper/root-crypt / ext4 rw 0 0\n"));
+        let disks = enumerate(
+            &f.root,
+            InUse::mounted("/dev/mapper/root-crypt / ext4 rw 0 0\n"),
+        );
         let d = disks
             .iter()
             .find(|d| d.name == "nvme0n1")
@@ -1004,7 +1005,10 @@ mod tests {
         f.disk("sda", 1 << 30, false, "Big SSD");
         f.disk("sdb", 1 << 21, true, "Small stick");
         f.disk("sdc", 1 << 22, true, "Bigger stick");
-        let names: Vec<_> = enumerate(&f.root, InUse::mounted("")).into_iter().map(|d| d.name).collect();
+        let names: Vec<_> = enumerate(&f.root, InUse::mounted(""))
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
         assert_eq!(names, vec!["sdb", "sdc", "sda"]);
     }
 
