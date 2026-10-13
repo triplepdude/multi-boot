@@ -291,15 +291,47 @@ read_packages() {
                 continue
                 ;;
         esac
-        case "$skip" in
-            *",$group,"*) continue ;;
-        esac
+        # Only a package that is actually in a group can be skipped by group.
+        #
+        # This was an unconditional `case "$skip" in *",$group,"*)`, and `group` starts
+        # empty -- so for any line before the first `@group`, the pattern was `*",,"*`,
+        # which matches the `,,` that `skip` reduces to when `OUBLIETTE_SKIP_GROUPS` is
+        # empty. That is the default, so by default every package listed before the
+        # first group was dropped, and setting any group at all brought them back.
+        # Measured on a three-line list: with no groups skipped, `ungrouped-package`
+        # vanished and only `in-base` was installed.
+        #
+        # Latent in the file as it stands, whose first `@base` comes before any
+        # package -- so nothing is missing from the image today. It is left guarded
+        # rather than left alone because the failure is a package silently absent from
+        # a bootable image, found at boot rather than at build time, and adding one
+        # line at the top of packages.list is all it would take.
+        if [ -n "$group" ]; then
+            case "$skip" in
+                *",$group,"*) continue ;;
+            esac
+        fi
         printf '%s\n' "$line"
     done < "$HERE/packages.list"
 }
 
 mapfile -t PACKAGES < <(read_packages)
 [ ${#PACKAGES[@]} -gt 0 ] || die "no packages selected; check OUBLIETTE_SKIP_GROUPS"
+
+# With nothing skipped, every package in the list has to survive the reader.
+#
+# Checked here, against the real file and the real function, rather than in a test that
+# would have to carry its own copy of `read_packages` and so could pass while this one
+# rotted. The reader dropped every package listed before the first `@group` whenever
+# `OUBLIETTE_SKIP_GROUPS` was empty -- which is the default -- and the symptom would
+# have been a package quietly missing from a bootable image, found at boot rather than
+# here. The file as it stands has no such line, so this is a guard against the next one.
+if [ -z "$OUBLIETTE_SKIP_GROUPS" ]; then
+    declared=$(grep -cE '^[[:space:]]*[^#@[:space:]]' "$HERE/packages.list" || true)
+    [ "$declared" = "${#PACKAGES[@]}" ] || die \
+        "packages.list declares $declared packages but the reader selected \
+${#PACKAGES[@]} with no groups skipped; a package is being dropped"
+fi
 
 if [ "$OUBLIETTE_FREE_FIRMWARE_ONLY" = "1" ]; then
     # Dropped rather than left to fail: these live only in non-free-firmware, so with
@@ -750,7 +782,19 @@ mcopy -o -i "$ESP" "$STAGE/EFI/BOOT/grub.cfg" ::/EFI/BOOT/grub.cfg
 ISO="$OUBLIETTE_OUT/$OUBLIETTE_NAME.iso"
 say "assembling $ISO"
 rm -f "$ISO"
-xorriso -as mkisofs \
+# Its output goes to a log and its exit status is checked, rather than being piped
+# straight into `grep -v`.
+#
+# The pipeline used to end in `| grep -vE '...' || true`. The `|| true` is needed
+# because `grep -v` exits 1 when it filters everything out, which is the normal case --
+# but under `set -o pipefail` it was also swallowing xorriso's own exit status, so a
+# failed xorriso reported a successful build. The only thing standing behind it was
+# `[ -s "$ISO" ]`, which catches a missing or empty file and not a half-written one.
+# And on the path where it mattered most the `grep -v` threw away every xorriso
+# diagnostic, so the one build that needed its error output was the one that printed
+# none.
+xorriso_log="$OUBLIETTE_WORK/xorriso.log"
+if ! xorriso -as mkisofs \
     -iso-level 3 \
     -volid "$OUBLIETTE_VOLID" \
     -full-iso9660-filenames \
@@ -762,7 +806,12 @@ xorriso -as mkisofs \
     -no-emul-boot \
     -isohybrid-gpt-basdat \
     -o "$ISO" \
-    "$STAGE" 2>&1 | grep -vE '^(xorriso|libisofs|libisoburn|Drive|Media|Added|xorriso :)' || true
+    "$STAGE" > "$xorriso_log" 2>&1; then
+    # Everything, unfiltered: this is the case the filter was hiding.
+    cat "$xorriso_log" >&2
+    die "xorriso failed to assemble the image"
+fi
+grep -vE '^(xorriso|libisofs|libisoburn|Drive|Media|Added|xorriso :)' "$xorriso_log" || true
 
 [ -s "$ISO" ] || die "xorriso produced no image"
 
