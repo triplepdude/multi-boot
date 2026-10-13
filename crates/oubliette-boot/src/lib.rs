@@ -945,11 +945,41 @@ fn verification_entry(manifest: &PublicManifest, opts: &MenuOptions) -> String {
     out.push_str("    insmod hashsum\n");
     out.push_str("    echo 'Reading every image. This takes a while.'\n");
     out.push_str("    echo ''\n");
+    // An empty list is not a pass. GRUB's `check_list` walks the lines of the file and
+    // returns success when it reaches the end having seen no mismatch, so a zero-byte
+    // list succeeds having verified nothing -- and this entry then printed "All images
+    // match what was recorded." Measured under OVMF with this project's own GRUB
+    // build: `hashsum --check` over a zero-byte list returns success, while `[ -s ]`
+    // reports false for it and true for a real one.
+    //
+    // Only an exactly-empty file does this: a list of NUL or 0xFF bytes, which is what
+    // a failing or erased flash sector actually leaves behind, fails on "invalid hash
+    // list" because exFAT keeps the length in the directory entry. So the case this
+    // closes is a truncated write -- a `copy-images` that was interrupted by power
+    // loss, ENOSPC or an I/O error -- rather than an attacker, who can write a correct
+    // digest for a substituted image anyway and is not what this entry can detect.
     out.push_str(&format!(
-        "    if hashsum --hash sha256 --prefix ($payload){dir} \\\n         \x20           --check ($payload){dir}/{SHA256SUMS_NAME} ; then\n"
+        "    if [ ! -s ($payload){dir}/{SHA256SUMS_NAME} ]; then\n"
     ));
     out.push_str("        echo ''\n");
-    out.push_str("        echo 'All images match what was recorded.'\n");
+    out.push_str("        echo 'THERE IS NO CHECKSUM LIST TO CHECK AGAINST.'\n");
+    out.push_str("        echo 'The list is empty, so nothing could be verified.'\n");
+    out.push_str("        echo 'Re-copy the images to write it again.'\n");
+    out.push_str(&format!(
+        "    elif hashsum --hash sha256 --prefix ($payload){dir} \\\n         \x20           --check ($payload){dir}/{SHA256SUMS_NAME} ; then\n"
+    ));
+    out.push_str("        echo ''\n");
+    // Says what was established, and not more. A list that is missing an image's line
+    // still passes with the remaining images checked, and GRUB cannot count the lines
+    // it read, so this entry cannot promise every image was covered -- it can only
+    // report that everything the list named matched. `hashsum --check` prints each
+    // filename as it goes, so the reader can see which ones those were.
+    out.push_str("        echo 'Every image named in the list matched its recorded'\n");
+    out.push_str(&format!(
+        "        echo 'SHA-256. This stick records {}; the names checked are'\n",
+        manifest.isos.len()
+    ));
+    out.push_str("        echo 'listed above.'\n");
     out.push_str("    else\n");
     out.push_str("        echo ''\n");
     out.push_str("        echo 'AT LEAST ONE IMAGE DOES NOT MATCH.'\n");
@@ -1930,10 +1960,40 @@ mod verification_tests {
             .to_lowercase();
         assert!(failure.contains("does not match"), "{failure}");
         assert!(failure.contains("do not boot"), "{failure}");
+
         // And the success branch must not say anything so reassuring that a reader
-        // mistakes a missing checksum list for a pass.
-        let success = block.split("else").next().unwrap().to_lowercase();
-        assert!(success.contains("match what was recorded"), "{success}");
+        // mistakes a list that verified nothing for a pass.
+        //
+        // That is what this comment has always said, and the assertion under it used
+        // to require the success text to contain "match what was recorded" -- the very
+        // sentence the comment warns against, pinned in place. GRUB's `check_list`
+        // returns success when it reaches the end of the file having seen no mismatch,
+        // so a zero-byte list passed and this entry announced that all images matched
+        // after verifying none. Measured under OVMF with this project's own GRUB
+        // build.
+        let whole = block.to_lowercase();
+        assert!(
+            !whole.contains("all images match"),
+            "the entry still claims every image matched, which it cannot know: a list \
+             missing one image's line passes with the rest checked, and GRUB cannot \
+             count the lines it read: {whole}"
+        );
+        // An empty list has to be refused before `hashsum` is asked, since hashsum
+        // reports success for one.
+        assert!(
+            whole.contains("-s ") && whole.contains("sha256sums"),
+            "nothing checks that the checksum list has any content: {whole}"
+        );
+        let empty_branch = whole
+            .split("elif")
+            .next()
+            .expect("a branch before the hashsum call");
+        assert!(
+            empty_branch.contains("nothing could be verified")
+                || empty_branch.contains("no checksum list"),
+            "the empty-list branch does not say that nothing was verified: \
+             {empty_branch}"
+        );
     }
 
     #[test]

@@ -159,9 +159,32 @@ if console | grep -E "Unknown key|Unknown lvalue|Failed to parse" | grep -q "oub
 fi
 ok "systemd accepted every setting in our unit files"
 
-if console | grep -qE "Linux version [0-9]"; then
-    ok "the kernel started: $(console | grep -oE "Linux version [0-9][^ ]*" | head -1)"
+# A bare `if` with no `else` is not a check. This one reported one fewer passing check
+# when the kernel never started, which is indistinguishable from a shorter run -- so a
+# console that never got past GRUB still finished run 1 reporting success, and the
+# file's own header claims "the kernel boots and live-boot finds the squashfs ->
+# systemd starts" as property 3 of this run. The two checks above it are negative-only
+# and are both satisfied by a console with no kernel output at all: one fails on error
+# patterns, the other only on a systemd warning that also names a file of ours.
+if ! console | grep -qE "Linux version [0-9]"; then
+    echo "FAIL: no kernel ever started -- GRUB ran but the boot went no further." >&2
+    echo "The last 30 lines of the console:" >&2
+    console | tail -30 >&2
+    exit 1
 fi
+ok "the kernel started: $(console | grep -oE "Linux version [0-9][^ ]*" | head -1)"
+
+# And that the boot got far enough for userspace to come up, which is the rest of
+# property 3. live-boot mounting the squashfs is what stands between the two, and
+# without this a kernel that panicked looking for it still passed.
+if ! console | grep -qE "systemd\[1\]|Reached target|Started .*oubliette|login:"; then
+    echo "FAIL: the kernel started but userspace never did -- live-boot probably did" >&2
+    echo "not find /live/filesystem.squashfs." >&2
+    echo "The last 30 lines of the console:" >&2
+    console | tail -30 >&2
+    exit 1
+fi
+ok "userspace came up, so live-boot found the squashfs"
 
 # ============================================================ run 2: the booted system
 

@@ -34,8 +34,20 @@
 #
 # The same file is installed as /scripts/live-premount/05oubliette for the Debian
 # live-boot family, which uses the same initramfs-tools machinery and the same ORDER
-# mechanism. The `persistent` check below is skipped there, because live-boot spells
-# the parameter `persistence`.
+# mechanism. The check below accepts either spelling -- casper's `persistent` and
+# live-boot's `persistence` -- because this one file serves both and has no way to
+# tell which hook directory invoked it.
+#
+# This paragraph used to say the check was "skipped there, because live-boot spells
+# the parameter `persistence`". Nothing is skipped anywhere, and nothing could be:
+# there is one `grep -qwE 'persistent|persistence'` and no way to distinguish the two
+# installations. The inline comment above that grep has always described the real
+# behavior, so the two comments in this file contradicted each other -- and this is
+# the one file on the stick that is readable without a passphrase and is meant to
+# document the mechanism. Acting on the wrong one -- "restoring" the skip, or dropping
+# the `persistence` alternative as redundant -- breaks persistence on Debian live
+# silently, because an unmatched cmdline makes this hook exit 0 and live-boot falls
+# back to a non-persistent overlay.
 
 # shellcheck shell=sh
 # shellcheck disable=SC1091  # casper-functions exists only inside the initramfs.

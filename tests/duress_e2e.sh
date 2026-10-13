@@ -266,7 +266,24 @@ close_mapper duress-e2e-after
 ok "after the wipe, the duress passphrase still opens the decoy with its content intact"
 
 # And the vault must still look like random bytes.
-magic=$(dd if="${LOOP}p3" bs=1M count=16 2>/dev/null | grep -ac 'LUKS\|SKUL' || true)
+#
+# The whole six-byte magic, not the four-byte prefix. The vault is 16 MiB of CSPRNG
+# output and ciphertext by design, so a four-byte sequence occurs in it by chance:
+# 2^24 windows times two patterns at 2^-32 is 0.78% of runs reporting a deniability
+# failure that did not happen, on a perfectly good stick. In CI that is a red build
+# teaching people to re-run rather than read. `LUKS2_MAGIC_PRIMARY` and
+# `LUKS2_MAGIC_SECONDARY` in oubliette-vault are `LUKS\xba\xbe` and `SKUL\xba\xbe`,
+# which is what a real header actually starts with and what the crate's own
+# `find_luks_magic` looks for; at six bytes the chance of a false hit is about one in
+# eight million runs.
+#
+# Counted with `grep -o | wc -l`, because `grep -c` counts matching *lines*: the old
+# message said "occurrences" and would have reported 1 for a line containing two.
+# Written to a file rather than spelled inline, because this script is POSIX sh and
+# `$'\xba'` is a bashism. Two lines, two patterns; neither byte is a newline.
+printf 'LUKS\272\276\nSKUL\272\276\n' > "$WORK/luks.pat"
+magic=$(dd if="${LOOP}p3" bs=1M count=16 2>/dev/null |
+    LC_ALL=C grep -aof "$WORK/luks.pat" | wc -l | tr -d ' ')
 [ "${magic:-0}" = "0" ] || fail "the scrubbed vault contains $magic LUKS magic occurrence(s)"
 ok "the vault exposes no LUKS magic after scrubbing"
 
