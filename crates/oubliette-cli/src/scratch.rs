@@ -104,18 +104,74 @@ impl Scratch {
         ok
     }
 
-    /// Make the directory owner-only. Best effort: on a filesystem that does not
-    /// support it the permissions call fails, and that is not a reason to abort.
+    /// Make the directory owner-only, and refuse one that is not ours to secure.
+    ///
+    /// The chmod alone was not enough, because it follows symlinks and says nothing
+    /// about who owns what it lands on. `/run` is root-owned and is tried first, but
+    /// `/dev/shm` is 1777 and so is the system temp directory on most hosts, so an
+    /// unprivileged user could plant `/dev/shm/oubliette` as a link to a directory of
+    /// their own before provisioning ran. `create_dir_all` resolves through it and
+    /// succeeds, `set_permissions` then chmods *their* target, and every detached LUKS2
+    /// header is written inside a directory they control -- where they can replace one
+    /// between the write and the `cryptsetup --header` that reads it. Measured before
+    /// this check existed: accepted, with the header landing in the link's target.
+    ///
+    /// Owning it is the part that matters, since whoever owns a directory can chmod it
+    /// back; the mode is checked as well so that a chmod which silently failed leaves
+    /// this refusing rather than proceeding with a readable directory.
+    ///
+    /// Still free of `unsafe` and of libc: the process's own uid comes from `/proc/self`,
+    /// which the kernel owns by the process's uid. This program already requires /proc
+    /// -- `is_ram_backed` reads the mount table -- so needing it here costs nothing.
     fn restrict(dir: &Path) -> std::io::Result<()> {
+        let refuse = |why: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why);
+
+        // By `symlink_metadata`, not `metadata`: every check after this one follows the
+        // link, so the link itself has to be caught first.
+        let itself = std::fs::symlink_metadata(dir)?;
+        if itself.file_type().is_symlink() {
+            return Err(refuse(format!(
+                "{} is a symbolic link, so where it leads is not ours to trust. A \
+                 transient LUKS2 header must not be written through one.",
+                dir.display()
+            )));
+        }
+        if !itself.is_dir() {
+            return Err(refuse(format!("{} is not a directory", dir.display())));
+        }
+
         // Set via the `std::fs` permission API only, so this stays free of unsafe and
         // of a libc dependency. 0o700 on the directory is the part that matters.
-        let mut perms = std::fs::metadata(dir)?.permissions();
+        let mut perms = itself.permissions();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             perms.set_mode(0o700);
         }
         let _ = std::fs::set_permissions(dir, perms);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let now = std::fs::metadata(dir)?;
+            let ours = std::fs::metadata("/proc/self")?.uid();
+            if now.uid() != ours {
+                return Err(refuse(format!(
+                    "{} belongs to uid {}, not to uid {}. A directory someone else \
+                     owns is one they can read a transient LUKS2 header out of.",
+                    dir.display(),
+                    now.uid(),
+                    ours
+                )));
+            }
+            if now.mode() & 0o077 != 0 {
+                return Err(refuse(format!(
+                    "{} is mode {:o} and could not be made owner-only",
+                    dir.display(),
+                    now.mode() & 0o777
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -341,6 +397,119 @@ impl Drop for TransientFile {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_symlinked_scratch_directory_is_refused() {
+        // `/run` is root-owned and tried first, but `/dev/shm` is 1777 and so is the
+        // system temp directory on most hosts, so an unprivileged user can plant the
+        // scratch path as a link to a directory of their own before provisioning runs.
+        // `create_dir_all` resolves through it and succeeds, and the chmod then lands
+        // on their target. Measured before this check: accepted, with the detached
+        // LUKS2 header written inside the link's target.
+        let base = std::env::temp_dir().join("oubliette-scratch-symlink");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let elsewhere = base.join("somewhere-else");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let link = base.join("oubliette");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+        let err = Scratch::at(link.clone(), true).expect_err("a symlink must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        // And nothing was written through it.
+        assert_eq!(
+            std::fs::read_dir(&elsewhere).unwrap().count(),
+            0,
+            "something was written through the link"
+        );
+
+        // A real directory at the same place is fine, which is what makes the check
+        // about the link rather than about the name.
+        std::fs::remove_file(&link).unwrap();
+        let s = Scratch::at(link.clone(), true).expect("a real directory is fine");
+        s.put("hdr", b"x").expect("put");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_scratch_directory_someone_else_owns_is_refused() {
+        // Owning it is what matters: whoever owns a directory can chmod it back after
+        // we restrict it, and then read a transient header out of it. Checked against
+        // this process's own uid, taken from /proc/self.
+        use std::os::unix::fs::MetadataExt;
+        let ours = std::fs::metadata("/proc/self").unwrap().uid();
+
+        // A directory owned by someone else is hard to make without being root, so
+        // this runs only where it can be done and is skipped otherwise.
+        let base = std::env::temp_dir().join("oubliette-scratch-owner");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let theirs = base.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        let chowned = std::process::Command::new("chown")
+            .args(["65534:65534"])
+            .arg(&theirs)
+            .status();
+        let is_theirs = std::fs::metadata(&theirs)
+            .map(|m| m.uid() != ours)
+            .unwrap_or(false);
+        if !chowned.map(|s| s.success()).unwrap_or(false) || !is_theirs {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        let err = Scratch::at(theirs.clone(), true).expect_err("not ours, so refuse");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(err.to_string().contains("belongs to uid"), "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_scratch_directory_of_our_own_is_accepted_and_made_private() {
+        // The other side: the ordinary case must still work, and must come out 0700.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join("oubliette-scratch-ok");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let s = Scratch::at(dir.clone(), true).expect("our own directory is fine");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "left at {mode:o}");
+        s.put("hdr", b"x").expect("put");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_directory_discover_picks_passes_its_own_checks() {
+        // The ordinary path, against the real host, so the new refusals cannot have
+        // broken it: `discover` has to succeed and hand back a directory that is a
+        // real directory, owned by this process, and owner-only. On this host it picks
+        // /dev/shm/oubliette, whose parent is 1777 -- which is exactly why the checks
+        // are there.
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let s = Scratch::discover().expect("a host with no usable scratch cannot provision");
+        let dir = s.dir().to_path_buf();
+        let link = std::fs::symlink_metadata(&dir).expect("stat");
+        assert!(!link.file_type().is_symlink(), "{}", dir.display());
+        assert!(link.is_dir(), "{}", dir.display());
+
+        let meta = std::fs::metadata(&dir).expect("stat");
+        let ours = std::fs::metadata("/proc/self").expect("stat").uid();
+        assert_eq!(meta.uid(), ours, "{}", dir.display());
+        assert_eq!(
+            meta.permissions().mode() & 0o077,
+            0,
+            "{} is {:o}",
+            dir.display(),
+            meta.permissions().mode() & 0o777
+        );
+
+        // And the namespaced form, which is what provisioning actually uses.
+        let named = Scratch::namespaced("a-stick").expect("namespaced");
+        named.put("cover.hdr", b"header bytes").expect("put");
+    }
 
     #[test]
     fn a_transient_file_is_gone_after_drop() {
