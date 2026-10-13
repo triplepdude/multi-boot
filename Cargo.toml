@@ -30,7 +30,7 @@ hkdf = { version = "0.12", default-features = false }
 hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false }
 subtle = { version = "2", default-features = false }
-zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
+zeroize = { version = "1", default-features = false, features = ["alloc", "derive", "serde"] }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 # Catalog signing. BSD-3-Clause, from the same dalek-cryptography group whose curve
 # work the rest of the ecosystem rests on. Chosen over a hand-rolled scheme for the

@@ -11,13 +11,24 @@ Before=oubliette-kiosk.service
 
 [Service]
 Type=exec
-ExecStart=/usr/bin/oubliette-installer --port 7865 --scratch /var/tmp/oubliette
+ExecStart=/usr/bin/oubliette-installer --port 7865 --scratch /var/lib/oubliette
 Restart=on-failure
 RestartSec=2
 
-# The downloads go here, and a 6 GB image will not fit in a tmpfs on a machine with
-# 4 GB of RAM. /var/tmp on a live system is already a tmpfs, so build.sh mounts a
-# larger one over it; this is the directory both agree on.
+# Creates /var/lib/oubliette, which is the directory --scratch above names. The two
+# used to disagree: --scratch said /var/tmp/oubliette, and a comment here claimed
+# build.sh mounted a larger tmpfs over /var/tmp so a big image would fit. build.sh
+# does no such thing, and there is no mount unit or tmpfiles entry for it anywhere in
+# image/, so the downloads landed in the overlay's RAM-backed upper layer regardless
+# -- which, since a live system has no writable disk, is where they land here too.
+#
+# So the claim is withdrawn rather than repaired: on the live image the downloads are
+# held in memory, and the machine's RAM is the limit on how much can be selected at
+# once. The installer now measures the staging directory against the planned total
+# before the first fetch and refuses with both figures, instead of dying part way
+# through with ENOSPC. Installing to a machine with little RAM means selecting fewer
+# images, or running the installer from a system with a writable disk and pointing
+# --scratch at it.
 StateDirectory=oubliette
 
 # Hardening that does not get in the way of its actual job. It must keep CAP_SYS_ADMIN

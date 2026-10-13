@@ -50,6 +50,39 @@ const MAX_HEAD: usize = 16 * 1024;
 /// and still small enough that a stuck client cannot exhaust memory.
 const MAX_BODY: usize = 1024 * 1024;
 
+/// How long a client may take to send its request head and body.
+///
+/// `read_line` and `read_exact` have no bound of their own, and both run before
+/// `authorize`, so no token was needed to park a thread in one of them for good: a
+/// connection declaring `Content-Length: 1048576` and sending no body held its thread
+/// and its buffer indefinitely. Measured: 400 such connections took the process from
+/// one thread to 401, with nothing reclaimed seven seconds later. The module header
+/// claims every limit here is explicit; the time a connection may hold a thread was
+/// not one of them.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long one write to a client may block.
+///
+/// Applies per write, so the long-lived progress stream is unaffected: it waits on its
+/// own condition variable between events, not on the socket. What this does bound is a
+/// client that stops reading until the socket buffer fills.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many connections may be in flight at once.
+///
+/// One page, which holds open one progress stream and makes one request at a time;
+/// anything beyond a handful is not this UI. Generous enough that a reload racing the
+/// previous page's stream is never refused.
+///
+/// A cap means refusing, and while something holds it full a legitimate request is
+/// refused too. That is the better failure: without it, 400 half-open connections took
+/// the process from one thread to 401 and it kept climbing to whatever the process
+/// limits allow, after which `spawn` fails and the server drops connections --
+/// including the page's -- with nothing to recover it. Measured with the cap and the
+/// timeout in place: 33 threads at the peak, and back to one, answering normally,
+/// fifteen seconds later without intervention.
+const MAX_CONNECTIONS: usize = 32;
+
 /// The header carrying the per-run token.
 pub const TOKEN_HEADER: &str = "x-oubliette-token";
 
@@ -312,13 +345,28 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[derive(Debug, thiserror::Error)]
 enum ReadError {
     #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     #[error("malformed request")]
     Malformed,
     #[error("request head over {MAX_HEAD} bytes")]
     HeadTooBig,
+    #[error("the client stopped sending")]
+    TimedOut,
     #[error("request body over {MAX_BODY} bytes")]
     BodyTooBig,
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(e: std::io::Error) -> Self {
+        // `set_read_timeout` expiring surfaces as `WouldBlock` on Unix and `TimedOut`
+        // on Windows, and either way it means the client stopped sending rather than
+        // that it sent something malformed. Classified here so the two get different
+        // statuses -- 408 and 400 -- without the read path having to know.
+        match e.kind() {
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Self::TimedOut,
+            _ => Self::Io(e),
+        }
+    }
 }
 
 /// Read one request off a connection.
@@ -466,41 +514,124 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
         Err(_) => (Vec::new(), Vec::new()),
     };
 
+    // Live connection count, shared with every connection thread.
+    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
+
+        // Dropped rather than answered with a 503. Writing a refusal here would be
+        // work done on the accept loop, and an excess connection that does not read
+        // its refusal would stall every other client for as long as the write timeout
+        // allows -- which is the problem, not the fix.
+        if live.load(std::sync::atomic::Ordering::SeqCst) >= MAX_CONNECTIONS {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            continue;
+        }
+
+        // Set before anything is read, because reading is what used to block forever.
+        // A failure here is itself a reason not to proceed: an unbounded read is the
+        // state this avoids.
+        if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err()
+            || stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err()
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            continue;
+        }
+
         let handler = Arc::clone(&handler);
         let token = token.to_string();
         let own_origins = own_origins.clone();
         let own_hosts = own_hosts.clone();
+        let counted = Counted::new(Arc::clone(&live));
         // A panicking handler takes down only its own connection. Spawning can fail
         // under resource pressure; dropping that connection is the right answer.
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("oubliette-http".into())
             .spawn(move || {
+                // Decremented when this thread ends, by whichever path -- a panicking
+                // handler included.
+                let _counted = counted;
                 let res = {
                     let mut reader = BufReader::new(&stream);
-                    match read_request(&mut reader) {
+                    match read_request(&mut reader).map(Scrubbed) {
                         // Checked before the path is looked at, because the page at
                         // `/` carries the token and so needs this as much as `/api/`
                         // does.
-                        Ok(req) => match host_is_ours(&req, &own_hosts) {
+                        Ok(Scrubbed(ref req)) => match host_is_ours(req, &own_hosts) {
                             Err(why) => Response::error(403, why.message()),
                             Ok(()) if req.path.starts_with("/api/") => {
-                                match authorize(&req, &token, &own_origins) {
-                                    Ok(()) => handler(&req),
+                                match authorize(req, &token, &own_origins) {
+                                    Ok(()) => handler(req),
                                     Err(why) => Response::error(403, why.message()),
                                 }
                             }
-                            Ok(()) => handler(&req),
+                            Ok(()) => handler(req),
                         },
                         Err(ReadError::BodyTooBig) => Response::error(413, "request too large"),
                         Err(ReadError::HeadTooBig) => Response::error(413, "headers too large"),
+                        Err(ReadError::TimedOut) => Response::error(408, "request timed out"),
                         Err(_) => Response::error(400, "malformed request"),
                     }
                 };
                 let _ = write_response(&mut stream, res);
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             });
+        if spawned.is_err() {
+            // The guard never reached the thread, so release the slot here.
+            live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// A request whose body is scrubbed when it is dropped.
+///
+/// The body of a `POST /api/install` is the JSON text carrying every passphrase the
+/// user typed, the duress one included. It was freed unscrubbed on this connection
+/// thread, leaving them readable in the heap of a root process that goes on running
+/// after the install -- the kiosk session lasts until the machine is shut down. The
+/// route's own copies are zeroized; this is the copy they were parsed out of.
+struct Scrubbed(Request);
+
+impl Drop for Scrubbed {
+    fn drop(&mut self) {
+        scrub(&mut self.0);
+    }
+}
+
+/// Overwrite whatever a request body may have been carrying.
+///
+/// Separate from the `Drop` above so it can be tested: observing the buffer after the
+/// drop would mean reading memory the allocator has taken back.
+///
+/// The slice is zeroed rather than the `Vec`. `Vec::zeroize` also clears the length,
+/// which leaves nothing a test can read back and so no way to tell a scrub from a
+/// no-op; what it adds over this is covering spare capacity, and a body has none --
+/// [`read_request`] allocates it at exactly the declared `Content-Length` and fills
+/// it with one `read_exact`.
+fn scrub(req: &mut Request) {
+    use zeroize::Zeroize;
+    req.body.as_mut_slice().zeroize();
+}
+
+/// Holds one of the [`MAX_CONNECTIONS`] slots for as long as it is alive.
+///
+/// A guard rather than a decrement at the end of the thread body, so a handler that
+/// panics releases its slot too; otherwise a panicking route -- and there was one,
+/// reachable from a query string -- would retire a slot permanently and the server
+/// would stop answering after thirty-two of them.
+struct Counted(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Counted {
+    fn new(live: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(live)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -712,6 +843,78 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(host_is_ours(&r, &[]), Err(Refusal::ForeignOrigin));
+    }
+
+    #[test]
+    fn a_request_body_is_scrubbed_when_the_connection_ends() {
+        // The body of a POST /api/install is the JSON text holding every passphrase
+        // the user typed, the duress one included. This is what `Scrubbed`'s `Drop`
+        // runs; the drop itself cannot be observed, because by then the buffer belongs
+        // to the allocator again.
+        let secret = b"{\"passphrases\":{\"cover\":\"correct horse battery\"}}";
+        let mut req = Request {
+            method: "POST".into(),
+            path: "/api/install".into(),
+            body: secret.to_vec(),
+            ..Default::default()
+        };
+        scrub(&mut req);
+        assert!(
+            req.body.iter().all(|b| *b == 0),
+            "the passphrase survived: {:?}",
+            String::from_utf8_lossy(&req.body)
+        );
+        // Not vacuous: a body that had been emptied rather than overwritten would
+        // satisfy the assertion above by having nothing in it.
+        assert_eq!(req.body.len(), secret.len());
+    }
+
+    #[test]
+    fn a_connection_slot_is_released_however_its_thread_ends() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let live = Arc::new(AtomicUsize::new(0));
+
+        let held = Counted::new(Arc::clone(&live));
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        drop(held);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+
+        // The case a plain decrement at the end of the thread body would miss. A
+        // handler that panics has to give its slot back, or a panicking route -- and
+        // there was one, reachable from a query string -- would retire slots one at a
+        // time until the server answered nothing at all.
+        let hushed = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let counted = Counted::new(Arc::clone(&live));
+        let result = std::panic::catch_unwind(move || {
+            let _counted = counted;
+            panic!("a handler fell over");
+        });
+        std::panic::set_hook(hushed);
+        assert!(result.is_err());
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "a panicking handler kept its connection slot"
+        );
+    }
+
+    #[test]
+    fn a_stalled_read_is_a_timeout_not_a_malformed_request() {
+        // The two deserve different answers: one client gave up, the other sent
+        // nonsense. `WouldBlock` is what an expired `set_read_timeout` gives on Unix.
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            let e = ReadError::from(std::io::Error::new(kind, "slow"));
+            assert!(matches!(e, ReadError::TimedOut), "{kind:?} became {e:?}");
+        }
+        let other = ReadError::from(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "gone",
+        ));
+        assert!(matches!(other, ReadError::Io(_)), "{other:?}");
     }
 
     #[test]

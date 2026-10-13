@@ -932,6 +932,41 @@ impl<R: Runner> Sys<R> {
         Ok(out.stdout.trim().to_string())
     }
 
+    /// Free bytes on the filesystem holding `dir`.
+    ///
+    /// Read with `df` rather than `statvfs`, because the workspace denies `unsafe` and
+    /// the standard library offers no safe route to it. `-P -k` is the POSIX output: a
+    /// header line, then a row whose fourth field is the available space in 1024-byte
+    /// blocks.
+    ///
+    /// A dry run reports [`u64::MAX`], so a caller checking against a total never
+    /// refuses on a run that is not going to write anything.
+    pub fn free_bytes(&mut self, dir: &Path) -> Result<u64, SysError> {
+        if !self.runner.is_live() {
+            return Ok(u64::MAX);
+        }
+        let out = self.checked(
+            Invocation::new("df", format!("read the free space on {}", dir.display()))
+                .args(["-P", "-k"])
+                .arg(dir),
+        )?;
+        let blocks = out
+            .stdout
+            .lines()
+            .nth(1)
+            .and_then(|row| row.split_whitespace().nth(3))
+            .and_then(|field| field.parse::<u64>().ok())
+            .ok_or_else(|| SysError::Parse {
+                program: "df".to_string(),
+                detail: format!(
+                    "no available-blocks field in the output for {}: {:?}",
+                    dir.display(),
+                    out.stdout
+                ),
+            })?;
+        Ok(blocks.saturating_mul(1024))
+    }
+
     /// Download `url` to `dest`.
     ///
     /// Through `curl` rather than a Rust HTTP client, which is a deliberate trade: a

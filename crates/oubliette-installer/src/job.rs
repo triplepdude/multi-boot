@@ -17,14 +17,27 @@ use crate::api::App;
 use crate::progress::Progress;
 
 /// What the UI posts to start an install.
-#[derive(Debug, Clone, serde::Deserialize)]
+/// What the page posts to start an install.
+///
+/// Not `Clone`: the passphrases in here are scrubbed on the way out, and a copy
+/// somewhere else would be a copy nothing scrubs.
+#[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobRequest {
     /// The plan to carry out.
     #[serde(flatten)]
     pub plan: crate::api::PlanRequest,
     /// One passphrase per container, keyed by container name.
-    pub passphrases: std::collections::HashMap<String, String>,
+    ///
+    /// Scrubbed and dropped by [`take_secrets`] as soon as the `ContainerSecret` list
+    /// is built, which is the only thing that should outlive this request. They were
+    /// left as ordinary heap `String`s and carried into the install thread for the
+    /// length of the whole install, then freed unscrubbed -- in a root process that
+    /// keeps running after the install, since the kiosk session lasts until the
+    /// machine is shut down. For a duress passphrase, whose entire value is that
+    /// nobody else knows it, freed heap in a long-lived root process is the wrong
+    /// place to leave it.
+    pub passphrases: std::collections::HashMap<String, Zeroizing<String>>,
     /// Must repeat `plan.device` exactly.
     ///
     /// A second, redundant statement of which disk to destroy. The UI fills it from
@@ -142,6 +155,48 @@ impl Job {
             self.progress.push(text);
         }
     }
+}
+
+/// Refuse an install whose downloads will not fit where they are staged.
+///
+/// Nothing compared the planned total against the staging filesystem, although
+/// `planned_downloads` carries the exact figure. On the live image the scratch
+/// directory is RAM-backed, so a 6 GB image on a 4 GB machine died with ENOSPC
+/// reported only as "could not download <name>" -- no hint that memory was the limit.
+/// The more insidious case is two images that just fit: the downloads succeed,
+/// provisioning starts, and the machine runs the long random fill under severe memory
+/// pressure, where an OOM kill leaves a half-provisioned disk.
+///
+/// The margin covers filesystem metadata and the slack between a catalog's recorded
+/// size and the file that arrives. A dry run reports an unbounded amount of space, so
+/// this never refuses one.
+fn check_scratch_space(
+    sys: &mut Sys<Live>,
+    scratch: &Path,
+    downloads: &[oubliette_catalog::Download],
+) -> Result<(), String> {
+    const MARGIN: u64 = 64 * 1024 * 1024;
+
+    let needed = downloads
+        .iter()
+        .try_fold(0u64, |total, d| total.checked_add(d.bytes))
+        .and_then(|total| total.checked_add(MARGIN))
+        .ok_or_else(|| "the selected images add up to more bytes than can be counted".to_string())?;
+
+    let free = sys
+        .free_bytes(scratch)
+        .map_err(|e| format!("could not check the free space on {}: {e}", scratch.display()))?;
+    if free >= needed {
+        return Ok(());
+    }
+    Err(format!(
+        "the images need {} of staging space but {} has {} free. Nothing was \
+         written to the disk.\n           Downloads are staged in that directory, which on the live image is held in \
+         memory; --scratch points it somewhere with more room.",
+        human(needed),
+        scratch.display(),
+        human(free),
+    ))
 }
 
 /// Fetch one image, leaving nothing behind if the transfer fails.
@@ -277,6 +332,11 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
         });
     }
 
+    // Dropped here, which scrubs each one, rather than carried into the install thread
+    // and held for the length of the install. `secrets` is the copy that is meant to
+    // outlive this function, and it zeroizes on drop of its own accord.
+    req.passphrases.clear();
+
     // Two containers sharing a passphrase is never intended and is dangerous: probing
     // returns the lowest matching slot, so a duress passphrase equal to the real one
     // would silently open the real volume instead. The command-line tool refuses this
@@ -367,6 +427,10 @@ fn run(
     // Where each selection's image ended up, in selection order.
     let mut staged: Vec<PathBuf> = Vec::new();
     let planned_downloads = app.downloads_for(&req.plan)?;
+    check_scratch_space(&mut sys, &app.scratch, &planned_downloads).map_err(|e| {
+        job.say(format!("error: {e}"));
+        e
+    })?;
     let mut downloads = planned_downloads.iter();
 
     for selection in &req.plan.selections {
@@ -711,7 +775,7 @@ mod tests {
         assert_eq!(req.plan.device, "/dev/sdb");
         assert_eq!(req.confirm_device, "/dev/sdb");
         assert_eq!(
-            req.passphrases.get("shared").map(String::as_str),
+            req.passphrases.get("shared").map(|p| p.as_str()),
             Some("hunter2")
         );
     }
@@ -747,6 +811,59 @@ mod tests {
             );
         }
         println!("this host mounts exFAT with -t {fstype}");
+    }
+
+    fn download(name: &str, bytes: u64) -> oubliette_catalog::Download {
+        oubliette_catalog::Download {
+            url: format!("https://example.invalid/{name}"),
+            name: name.to_string(),
+            bytes,
+            sha256: "0".repeat(64),
+        }
+    }
+
+    #[test]
+    fn an_install_whose_images_will_not_fit_the_scratch_is_refused_before_it_starts() {
+        // Nothing compared the planned total against the staging filesystem, so on
+        // the live image -- where that directory is RAM-backed -- the first download
+        // died with ENOSPC reported as nothing more than "could not download".
+        let mut sys = Sys::new(Live);
+        let free = sys.free_bytes(&std::env::temp_dir()).expect("df");
+        let too_much = vec![download("huge.iso", free.saturating_add(1))];
+
+        let Err(why) = check_scratch_space(&mut sys, &std::env::temp_dir(), &too_much) else {
+            panic!("{} free should not have fit {free}+1 bytes", free);
+        };
+        assert!(why.contains("staging space"), "{why}");
+        assert!(why.contains("Nothing was written to the disk."), "{why}");
+        assert!(why.contains(&std::env::temp_dir().display().to_string()), "{why}");
+    }
+
+    #[test]
+    fn an_install_that_fits_is_not_refused() {
+        // The other side: a real figure from a real filesystem must pass, or this
+        // check would simply block every install.
+        let mut sys = Sys::new(Live);
+        let tiny = vec![download("small.iso", 1024)];
+        assert_eq!(
+            check_scratch_space(&mut sys, &std::env::temp_dir(), &tiny),
+            Ok(())
+        );
+        // And an install with nothing to download needs no space at all.
+        assert_eq!(
+            check_scratch_space(&mut sys, &std::env::temp_dir(), &[]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn image_sizes_that_do_not_add_up_are_refused_rather_than_wrapped() {
+        let mut sys = Sys::new(Live);
+        let absurd = vec![download("a.iso", u64::MAX), download("b.iso", u64::MAX)];
+        let Err(why) = check_scratch_space(&mut sys, &std::env::temp_dir(), &absurd) else {
+            panic!("that total should not have been accepted");
+        };
+        assert!(why.contains("more bytes than can be counted"), "{why}");
     }
 
     #[test]

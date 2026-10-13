@@ -38,6 +38,20 @@ impl<'a> InUse<'a> {
     }
 }
 
+/// What the running system has committed, as read from `/proc` and sysfs.
+struct Committed {
+    /// Disk kernel name, and why it must not be written.
+    disks: Vec<(String, String)>,
+    /// A ZFS pool is imported.
+    ///
+    /// Tracked as a flag rather than as disk names because a pool's members cannot be
+    /// named from `/proc`: ZFS reports a pool or dataset name as the mount source --
+    /// `rpool/ROOT/pve-1` -- which is not a device at all, and it creates no
+    /// device-mapper holder or `slaves/` entry to follow. So the pool's disks were not
+    /// blocked, and nothing about a ZFS root was visible here at all.
+    zfs_imported: bool,
+}
+
 /// A disk that could be a target.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Disk {
@@ -94,7 +108,7 @@ pub fn is_virtual(name: &str) -> bool {
 /// a fixture directory, which is the only way to check the "do not offer the disk you
 /// booted from" rule without a live boot.
 pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
-    let in_use = disks_in_use(sys, in_use);
+    let committed = disks_in_use(sys, in_use);
     let block = sys.join("block");
     let Ok(entries) = std::fs::read_dir(&block) else {
         return Vec::new();
@@ -115,6 +129,7 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
         let vendor = attr(&dir, "device/vendor").unwrap_or_default();
         let model = attr(&dir, "device/model").unwrap_or_default();
         let label = format!("{vendor} {model}").trim().to_string();
+        let removable = attr(&dir, "removable").as_deref() == Some("1");
         disks.push(Disk {
             path: format!("/dev/{name}"),
             bytes: sectors * SYSFS_SECTOR,
@@ -123,15 +138,29 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
             } else {
                 label
             },
-            removable: attr(&dir, "removable").as_deref() == Some("1"),
+            removable,
             rotational: attr(&dir, "queue/rotational").as_deref() != Some("0"),
             // A mount or a swap gives the better message, so `holders/` is only
-            // consulted when neither had anything to say about this disk.
-            blocked: in_use
+            // consulted when neither had anything to say about this disk, and the
+            // blanket ZFS rule only when nothing else did.
+            blocked: committed
+                .disks
                 .iter()
                 .find(|(disk, _)| *disk == name)
                 .map(|(_, why)| why.clone())
-                .or_else(|| held_by(sys, &name)),
+                .or_else(|| held_by(sys, &name))
+                .or_else(|| {
+                    // A pool's members cannot be identified, so the only safe answer
+                    // is to offer no fixed disk while one is imported. The stick this
+                    // tool exists to write is removable and is still offered.
+                    (committed.zfs_imported && !removable).then(|| {
+                        "in use: a ZFS pool is imported on this machine, and a pool's \
+                         member disks cannot be told apart from /proc, so no fixed \
+                         disk is offered while one is. The command-line tool will \
+                         write a disk you name."
+                            .to_string()
+                    })
+                }),
             name,
         });
     }
@@ -153,8 +182,9 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
 ///
 /// Returns parent disk names, not partition names: a mount of `/dev/sdb1` blocks
 /// `sdb` as a whole, because the install rewrites the partition table.
-fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Vec<(String, String)> {
+fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Committed {
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut zfs_imported = false;
     // Swap first, so that a disk carrying both swap and a mount ends up described by
     // the mount, which is the more useful thing to tell someone.
     //
@@ -182,10 +212,28 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Vec<(String, String)> {
         let (Some(source), Some(target)) = (f.next(), f.next()) else {
             continue;
         };
+        let fstype = f.next().unwrap_or_default();
         if !source.starts_with("/dev/") {
+            // Not a device, so there is nothing here to resolve -- with one exception
+            // that matters: a ZFS mount source is a pool or dataset name, and a pool
+            // whose members cannot be named is still a pool whose disks must not be
+            // erased.
+            zfs_imported |= fstype == "zfs";
             continue;
         }
-        let disks = backing_disks(sys, source.trim_start_matches("/dev/"));
+        let member = source.trim_start_matches("/dev/");
+        let mut disks = backing_disks(sys, member);
+        if fstype == "btrfs" {
+            // btrfs reports one device as the mount source however many it spans,
+            // which is why `btrfs filesystem show` exists.
+            for sibling in btrfs_siblings(sys, member) {
+                for disk in backing_disks(sys, &sibling) {
+                    if !disks.contains(&disk) {
+                        disks.push(disk);
+                    }
+                }
+            }
+        }
         if disks.is_empty() {
             continue;
         }
@@ -212,7 +260,60 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Vec<(String, String)> {
             }
         }
     }
-    out
+    Committed {
+        disks: out,
+        zfs_imported,
+    }
+}
+
+/// The other disks a mounted btrfs spans, given one device it was mounted by.
+///
+/// A multi-device btrfs names a single device as its mount source, so every other
+/// member was left unblocked: on a RAID1 root over `sda1` and `sdb1`, `/proc/mounts`
+/// says `/dev/sda1`, `sda` was blocked, and `sdb` was offered as an install target --
+/// erasing it destroys half of the running root filesystem, and under a `single` or
+/// `raid0` profile, data that exists nowhere else.
+///
+/// Neither `slaves/` nor `holders/` helps, because btrfs creates no device-mapper
+/// device of its own. The kernel publishes the member list under
+/// `/sys/fs/btrfs/<fsid>/devices/` instead, so the filesystem is found by looking for
+/// the one whose members include the device it was mounted by.
+///
+/// Each entry is read both by its own name and, when it is a symlink, by where it
+/// points, so this does not depend on which of the two the kernel chose.
+fn btrfs_siblings(sys: &Path, member: &str) -> Vec<String> {
+    let Ok(filesystems) = std::fs::read_dir(sys.join("fs/btrfs")) else {
+        return Vec::new();
+    };
+    for fs in filesystems.flatten() {
+        let members = device_names(&fs.path().join("devices"));
+        if members.iter().any(|m| m == member) {
+            return members.into_iter().filter(|m| m != member).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The kernel device names listed in a directory of device entries.
+fn device_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for e in entries.flatten() {
+        let by_name = e.file_name().to_string_lossy().into_owned();
+        // Where it points, when it points anywhere, so an entry named something other
+        // than the device still resolves.
+        let by_link = std::fs::canonicalize(e.path())
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        for name in [Some(by_name), by_link].into_iter().flatten() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// Every whole disk that `dev` ultimately rests on.
@@ -469,6 +570,19 @@ mod tests {
             self
         }
 
+        /// A btrfs filesystem spanning `members`, as the kernel publishes it: one
+        /// directory per filesystem id, holding one symlink per member device.
+        fn btrfs(&self, fsid: &str, members: &[&str]) -> &Self {
+            let d = self.root.join("fs/btrfs").join(fsid).join("devices");
+            std::fs::create_dir_all(&d).unwrap();
+            for m in members {
+                let target = std::fs::canonicalize(self.root.join("class/block").join(m))
+                    .unwrap_or_else(|_| self.root.join("block").join(m));
+                let _ = std::os::unix::fs::symlink(target, d.join(m));
+            }
+            self
+        }
+
         /// An md array with no `slaves/`, for the cases where only its own identity
         /// matters.
         fn md_level(&self, name: &str, level: &str) -> &Self {
@@ -477,6 +591,87 @@ mod tests {
             std::fs::write(d.join("md/level"), format!("{level}\n")).unwrap();
             self
         }
+    }
+
+    #[test]
+    fn a_multi_device_btrfs_blocks_every_disk_it_spans() {
+        // btrfs names one device as its mount source however many it spans, so on a
+        // RAID1 root over sda1 and sdb1 only sda was blocked and sdb was offered for
+        // erasure -- which destroys half the running root filesystem. There is no
+        // device-mapper device to follow, so `slaves/` and `holders/` see nothing; the
+        // member list is published under /sys/fs/btrfs instead.
+        let f = Fixture::new("btrfs-raid");
+        f.disk("sda", 2048, false, "Half A")
+            .disk("sdb", 2048, false, "Half B")
+            .disk("sdc", 1024, true, "Stick")
+            .partition("sda", "sda1")
+            .partition("sdb", "sdb1")
+            .btrfs("3f1c-uuid", &["sda1", "sdb1"]);
+        let disks = enumerate(&f.root, InUse::mounted("/dev/sda1 / btrfs rw 0 0\n"));
+        for name in ["sda", "sdb"] {
+            let d = disks.iter().find(|d| d.name == name).unwrap();
+            assert_eq!(
+                d.blocked.as_deref(),
+                Some("in use: something is mounted from it at /"),
+                "{name}"
+            );
+        }
+        assert!(disks.iter().any(|d| d.name == "sdc" && d.usable()));
+    }
+
+    #[test]
+    fn a_single_device_btrfs_blocks_only_its_own_disk() {
+        // The other side: the sibling lookup must not reach a filesystem this mount
+        // has nothing to do with.
+        let f = Fixture::new("btrfs-single");
+        f.disk("sda", 2048, false, "Mine")
+            .disk("sdb", 2048, false, "Someone else's")
+            .partition("sda", "sda1")
+            .partition("sdb", "sdb1")
+            .btrfs("aaaa-uuid", &["sda1"])
+            .btrfs("bbbb-uuid", &["sdb1"]);
+        let disks = enumerate(&f.root, InUse::mounted("/dev/sda1 /data btrfs rw 0 0\n"));
+        assert!(!disks.iter().find(|d| d.name == "sda").unwrap().usable());
+        assert!(disks.iter().find(|d| d.name == "sdb").unwrap().usable());
+    }
+
+    #[test]
+    fn an_imported_zfs_pool_takes_every_fixed_disk_off_the_list() {
+        // A ZFS mount source is a pool or dataset name, not a device, so it was
+        // skipped outright and a ZFS root blocked nothing at all. A pool's members
+        // cannot be named from /proc and ZFS creates no holder to follow, so the only
+        // safe answer is to offer no fixed disk while a pool is imported -- the
+        // removable stick this tool exists to write is still offered.
+        let f = Fixture::new("zfs");
+        f.disk("sda", 2048, false, "Pool member")
+            .disk("sdb", 2048, false, "Pool member")
+            .disk("sdc", 1024, true, "Stick");
+        let disks = enumerate(
+            &f.root,
+            InUse::mounted("rpool/ROOT/pve-1 / zfs rw,noatime 0 0\n"),
+        );
+        for name in ["sda", "sdb"] {
+            let d = disks.iter().find(|d| d.name == name).unwrap();
+            assert!(
+                d.blocked.as_deref().is_some_and(|w| w.contains("ZFS pool")),
+                "{name} was {:?}",
+                d.blocked
+            );
+        }
+        let stick = disks.iter().find(|d| d.name == "sdc").unwrap();
+        assert!(stick.usable(), "{:?}", stick.blocked);
+    }
+
+    #[test]
+    fn a_pseudo_filesystem_is_still_not_a_reason_to_block_anything() {
+        // The ZFS rule keys on the filesystem type, so every other non-device mount
+        // source has to go on being ignored.
+        let f = Fixture::new("pseudo");
+        f.disk("sda", 2048, false, "Fixed");
+        let mounts = "proc /proc proc rw 0 0\n\
+                      tmpfs /run tmpfs rw 0 0\n\
+                      cgroup2 /sys/fs/cgroup cgroup2 rw 0 0\n";
+        assert!(enumerate(&f.root, InUse::mounted(mounts))[0].usable());
     }
 
     #[test]

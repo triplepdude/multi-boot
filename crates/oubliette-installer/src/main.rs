@@ -29,7 +29,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let mut port = DEFAULT_PORT;
-    let mut scratch = PathBuf::from("/var/tmp/oubliette");
+    let mut scratch = PathBuf::from("/var/lib/oubliette");
     let mut catalog_path: Option<PathBuf> = None;
     let mut trust_keys: Vec<String> = Vec::new();
     let mut unsigned_catalog = false;
@@ -227,7 +227,10 @@ oubliette-installer — the oubliette graphical installer
                         [--print-token]
 
 Serves the installer UI on http://127.0.0.1:7865/ by default. Downloads are staged in
-the scratch directory, which must have room for every image selected.
+the scratch directory, which must have room for every image selected; it is measured
+against the planned total before the first download rather than filling up part way
+through. On a live image that directory is held in memory, so the machine's RAM is the
+limit unless --scratch points somewhere with a writable disk.
 
 A catalog supplied with --catalog must carry a detached signature beside it, as
 <FILE>.sig, from a key this build trusts. Per-entry digests stop a tampered image;
