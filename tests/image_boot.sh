@@ -166,25 +166,37 @@ ok "systemd accepted every setting in our unit files"
 # systemd starts" as property 3 of this run. The two checks above it are negative-only
 # and are both satisfied by a console with no kernel output at all: one fails on error
 # patterns, the other only on a systemd warning that also names a file of ours.
-if ! console | grep -qE "Linux version [0-9]"; then
-    echo "FAIL: no kernel ever started -- GRUB ran but the boot went no further." >&2
+#
+# Not "Linux version", though, which is what this looked for first and could never
+# find: CMDLINE in image/build.sh carries `quiet`, and `quiet` suppresses exactly that
+# line. Every successful boot of this image failed the check. It was written against a
+# console log composed by hand rather than against a real boot, which is the same
+# mistake as a test that cannot fail -- only inverted, so it cannot pass.
+#
+# What proves the kernel booted on a quiet boot is userspace running: systemd cannot
+# be PID 1 without a kernel under it. "Linux version" stays in the pattern because a
+# boot with `quiet` removed does print it, and that is a legitimate way to run this.
+if ! console | grep -qE "Linux version [0-9]|systemd\[1\]|\[  OK  \]|Reached target"; then
+    echo "FAIL: the boot never reached userspace -- GRUB ran and nothing came after." >&2
     echo "The last 30 lines of the console:" >&2
     console | tail -30 >&2
     exit 1
 fi
-ok "the kernel started: $(console | grep -oE "Linux version [0-9][^ ]*" | head -1)"
+ok "the kernel booted and userspace came up"
 
-# And that the boot got far enough for userspace to come up, which is the rest of
-# property 3. live-boot mounting the squashfs is what stands between the two, and
-# without this a kernel that panicked looking for it still passed.
-if ! console | grep -qE "systemd\[1\]|Reached target|Started .*oubliette|login:"; then
-    echo "FAIL: the kernel started but userspace never did -- live-boot probably did" >&2
-    echo "not find /live/filesystem.squashfs." >&2
+# And that this image's own reason for existing started, which is the rest of
+# property 3: live-boot had to find and mount /live/filesystem.squashfs for the unit
+# to exist at all, so this covers that too, and it is specific to this image rather
+# than to any Linux that boots.
+if ! console | grep -qE "Started oubliette-installer\.service|Starting oubliette-installer\.service"; then
+    echo "FAIL: userspace came up but oubliette-installer.service never started." >&2
+    echo "Either live-boot did not find /live/filesystem.squashfs, or the unit is" >&2
+    echo "not enabled in the image." >&2
     echo "The last 30 lines of the console:" >&2
     console | tail -30 >&2
     exit 1
 fi
-ok "userspace came up, so live-boot found the squashfs"
+ok "oubliette-installer.service started, so the squashfs mounted and the unit is enabled"
 
 # ============================================================ run 2: the booted system
 
