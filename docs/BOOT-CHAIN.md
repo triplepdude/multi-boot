@@ -176,6 +176,27 @@ directory depends on the dracut version, and this is a genuine trap:
 with `/etc/dracut/hooks` only from 110. A hook dropped in the wrong one is silently
 ignored. Hook scripts are **sourced**, so they must `return`, not `exit`.
 
+There is a second trap inside the first, and the archive fell into it. On ≥102 the
+`/lib/dracut/hooks` spelling still works, because dracut creates the real directory at
+`/var/lib/dracut/hooks` and then symlinks the old path to it for compatibility — and
+since `/lib` is itself a link to `usr/lib` on a merged-`/usr` host, that compatibility
+link lands at `usr/lib/dracut/hooks`. So the old path is not a directory any more, and
+a cpio **directory** entry at a symlink's path is a conflict the kernel resolves by
+deleting the link: `do_name` calls `clean_path`, which unlinks before `init_mkdir`.
+The archive declared `usr/lib/dracut/hooks` a directory, which replaced the link with
+a fresh empty one holding only our own hook, so dracut's `hookdir=/lib/dracut/hooks`
+could no longer see a single hook the distribution shipped — including
+`31-parse-iso-scan.sh` and `parse-dmsquash-live.sh`. No root was found and the boot
+ended in the emergency shell.
+
+Measured on Linux 6.12.107 under qemu against a fixture laid out as ≥103 does it.
+Without the archive, `/usr/lib/dracut/hooks` is a symlink and `/lib/dracut/hooks` lists
+both `cmdline` and `pre-mount`; with it, the path became a real directory and `cmdline`
+was gone. The hook now goes to `var/lib/dracut/hooks/pre-mount/`, which every dracut
+makes as a real directory, and the ≤057 spelling is shipped as a *file* with no
+directory entry above it — so on ≥102 it follows the distribution's symlink to the same
+place, and on an initramfs with no dracut the kernel skips it and carries on.
+
 ### Nothing creates the thing inside the container, so provisioning does
 
 The unlock gets you a block device. Every one of the three families then looks for a
@@ -284,7 +305,8 @@ persistence entry in the generated menu. Seven files:
 | `/usr/lib/oubliette/oubliette-unlock` | the helper. Statically linked against musl, so it needs none of the distribution's libraries |
 | `/usr/lib/oubliette/prompt.sh` | the passphrase prompt, shared by both hooks |
 | `/etc/oubliette/boot.conf` | salt, KDF parameters, payload UUID. Public information; [ARCHITECTURE.md](ARCHITECTURE.md) says why |
-| `/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh` | dracut runs every `.sh` in its hook directories |
+| `/var/lib/dracut/hooks/pre-mount/05-oubliette.sh` | dracut runs every `.sh` in its hook directories. The `var/lib` spelling because that is the real directory on ≥102 and `usr/lib/dracut/hooks` is the compatibility symlink to it; see the trap above |
+| `/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh` | the same hook where ≤057 looks for it, written as a file with no directory entry of its own |
 | `/scripts/casper-premount/05oubliette` | casper's hook stage, before `find_cow_device` |
 | `/scripts/live-premount/05oubliette` | live-boot's equivalent, the same file |
 | `/conf/conf.d/oubliette` | rewrites initramfs-tools' `ORDER` at runtime, which is the only way the two hooks above ever run |

@@ -27,7 +27,8 @@
 //! | `/usr/lib/oubliette/oubliette-unlock` | the helper. Statically linked, so it needs none of the distribution's libraries |
 //! | `/usr/lib/oubliette/prompt.sh` | the passphrase prompt, shared by both hooks |
 //! | `/etc/oubliette/boot.conf` | salt, KDF parameters, payload UUID. Public information; see `docs/ARCHITECTURE.md` |
-//! | `/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh` | dracut runs every `.sh` in its hook directories. `/usr/lib` rather than `/lib`, because `/lib` is a symlink in a Fedora initramfs and an archive entry for a *directory* at a symlink's path is a conflict |
+//! | `/var/lib/dracut/hooks/pre-mount/05-oubliette.sh` | dracut runs every `.sh` in its hook directories. `/var/lib` because that is the real directory in dracut-ng ≥ 102 and `/usr/lib/dracut/hooks` is the compatibility *symlink* to it — and an archive entry for a *directory* at a symlink's path is a conflict the kernel resolves by deleting the link, taking every hook the distribution shipped with it |
+//! | `/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh` | the same hook where dracut ≤ 057 (RHEL 9) looks for it. A file with no directory entry, so on ≥ 102 it follows the symlink to the path above and on a non-dracut initramfs it is skipped |
 //! | `/scripts/casper-premount/05oubliette` | casper's hook stage, before `find_cow_device` |
 //! | `/scripts/live-premount/05oubliette` | live-boot's equivalent, same file |
 //! | `/conf/conf.d/oubliette` | rewrites initramfs-tools' `ORDER` at runtime, which is the only way the two hooks above ever run. See that file |
@@ -54,6 +55,17 @@ pub const ARCHIVE_ESP_PATH: &str = "/EFI/oubliette/oubliette.img";
 
 /// Where the helper is installed inside the archive.
 pub const HELPER_PATH: &str = "usr/lib/oubliette/oubliette-unlock";
+
+/// Where the dracut pre-mount hook goes, for dracut-ng >= 102.
+///
+/// Under `var/lib`, which every dracut version makes as a real directory. See the
+/// entry list in [`archive`] for why the `usr/lib` spelling cannot be used for the
+/// directory.
+pub const DRACUT_HOOK_PATH: &str = "var/lib/dracut/hooks/pre-mount/05-oubliette.sh";
+
+/// The same hook at the location dracut <= 057 reads, written as a file with no
+/// directory entry of its own. See [`archive`].
+pub const DRACUT_HOOK_PATH_LEGACY: &str = "usr/lib/dracut/hooks/pre-mount/05-oubliette.sh";
 
 /// The shared prompt, sourced by both hooks.
 const PROMPT: &str = include_str!("../../../boot/initramfs/prompt.sh");
@@ -135,20 +147,73 @@ pub fn archive(helper: &[u8], boot_conf: &str) -> Result<Vec<u8>, ArchiveError> 
             mode: 0o644,
             data: PROMPT.as_bytes(),
         },
+        // The dracut hook, under `var/lib` because that is a real directory in every
+        // dracut and `usr/lib/dracut/hooks` is not.
+        //
+        // dracut-ng >= 102 does `mkdir -p $initdir/var/lib/dracut/hooks` and then
+        // `ln_r /var/lib/dracut/hooks /lib/dracut/hooks` -- "symlink to old hooks
+        // location for compatibility" -- and since `/lib` is itself a symlink to
+        // `usr/lib` on a merged-/usr host, the link lands at `usr/lib/dracut/hooks`.
+        // A `Dir` entry at that path is a type conflict, and the kernel resolves it by
+        // deleting what is there: `do_name` calls `clean_path`, which `init_unlink`s
+        // the symlink before `init_mkdir` runs. The module header above had the right
+        // rule -- "an archive entry for a *directory* at a symlink's path is a
+        // conflict" -- and applied it one level too shallow.
+        //
+        // What that cost: dracut's `hookdir=/lib/dracut/hooks` then resolved to a fresh
+        // empty directory holding only our own hook, so every hook the distribution
+        // shipped became unreachable. `source_hook cmdline` found nothing,
+        // `parse-dmsquash-live.sh` and `31-parse-iso-scan.sh` never ran, no root was
+        // found, and the boot ended in the dracut emergency shell -- worse than the
+        // silent RAM-overlay fallback this design set out to avoid, because the image
+        // did not boot at all. Measured on Linux 6.12.107 under qemu against a fixture
+        // laid out as dracut >= 103 does it: without this archive
+        // `/usr/lib/dracut/hooks` is a SYMLINK and `/lib/dracut/hooks` lists both
+        // `cmdline` and `pre-mount`; with it, the path is a DIR and `cmdline` is gone.
+        //
+        // docs/BOOT-CHAIN.md:175 already named this as "a genuine trap... A hook
+        // dropped in the wrong one is silently ignored" and gave both locations; the
+        // code shipped only one, and it was the one that also destroys the link.
         Entry::Dir {
-            path: "usr/lib/dracut",
+            path: "var",
             mode: 0o755,
         },
         Entry::Dir {
-            path: "usr/lib/dracut/hooks",
+            path: "var/lib",
             mode: 0o755,
         },
         Entry::Dir {
-            path: "usr/lib/dracut/hooks/pre-mount",
+            path: "var/lib/dracut",
+            mode: 0o755,
+        },
+        Entry::Dir {
+            path: "var/lib/dracut/hooks",
+            mode: 0o755,
+        },
+        Entry::Dir {
+            path: "var/lib/dracut/hooks/pre-mount",
             mode: 0o755,
         },
         Entry::File {
-            path: "usr/lib/dracut/hooks/pre-mount/05-oubliette.sh",
+            path: DRACUT_HOOK_PATH,
+            mode: 0o755,
+            data: DRACUT_HOOK.as_bytes(),
+        },
+        // And the same hook at the pre-102 location, for dracut <= 057 (RHEL 9, which
+        // docs/BOOT-CHAIN.md:142 names as a target), where `hookdir=/lib/dracut/hooks`
+        // is a real directory rather than a link and a hook under `var/lib` alone would
+        // never be sourced.
+        //
+        // As a `File` with no `Dir` entry above it, which is what makes it safe in all
+        // three shapes. On dracut <= 057 the directory already exists and the hook
+        // lands in it. On >= 102 the path is the distribution's symlink, so the write
+        // follows it to `var/lib/dracut/hooks/pre-mount/05-oubliette.sh` -- the same
+        // file written twice, and the link survives because no entry declares a
+        // different type at its path. On an initramfs with no dracut at all the parent
+        // does not exist, and the kernel's unpacker skips the entry: `do_name` returns
+        // 0 when `filp_open` fails, so unpacking continues. All three measured.
+        Entry::File {
+            path: DRACUT_HOOK_PATH_LEGACY,
             mode: 0o755,
             data: DRACUT_HOOK.as_bytes(),
         },
@@ -241,6 +306,35 @@ mod tests {
         }
     }
 
+    /// Just the directory entries, by mode bits.
+    fn dir_paths(bytes: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at + 110 <= bytes.len() {
+            let field = |n: usize| -> u64 {
+                let s = std::str::from_utf8(&bytes[at + 6 + n * 8..at + 6 + n * 8 + 8]).unwrap();
+                u64::from_str_radix(s, 16).unwrap()
+            };
+            let mode = field(1);
+            let size = field(6) as usize;
+            let namesize = field(11) as usize;
+            at += 110;
+            let path = String::from_utf8(bytes[at..at + namesize - 1].to_vec()).unwrap();
+            at += namesize;
+            at += (4 - at % 4) % 4;
+            if path == "TRAILER!!!" {
+                return out;
+            }
+            at += size;
+            at += (4 - at % 4) % 4;
+            // S_IFDIR
+            if mode & 0o170000 == 0o040000 {
+                out.push(path);
+            }
+        }
+        out
+    }
+
     #[test]
     fn the_archive_carries_every_file_each_family_needs() {
         let bytes = archive(ELF, CONF).expect("archive");
@@ -249,8 +343,10 @@ mod tests {
             "usr/lib/oubliette/oubliette-unlock",
             "usr/lib/oubliette/prompt.sh",
             "etc/oubliette/boot.conf",
-            // dracut reads every .sh in its hook directories.
-            "usr/lib/dracut/hooks/pre-mount/05-oubliette.sh",
+            // dracut reads every .sh in its hook directories. Both spellings: the
+            // `var/lib` one for dracut-ng >= 102 and the `usr/lib` one for <= 057.
+            DRACUT_HOOK_PATH,
+            DRACUT_HOOK_PATH_LEGACY,
             // casper and live-boot, which share one script.
             "scripts/casper-premount/05oubliette",
             "scripts/live-premount/05oubliette",
@@ -269,14 +365,70 @@ mod tests {
         // The format requires it, and the kernel's unpacker will not create a missing
         // parent: the file is simply dropped, which would leave an archive that looks
         // complete and unlocks nothing.
+        //
+        // With exactly one deliberate exception, listed rather than skipped so that a
+        // second unparented entry still fails this test. The pre-102 dracut hook is
+        // written with no directory entry above it *because* a `Dir` at
+        // `usr/lib/dracut/hooks` destroys the compatibility symlink that dracut-ng
+        // >= 102 puts there, taking every hook the distribution shipped with it. Being
+        // dropped is the correct outcome for this one file on an initramfs that has no
+        // dracut: measured on Linux 6.12.107, the entry is skipped and unpacking
+        // continues, with the helper, boot.conf and the casper hook all still landing.
+        let unparented_on_purpose = [DRACUT_HOOK_PATH_LEGACY];
+
         let bytes = archive(ELF, CONF).expect("archive");
         let got = paths(&bytes);
         for (i, path) in got.iter().enumerate() {
+            if unparented_on_purpose.contains(&path.as_str()) {
+                continue;
+            }
             if let Some((parent, _)) = path.rsplit_once('/') {
                 let at = got.iter().position(|p| p == parent);
                 let at = at.unwrap_or_else(|| panic!("{path} has no entry for {parent}"));
                 assert!(at < i, "{parent} comes after {path}");
             }
+        }
+
+        // And the exception has to still be in the archive, or the carve-out above
+        // would quietly cover a hook that stopped being shipped at all.
+        for path in unparented_on_purpose {
+            assert!(
+                got.contains(&path.to_string()),
+                "{path} is not in the archive"
+            );
+        }
+    }
+
+    #[test]
+    fn no_directory_entry_sits_where_a_distribution_keeps_a_symlink() {
+        // The bug this exists for. dracut-ng >= 102 creates
+        // `/var/lib/dracut/hooks` and then symlinks `/lib/dracut/hooks` to it for
+        // compatibility; `/lib` is itself a link to `usr/lib` on a merged-/usr host, so
+        // the compatibility link lands at `usr/lib/dracut/hooks`. A `Dir` entry at that
+        // path is a type conflict, and the kernel resolves it by unlinking the symlink
+        // and making a real directory -- after which dracut's own
+        // `hookdir=/lib/dracut/hooks` resolves to our empty directory and every hook
+        // the distribution shipped is unreachable. No root is found and the boot ends
+        // in the emergency shell.
+        //
+        // Measured on Linux 6.12.107 under qemu, against a fixture laid out as dracut
+        // >= 103 does it. Before: `/usr/lib/dracut/hooks` became a DIR and
+        // `/lib/dracut/hooks/cmdline` -- holding `31-parse-iso-scan.sh` -- was
+        // unreadable. After: the symlink survives and both hook directories are intact.
+        let bytes = archive(ELF, CONF).expect("archive");
+        for path in dir_paths(&bytes) {
+            assert_ne!(
+                path, "usr/lib/dracut/hooks",
+                "a Dir entry here deletes the distribution's hook symlink"
+            );
+            // `usr/lib` and `lib` are symlinked around on merged-/usr hosts too. We do
+            // need `usr/lib` itself, which every distribution has as a real directory
+            // (or as the target of the `lib` link), but nothing below `usr/lib/dracut`.
+            assert!(
+                !path.starts_with("usr/lib/dracut/"),
+                "{path}: nothing under usr/lib/dracut may be a Dir entry"
+            );
+            assert_ne!(path, "lib", "lib is a symlink in every modern initramfs");
         }
     }
 
@@ -316,7 +468,8 @@ mod tests {
         }
         for exec in [
             "usr/lib/oubliette/oubliette-unlock",
-            "usr/lib/dracut/hooks/pre-mount/05-oubliette.sh",
+            DRACUT_HOOK_PATH,
+            DRACUT_HOOK_PATH_LEGACY,
             "scripts/casper-premount/05oubliette",
             "scripts/live-premount/05oubliette",
         ] {

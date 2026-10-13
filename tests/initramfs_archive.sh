@@ -163,13 +163,16 @@ scripts/live-premount
 scripts/live-premount/05oubliette
 usr
 usr/lib
-usr/lib/dracut
-usr/lib/dracut/hooks
-usr/lib/dracut/hooks/pre-mount
 usr/lib/dracut/hooks/pre-mount/05-oubliette.sh
 usr/lib/oubliette
 usr/lib/oubliette/oubliette-unlock
 usr/lib/oubliette/prompt.sh
+var
+var/lib
+var/lib/dracut
+var/lib/dracut/hooks
+var/lib/dracut/hooks/pre-mount
+var/lib/dracut/hooks/pre-mount/05-oubliette.sh
 EOF
 sort -o "$WORK/expected" "$WORK/expected"
 diff -u "$WORK/expected" "$WORK/listing" > "$WORK/listing.diff" 2>&1 ||
@@ -186,7 +189,7 @@ mode_of() { stat -c '%a' "$WORK/unpacked/$1"; }
 for entry in \
     'usr/lib/oubliette/oubliette-unlock 755' \
     'usr/lib/oubliette/prompt.sh 644' \
-    'usr/lib/dracut/hooks/pre-mount/05-oubliette.sh 755' \
+    'var/lib/dracut/hooks/pre-mount/05-oubliette.sh 755' \
     'etc/oubliette/boot.conf 644' \
     'scripts/casper-premount/05oubliette 755' \
     'scripts/live-premount/05oubliette 755' \
