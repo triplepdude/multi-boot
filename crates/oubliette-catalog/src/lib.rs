@@ -455,6 +455,12 @@ pub enum PlanError {
     /// Nothing was selected.
     #[error("no operating systems selected")]
     NothingSelected,
+    /// The container sizes do not add up to a representable number of bytes.
+    #[error(
+        "the persistence containers add up to more bytes than a 64-bit count can \
+         hold, so no device could hold them"
+    )]
+    PersistenceTotalTooLarge,
     /// A per-OS container was below the usable minimum.
     #[error(
         "{name:?} asked for {bytes} bytes of its own encrypted persistence, below the \
@@ -833,7 +839,16 @@ pub fn plan(
         c.slot = i;
     }
 
-    let persistence_bytes: u64 = containers.iter().map(|c| c.bytes).sum();
+    // `checked_add` rather than `sum`, which is unchecked: these sizes come straight
+    // off an HTTP request body with no bounds of their own, and the total is what the
+    // "device too small" check below is compared against. With overflow checks on, a
+    // crafted body panicked the connection thread here and the client got no response
+    // at all; with them off the total wrapped, and the guard meant to refuse an
+    // oversized install was fed wrapped arithmetic.
+    let persistence_bytes = containers
+        .iter()
+        .try_fold(0u64, |total, c| total.checked_add(c.bytes))
+        .ok_or(PlanError::PersistenceTotalTooLarge)?;
 
     let mut recipe = Recipe::new(opts.name.clone(), opts.device_bytes);
     recipe.vault_slots = opts.vault_slots;
@@ -1102,6 +1117,26 @@ mod tests {
         assert!(
             err.to_string().contains("shared encryption"),
             "advice missing: {err}"
+        );
+    }
+
+    #[test]
+    fn container_sizes_that_do_not_add_up_are_refused_rather_than_wrapped() {
+        // These sizes come straight off an HTTP request body with no bounds of their
+        // own. The total was a plain `sum`: with overflow checks on, a crafted body
+        // panicked the connection thread and the client got no response at all, and
+        // with them off it wrapped -- and the wrapped total was what the "device too
+        // small" guard was then compared against.
+        let sels = vec![
+            pick("ubuntu-24-04", Encryption::PerOs, u64::MAX),
+            pick("debian-13", Encryption::PerOs, u64::MAX),
+        ];
+        let err = plan(&catalog(), &sels, &opts(128)).expect_err("should refuse");
+        assert_eq!(
+            err,
+            PlanError::PersistenceTotalTooLarge,
+            "the total must be refused on its own terms, not be allowed to wrap into \
+             whatever the next check happens to make of it"
         );
     }
 

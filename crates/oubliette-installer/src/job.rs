@@ -144,6 +144,47 @@ impl Job {
     }
 }
 
+/// Fetch one image, leaving nothing behind if the transfer fails.
+///
+/// curl keeps whatever it managed to write, so a transfer cut off part way left a
+/// fraction of an image under the name a whole one would have -- in a directory that
+/// is RAM-backed on the live image and that nothing ever cleans, and which the user is
+/// then offered by name if they go looking for a local image to add. The
+/// digest-mismatch branch in the caller already deletes for exactly this reason: "a
+/// half-trusted image with a correct name is exactly the thing that gets used later by
+/// mistake". The path that produces such a file follows the same policy.
+fn fetch_image(
+    sys: &mut Sys<Live>,
+    url: &str,
+    dest: &Path,
+    name: &str,
+) -> Result<(), String> {
+    match sys.fetch(url, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(dest);
+            Err(format!(
+                "could not download {name}: {e}. The partial file was discarded."
+            ))
+        }
+    }
+}
+
+/// What a caught panic says, for the one message a reader will see.
+///
+/// `panic!` with a literal yields a `&str` payload and `panic!` with a format yields a
+/// `String`; anything else is a payload this cannot read, and saying so is better than
+/// an empty message.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        return (*s).to_string();
+    }
+    if let Some(s) = panic.downcast_ref::<String>() {
+        return s.clone();
+    }
+    "an unknown failure".to_string()
+}
+
 /// Refuse a target that is gone, in use, or no longer the disk that was confirmed.
 ///
 /// `confirmed` is the disk as it looked when the install was accepted; passing it makes
@@ -193,7 +234,7 @@ fn same_disk(was: &crate::disks::Disk, now: &crate::disks::Disk) -> Result<(), S
 }
 
 /// Start an install, if one is not already running.
-pub fn start(app: &Arc<App>, req: JobRequest) -> Result<(), String> {
+pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
     if req.confirm_device != req.plan.device || req.plan.device.is_empty() {
         return Err("the confirmation did not match the disk to be erased".to_string());
     }
@@ -203,6 +244,14 @@ pub fn start(app: &Arc<App>, req: JobRequest) -> Result<(), String> {
     // minutes of choosing passphrases may have passed and the user may have unplugged
     // something. Checked again in `run`, immediately before the wipe.
     let target = check_target(&req.plan.device, None)?;
+
+    // The size the partition table is laid out against comes from the real disk, not
+    // from the request. `PlanRequest::device_bytes` is used as-is when it is non-zero,
+    // which for a preview is harmless, but for an install it means the layout is
+    // computed against whatever the client claimed the disk was -- a page holding a
+    // stale figure, or a crafted body. The answer is on hand: the disk this install
+    // was just allowed to write.
+    req.plan.device_bytes = target.bytes;
 
     // Plan again, for the same reason, and because the containers it produces are what
     // the passphrases must cover.
@@ -256,16 +305,44 @@ pub fn start(app: &Arc<App>, req: JobRequest) -> Result<(), String> {
 
     let app = Arc::clone(app);
     let job = Arc::clone(&app.job);
-    std::thread::Builder::new()
+    // Kept out of the closure so the latch can still be reached if the spawn fails.
+    let latch = Arc::clone(&app.job);
+    let spawned = std::thread::Builder::new()
         .name("oubliette-install".into())
-        .spawn(move || match run(&app, &req, secrets, &target) {
-            Ok(()) => {
-                job.set_phase(Phase::Done);
-                job.progress.finish();
+        .spawn(move || {
+            // One install per process is deliberate, so the latch above is never
+            // cleared on a run that actually started. But a run has to *end* for that
+            // to be honest, and the two arms below were the only places the phase, the
+            // error and the progress log were ever settled. An unwind inside `run`
+            // reached neither: the job stayed in `Provisioning` with no error
+            // recorded, `Progress` was never finished, and every `Follow` reader --
+            // the page's own progress stream among them -- stayed parked on the
+            // condition variable for the life of the process. `Phase::Failed` is the
+            // one honest signal available, so a panic is routed into it.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&app, &req, secrets, &target)
+            }));
+            match outcome {
+                Ok(Ok(())) => {
+                    job.set_phase(Phase::Done);
+                    job.progress.finish();
+                }
+                Ok(Err(why)) => job.fail(why),
+                Err(panic) => job.fail(format!(
+                    "the install stopped unexpectedly: {}. The disk is likely to be \
+                     partly provisioned.",
+                    panic_message(&*panic)
+                )),
             }
-            Err(why) => job.fail(why),
-        })
-        .map_err(|e| format!("could not start the install: {e}"))?;
+        });
+    // Set back when the thread never started, so a failed spawn does not leave the
+    // installer refusing every later attempt with "an install is already running"
+    // while nothing is running at all -- which in the kiosk image is unrecoverable,
+    // there being no terminal and no exit for `Restart=on-failure` to act on.
+    if let Err(e) = spawned {
+        latch.started.store(false, Ordering::SeqCst);
+        return Err(format!("could not start the install: {e}"));
+    }
     Ok(())
 }
 
@@ -301,8 +378,7 @@ fn run(
                     .ok_or("the plan and the selection list disagree about downloads")?;
                 let dest = app.scratch.join(&d.name);
                 job.say(format!("downloading {} ({})", d.name, human(d.bytes)));
-                sys.fetch(&d.url, &dest)
-                    .map_err(|e| format!("could not download {}: {e}", d.name))?;
+                fetch_image(&mut sys, &d.url, &dest, &d.name)?;
 
                 job.say(format!("verifying {}", d.name));
                 let digest = oubliette_iso::sha256_file(&dest)
@@ -396,6 +472,25 @@ fn run(
     })?;
     job.say(format!("unlock helper: {}", unlock_helper.display()));
 
+    // How exFAT will be mounted, resolved here for the same reason and with the same
+    // consequence if it is left until it is needed.
+    //
+    // The copy phase named the kernel driver directly -- `mount -t exfat` -- which on
+    // a host whose kernel was built without CONFIG_EXFAT_FS cannot reach exfat-fuse,
+    // because that package installs `/sbin/mount.exfat-fuse` and no `/sbin/mount.exfat`.
+    // Such a host ran the whole install -- the partition table, the containers, the
+    // hour-long random fill, the sealed vault, the boot chain -- and then failed on the
+    // last step with no images copied and no manifest written. Nothing in the
+    // pre-flight covered it: `REQUIRED_TOOLS` looks for the `mkfs.exfat` binary, which
+    // is not the same thing as a driver that can mount what it makes.
+    let exfat = oubliette_cli::payload::exfat_mount_method().ok_or_else(|| {
+        format!(
+            "{}\n  Nothing was written to the disk.",
+            oubliette_cli::payload::PayloadError::NoExfatSupport
+        )
+    })?;
+    job.say(format!("exFAT will be mounted with -t {}", exfat.fstype()));
+
     if recipe.vault_salt.is_none() {
         // Minted here rather than left to provisioning so it is recorded in the log
         // before anything destructive happens. It is public, but it is also required
@@ -452,7 +547,7 @@ fn run(
     let mount = app.scratch.join("payload");
     std::fs::create_dir_all(&mount)
         .map_err(|e| format!("could not make {}: {e}", mount.display()))?;
-    sys.mount(&payload, &mount, "exfat")
+    sys.mount(&payload, &mount, exfat.fstype())
         .map_err(|e| format!("could not mount the payload partition: {e}"))?;
 
     let outcome = copy_images(job, &mount, &images, &provisioned.public_manifest);
@@ -631,6 +726,82 @@ mod tests {
             rotational: false,
             blocked: None,
         }
+    }
+
+    /// The method the install resolves on this machine, which is what the copy phase
+    /// will pass to `mount -t`. Not an assertion about any particular answer -- it
+    /// depends on the host -- only that one is reached and named.
+    #[test]
+    fn the_resolved_method_names_a_mount_helper_that_exists() {
+        let Some(m) = oubliette_cli::payload::exfat_mount_method() else {
+            return;
+        };
+        let fstype = m.fstype();
+        assert!(fstype == "exfat" || fstype == "exfat-fuse", "{fstype}");
+        if fstype == "exfat-fuse" {
+            assert!(
+                ["/sbin/mount.exfat-fuse", "/usr/sbin/mount.exfat-fuse"]
+                    .iter()
+                    .any(|p| std::path::Path::new(p).exists()),
+                "exfat-fuse was chosen but its mount helper is not installed"
+            );
+        }
+        println!("this host mounts exFAT with -t {fstype}");
+    }
+
+    #[test]
+    fn a_download_that_dies_part_way_leaves_nothing_behind() {
+        // curl writes as it goes and keeps what it wrote, so a transfer cut off part
+        // way -- a short body, a reset, ENOSPC -- used to leave a fraction of an image
+        // under the name a whole one would have, in a directory that is RAM-backed on
+        // the live image and that nothing ever cleans.
+        //
+        // The leftover is staged rather than produced by a real cut-off transfer:
+        // `Sys::fetch` pins curl to `--proto =https`, so a plain HTTP test server is
+        // refused before a connection is made and no file is written at all. What
+        // matters, and what is asserted, is that a failed fetch leaves nothing at the
+        // destination whatever curl did there.
+        let dir = std::env::temp_dir().join("oubliette-partial-download");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("fedora.iso");
+        std::fs::write(&dest, vec![b'x'; 500]).unwrap();
+        let mut sys = Sys::new(Live);
+
+        // Refused by curl's own protocol restriction, which is a fetch failure like
+        // any other and reaches the same arm.
+        let Err(why) = fetch_image(&mut sys, "http://127.0.0.1:1/a.iso", &dest, "fedora.iso")
+        else {
+            panic!("that fetch should not have succeeded");
+        };
+        assert!(why.starts_with("could not download fedora.iso:"), "{why}");
+        assert!(why.contains("The partial file was discarded."), "{why}");
+        assert!(
+            !dest.exists(),
+            "{} was left behind, {:?} bytes of it",
+            dest.display(),
+            std::fs::metadata(&dest).map(|m| m.len()),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panic_becomes_a_message_whatever_it_carried() {
+        // Routing a panic into `Phase::Failed` is only worth doing if the reader is
+        // told something, so every payload shape has to produce a line.
+        let caught = |f: fn()| match std::panic::catch_unwind(f) {
+            Ok(()) => panic!("that was supposed to panic"),
+            Err(p) => panic_message(&*p),
+        };
+        let hushed = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let literal = caught(|| panic!("a literal"));
+        let formatted = caught(|| panic!("{} {}", "a", "format"));
+        let other = caught(|| std::panic::panic_any(7u8));
+        std::panic::set_hook(hushed);
+        assert_eq!(literal, "a literal");
+        assert_eq!(formatted, "a format");
+        assert_eq!(other, "an unknown failure");
     }
 
     #[test]

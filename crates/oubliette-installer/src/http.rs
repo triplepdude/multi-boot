@@ -19,6 +19,23 @@
 //! A `GET` may carry that token in a `token` query parameter instead, because the
 //! progress stream is opened by `EventSource`, which cannot set headers; see
 //! [`authorize`]. Nothing under `/api/` changes state on a `GET`.
+//!
+//! # Why the `Host` header is checked, on every path
+//!
+//! Neither of those checks catches DNS rebinding, and the page itself is where the
+//! token lives: `/` is not under `/api/`, so it was served to a request bearing any
+//! `Host` at all, with `<html data-token="...">` in it. A page on `evil.example`
+//! whose name is then repointed at `127.0.0.1` is *same-origin* as far as the browser
+//! is concerned, so it sends `Sec-Fetch-Site: same-origin` and -- a same-origin `GET`
+//! carrying no `Origin` at all -- passes both. It could read the token out of `/` and
+//! then read every `GET` endpoint with it, including `/api/state`, whose event log
+//! names the target disk, every container and its role, and the vault salt. For a tool
+//! whose purpose is deniability, a remote site learning that this machine is building
+//! a stick with a duress container is the disclosure the loopback bind was for.
+//!
+//! What distinguishes the page we served from a name merely pointed here is the `Host`
+//! header, so it is checked against the address actually bound, on every request --
+//! assets and `/` included.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -216,6 +233,34 @@ impl Refusal {
     }
 }
 
+/// Decide whether a request addressed this server by a name that reaches it.
+///
+/// Absent is allowed: HTTP/1.0 clients send no `Host`, and a browser -- which is the
+/// only client that can be made to rebind -- always sends one.
+pub fn host_is_ours(req: &Request, own_hosts: &[String]) -> Result<(), Refusal> {
+    match req.header("host") {
+        None => Ok(()),
+        Some(host) if own_hosts.iter().any(|h| h == host) => Ok(()),
+        Some(_) => Err(Refusal::ForeignOrigin),
+    }
+}
+
+/// The `Host` values that name this listener.
+///
+/// Both spellings of loopback plus the IPv6 form, with the port omitted as well when
+/// it is the default one a browser would not send.
+pub fn own_hosts(addr: &std::net::SocketAddr) -> Vec<String> {
+    let port = addr.port();
+    let mut hosts = Vec::new();
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        hosts.push(format!("{name}:{port}"));
+        if port == 80 {
+            hosts.push(name.to_string());
+        }
+    }
+    hosts
+}
+
 /// Decide whether an `/api/` request may proceed.
 ///
 /// Separate from the server loop so it can be tested directly; the rules are in this
@@ -408,12 +453,17 @@ pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 /// One thread per connection, which for a single-page UI on loopback means at most a
 /// handful at a time. `token` guards every path starting `/api/`.
 pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
-    let own_origins = match listener.local_addr() {
-        Ok(addr) => vec![
-            format!("http://{addr}"),
-            format!("http://localhost:{}", addr.port()),
-        ],
-        Err(_) => Vec::new(),
+    let (own_origins, own_hosts) = match listener.local_addr() {
+        Ok(addr) => (
+            vec![
+                format!("http://{addr}"),
+                format!("http://localhost:{}", addr.port()),
+            ],
+            own_hosts(&addr),
+        ),
+        // Fails closed: with no address to compare against, nothing matches and every
+        // request with an `Origin` or a `Host` is refused.
+        Err(_) => (Vec::new(), Vec::new()),
     };
 
     for stream in listener.incoming() {
@@ -421,6 +471,7 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
         let handler = Arc::clone(&handler);
         let token = token.to_string();
         let own_origins = own_origins.clone();
+        let own_hosts = own_hosts.clone();
         // A panicking handler takes down only its own connection. Spawning can fail
         // under resource pressure; dropping that connection is the right answer.
         let _ = std::thread::Builder::new()
@@ -429,16 +480,19 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
                 let res = {
                     let mut reader = BufReader::new(&stream);
                     match read_request(&mut reader) {
-                        Ok(req) => {
-                            if req.path.starts_with("/api/") {
+                        // Checked before the path is looked at, because the page at
+                        // `/` carries the token and so needs this as much as `/api/`
+                        // does.
+                        Ok(req) => match host_is_ours(&req, &own_hosts) {
+                            Err(why) => Response::error(403, why.message()),
+                            Ok(()) if req.path.starts_with("/api/") => {
                                 match authorize(&req, &token, &own_origins) {
                                     Ok(()) => handler(&req),
                                     Err(why) => Response::error(403, why.message()),
                                 }
-                            } else {
-                                handler(&req)
                             }
-                        }
+                            Ok(()) => handler(&req),
+                        },
                         Err(ReadError::BodyTooBig) => Response::error(413, "request too large"),
                         Err(ReadError::HeadTooBig) => Response::error(413, "headers too large"),
                         Err(_) => Response::error(400, "malformed request"),
@@ -589,6 +643,75 @@ mod tests {
             authorize(&r, TOKEN, &origins()),
             Err(Refusal::ForeignOrigin)
         );
+    }
+
+    #[test]
+    fn a_request_naming_another_host_is_refused() {
+        // The rebinding shape: a page served from evil.example whose name now points
+        // at 127.0.0.1. The browser calls that same-origin and sends no Origin, so
+        // only the Host header tells the two apart -- and `/`, which carries the
+        // token in the page it serves, is not under `/api/` and was not gated at all.
+        let hosts = own_hosts(&"127.0.0.1:7865".parse().unwrap());
+        for host in [
+            "evil.example:7865",
+            "evil.example",
+            "127.0.0.1:7866",
+            "127.0.0.1.evil.example:7865",
+            "",
+        ] {
+            let r = Request {
+                method: "GET".into(),
+                path: "/".into(),
+                headers: vec![
+                    ("host".into(), host.to_string()),
+                    ("sec-fetch-site".into(), "same-origin".into()),
+                ],
+                ..Default::default()
+            };
+            assert_eq!(
+                host_is_ours(&r, &hosts),
+                Err(Refusal::ForeignOrigin),
+                "host {host:?} should not have been accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_we_served_names_a_host_that_reaches_us() {
+        let hosts = own_hosts(&"127.0.0.1:7865".parse().unwrap());
+        for host in ["127.0.0.1:7865", "localhost:7865", "[::1]:7865"] {
+            let r = Request {
+                headers: vec![("host".into(), host.to_string())],
+                ..Default::default()
+            };
+            assert_eq!(host_is_ours(&r, &hosts), Ok(()), "{host}");
+        }
+        // No Host at all: HTTP/1.0 and plain scripted clients. A browser always sends
+        // one, and a browser is the only client that can be made to rebind.
+        assert_eq!(host_is_ours(&Request::default(), &hosts), Ok(()));
+    }
+
+    #[test]
+    fn a_default_port_may_be_left_off_as_a_browser_leaves_it_off() {
+        let hosts = own_hosts(&"127.0.0.1:80".parse().unwrap());
+        for host in ["127.0.0.1", "localhost", "127.0.0.1:80"] {
+            let r = Request {
+                headers: vec![("host".into(), host.to_string())],
+                ..Default::default()
+            };
+            assert_eq!(host_is_ours(&r, &hosts), Ok(()), "{host}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_bound_address_refuses_every_named_host() {
+        // `local_addr` failing leaves nothing to compare against, and the answer to
+        // "I cannot tell" is no.
+        let r = Request {
+            headers: vec![("host".into(), "127.0.0.1:7865".into())],
+            ..Default::default()
+        };
+        assert_eq!(host_is_ours(&r, &[]), Err(Refusal::ForeignOrigin));
     }
 
     #[test]
