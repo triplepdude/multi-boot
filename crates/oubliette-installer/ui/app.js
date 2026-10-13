@@ -5,8 +5,9 @@
  * decision that matters, so this file is deliberately free of its own arithmetic
  * about sizes or slots — it posts the selection and shows what the planner says.
  *
- * Every /api/ call carries the per-run token from <html data-token>. See the header
- * comment in src/http.rs for why.
+ * Every /api/ call carries the per-run token from <html data-token>: in a header,
+ * except for the progress stream, where EventSource allows no headers and it goes in
+ * the query string. See the header comment in src/http.rs for why.
  */
 "use strict";
 
@@ -717,7 +718,11 @@ $("#go").addEventListener("click", async () => {
 });
 
 function follow() {
-  const stream = new EventSource("/api/progress");
+  /* EventSource takes a URL and nothing else -- there is no way to set a request
+     header on it -- so the token goes in the query string here rather than in
+     X-Oubliette-Token as it does for every other call. src/http.rs accepts it either
+     way on a GET, and only on a GET. */
+  const stream = new EventSource(`/api/progress?token=${encodeURIComponent(TOKEN)}`);
 
   /* EventSource reconnects by itself whenever the connection ends, including the
      clean end after the install finishes -- and the server replays the whole log to

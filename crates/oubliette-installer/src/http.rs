@@ -15,6 +15,10 @@
 //! carry a random per-run token in a custom header, which a cross-origin *simple*
 //! request cannot set, and any request arriving with a foreign `Origin` or a
 //! `Sec-Fetch-Site` other than `same-origin` is refused outright.
+//!
+//! A `GET` may carry that token in a `token` query parameter instead, because the
+//! progress stream is opened by `EventSource`, which cannot set headers; see
+//! [`authorize`]. Nothing under `/api/` changes state on a `GET`.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -76,12 +80,19 @@ fn percent_decode(s: &str) -> String {
                 out.push(b' ');
                 i += 1;
             }
-            b'%' if i + 2 < b.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                Ok(byte) => {
-                    out.push(byte);
+            // Two hex digits after the `%`, read as bytes.
+            //
+            // Slicing the `&str` to parse them -- `&s[i + 1..i + 3]` -- panicked
+            // whenever the `%` was followed by a character of three bytes or more,
+            // because `i + 3` then lands inside that character and is not a char
+            // boundary. A query string is arbitrary client input and `?a=%\u{20ac}` is
+            // enough to do it, so this walks bytes and never slices.
+            b'%' if i + 2 < b.len() => match (hex_digit(b[i + 1]), hex_digit(b[i + 2])) {
+                (Some(hi), Some(lo)) => {
+                    out.push(hi << 4 | lo);
                     i += 3;
                 }
-                Err(_) => {
+                _ => {
                     out.push(b'%');
                     i += 1;
                 }
@@ -93,6 +104,19 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// One hexadecimal digit's value, or `None` for anything else.
+///
+/// Written out rather than deferred to `u8::from_str_radix`, which also accepts a
+/// leading sign -- it read `%+1` as the byte 1.
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// What a handler sends back.
@@ -209,7 +233,19 @@ pub fn authorize(req: &Request, token: &str, own_origins: &[String]) -> Result<(
             return Err(Refusal::ForeignOrigin);
         }
     }
-    let supplied = req.header(TOKEN_HEADER).unwrap_or("");
+    // The token normally arrives in a header, which is what makes it a defense against
+    // a cross-origin request: a *simple* request cannot set one. But `EventSource`,
+    // the only way a page can read Server-Sent Events, takes a URL and nothing else --
+    // it has no header argument at all -- so a progress stream gated on a header is a
+    // stream the page can never open. For a `GET`, which every endpoint here answers
+    // without changing anything, the token may therefore also arrive as a `token`
+    // query parameter. `POST`, which is where a disk wipe is started, still requires
+    // the header: a cross-origin form post can put anything in a query string.
+    let from_query = (req.method == "GET")
+        .then(|| req.param("token"))
+        .flatten()
+        .unwrap_or_default();
+    let supplied = req.header(TOKEN_HEADER).unwrap_or(&from_query);
     if !constant_time_eq(supplied.as_bytes(), token.as_bytes()) {
         return Err(Refusal::BadToken);
     }
@@ -462,6 +498,65 @@ mod tests {
         assert_eq!(authorize(&r, TOKEN, &origins()), Err(Refusal::BadToken));
     }
 
+    /// A `GET` with the token in the query string, which is all `EventSource` can send.
+    fn stream_req(query: &str) -> Request {
+        Request {
+            method: "GET".into(),
+            path: "/api/progress".into(),
+            query: query.into(),
+            headers: vec![
+                ("origin".into(), "http://127.0.0.1:7865".into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_progress_stream_the_page_opens_is_allowed() {
+        // The regression this exists for: `/api/progress` is read with `EventSource`,
+        // which cannot set a request header, so requiring one made the install's only
+        // live log and progress channel permanently 403 -- an install that writes a
+        // disk for most of an hour reported nothing at all while it ran.
+        let r = stream_req(&format!("token={TOKEN}"));
+        assert_eq!(authorize(&r, TOKEN, &origins()), Ok(()));
+    }
+
+    #[test]
+    fn a_query_token_still_has_to_be_the_right_one() {
+        for query in ["", "token=", "token=nope", "nottoken=0123456789abcdef"] {
+            let r = stream_req(query);
+            assert_eq!(
+                authorize(&r, TOKEN, &origins()),
+                Err(Refusal::BadToken),
+                "query {query:?} should not have been accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_post_cannot_use_a_query_token() {
+        // The header requirement is what stops a cross-origin form post, and a form's
+        // action can carry any query string, so the relaxation must not reach `POST`.
+        let r = Request {
+            method: "POST".into(),
+            path: "/api/install".into(),
+            query: format!("token={TOKEN}"),
+            ..Default::default()
+        };
+        assert_eq!(authorize(&r, TOKEN, &origins()), Err(Refusal::BadToken));
+    }
+
+    #[test]
+    fn a_query_token_does_not_excuse_a_foreign_origin() {
+        let mut r = stream_req(&format!("token={TOKEN}"));
+        r.headers = vec![("origin".into(), "http://evil.example".into())];
+        assert_eq!(
+            authorize(&r, TOKEN, &origins()),
+            Err(Refusal::ForeignOrigin)
+        );
+    }
+
     #[test]
     fn a_wrong_token_is_refused() {
         let r = req(&[(TOKEN_HEADER, "0123456789abcdef0123456789abcdee")]);
@@ -521,6 +616,26 @@ mod tests {
         assert_eq!(percent_decode("%"), "%");
         assert_eq!(percent_decode("%2"), "%2");
         assert_eq!(percent_decode("%zz"), "%zz");
+        // A sign is not a hex digit, though `u8::from_str_radix` took one and read this
+        // as the byte 1.
+        assert_eq!(percent_decode("%+1"), "% 1");
+    }
+
+    #[test]
+    fn a_percent_before_a_multibyte_character_does_not_panic() {
+        // These are the shapes the ASCII cases above missed: the two bytes after the
+        // `%` fall inside one character, so parsing them by slicing the `&str` was a
+        // panic on a char boundary rather than a parse failure. Three bytes, four
+        // bytes, and one of each in a full query string.
+        assert_eq!(percent_decode("%\u{20ac}"), "%\u{20ac}");
+        assert_eq!(percent_decode("%\u{20ac}x"), "%\u{20ac}x");
+        assert_eq!(percent_decode("%\u{1f600}"), "%\u{1f600}");
+        let r = Request {
+            query: "name=%\u{1f600}&token=%\u{20ac}".into(),
+            ..Default::default()
+        };
+        assert_eq!(r.param("name").as_deref(), Some("%\u{1f600}"));
+        assert_eq!(r.param("token").as_deref(), Some("%\u{20ac}"));
     }
 
     #[test]

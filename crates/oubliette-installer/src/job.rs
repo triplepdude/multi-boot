@@ -144,6 +144,54 @@ impl Job {
     }
 }
 
+/// Refuse a target that is gone, in use, or no longer the disk that was confirmed.
+///
+/// `confirmed` is the disk as it looked when the install was accepted; passing it makes
+/// this an identity check as well as a liveness one.
+///
+/// Called twice: once before an install is accepted, and again immediately before the
+/// wipe. The second call is the one that matters. The first runs before the downloads,
+/// which for several images is the longest part of an install, and in that window a
+/// stick can be unplugged, an automounter can mount the target, an array can be
+/// assembled on it, or a different disk can be plugged in and take the kernel name the
+/// one that left has given up. A check that decides whether a disk may be erased
+/// belongs next to the erasure.
+fn check_target(device: &str, confirmed: Option<&crate::disks::Disk>) -> Result<crate::disks::Disk, String> {
+    let disks = crate::disks::current();
+    let target = disks
+        .iter()
+        .find(|d| d.path == device)
+        .ok_or_else(|| format!("{device} is not attached any more"))?;
+    if let Some(why) = &target.blocked {
+        return Err(format!("{device} cannot be used: {why}"));
+    }
+    if let Some(was) = confirmed {
+        same_disk(was, target)?;
+    }
+    Ok(target.clone())
+}
+
+/// Whether the disk now at a path is still the one that was confirmed.
+///
+/// A kernel name is not an identity: unplug `/dev/sdb` and plug something else in, and
+/// the newcomer can be handed the name the one that left gave up. Size and model are
+/// what sysfs offers without opening the device, and a disagreement in either means
+/// this is the confirmed disk in name only.
+fn same_disk(was: &crate::disks::Disk, now: &crate::disks::Disk) -> Result<(), String> {
+    if was.bytes == now.bytes && was.model == now.model {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is not the disk that was confirmed any more: it was {} of {}, and is now \
+         {} of {}. Nothing was written. Start again.",
+        now.path,
+        human(was.bytes),
+        was.model,
+        human(now.bytes),
+        now.model,
+    ))
+}
+
 /// Start an install, if one is not already running.
 pub fn start(app: &Arc<App>, req: JobRequest) -> Result<(), String> {
     if req.confirm_device != req.plan.device || req.plan.device.is_empty() {
@@ -153,15 +201,8 @@ pub fn start(app: &Arc<App>, req: JobRequest) -> Result<(), String> {
     // The disk must still be present, and must still be one we are willing to write.
     // Re-checked here rather than trusted from the earlier /api/disks call, because
     // minutes of choosing passphrases may have passed and the user may have unplugged
-    // something.
-    let disks = crate::disks::current();
-    let target = disks
-        .iter()
-        .find(|d| d.path == req.plan.device)
-        .ok_or_else(|| format!("{} is not attached any more", req.plan.device))?;
-    if let Some(why) = &target.blocked {
-        return Err(format!("{} cannot be used: {why}", target.path));
-    }
+    // something. Checked again in `run`, immediately before the wipe.
+    let target = check_target(&req.plan.device, None)?;
 
     // Plan again, for the same reason, and because the containers it produces are what
     // the passphrases must cover.
@@ -217,7 +258,7 @@ pub fn start(app: &Arc<App>, req: JobRequest) -> Result<(), String> {
     let job = Arc::clone(&app.job);
     std::thread::Builder::new()
         .name("oubliette-install".into())
-        .spawn(move || match run(&app, &req, secrets) {
+        .spawn(move || match run(&app, &req, secrets, &target) {
             Ok(()) => {
                 job.set_phase(Phase::Done);
                 job.progress.finish();
@@ -233,6 +274,7 @@ fn run(
     app: &Arc<App>,
     req: &JobRequest,
     secrets: Vec<oubliette_cli::provision::ContainerSecret>,
+    confirmed: &crate::disks::Disk,
 ) -> Result<(), String> {
     let job = &app.job;
     let device = PathBuf::from(&req.plan.device);
@@ -372,6 +414,10 @@ fn run(
             scratch.dir().display()
         ));
     }
+
+    // The last moment at which nothing has been written. Everything above this line
+    // can be thrown away; nothing below it can.
+    check_target(&req.plan.device, Some(confirmed))?;
 
     let provisioned = {
         let job = Arc::clone(job);
@@ -573,5 +619,41 @@ mod tests {
             req.passphrases.get("shared").map(String::as_str),
             Some("hunter2")
         );
+    }
+
+    fn disk(path: &str, bytes: u64, model: &str) -> crate::disks::Disk {
+        crate::disks::Disk {
+            path: path.into(),
+            name: path.trim_start_matches("/dev/").into(),
+            bytes,
+            model: model.into(),
+            removable: true,
+            rotational: false,
+            blocked: None,
+        }
+    }
+
+    #[test]
+    fn the_same_disk_is_accepted() {
+        let d = disk("/dev/sdb", 32 * 1024 * 1024 * 1024, "ACME Stick");
+        assert_eq!(same_disk(&d, &d.clone()), Ok(()));
+    }
+
+    #[test]
+    fn a_different_disk_at_the_same_path_is_refused() {
+        // The window this closes: the confirmation and the wipe are separated by every
+        // download an install needs, and a stick unplugged in that window frees its
+        // kernel name for whatever is plugged in next.
+        let was = disk("/dev/sdb", 32 * 1024 * 1024 * 1024, "ACME Stick");
+        for now in [
+            disk("/dev/sdb", 2 * 1024 * 1024 * 1024 * 1024, "ACME Stick"),
+            disk("/dev/sdb", 32 * 1024 * 1024 * 1024, "OTHER Backup Drive"),
+        ] {
+            let Err(why) = same_disk(&was, &now) else {
+                panic!("{now:?} should not have passed for {was:?}");
+            };
+            assert!(why.contains("not the disk that was confirmed"), "{why}");
+            assert!(why.contains("Nothing was written"), "{why}");
+        }
     }
 }

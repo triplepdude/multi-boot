@@ -18,6 +18,26 @@ use std::path::{Path, PathBuf};
 /// own logical block size.
 const SYSFS_SECTOR: u64 = 512;
 
+/// What the running system says is already committed.
+///
+/// Grouped rather than passed as two strings so the one call site that reads the real
+/// files cannot swap them: getting that wrong would quietly stop blocking mounted
+/// disks, which is the check here that matters most.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct InUse<'a> {
+    /// Contents of `/proc/mounts`.
+    pub mounts: &'a str,
+    /// Contents of `/proc/swaps`.
+    pub swaps: &'a str,
+}
+
+impl<'a> InUse<'a> {
+    /// Only mounts, for a caller with nothing to say about swap.
+    pub fn mounted(mounts: &'a str) -> Self {
+        Self { mounts, swaps: "" }
+    }
+}
+
 /// A disk that could be a target.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Disk {
@@ -67,14 +87,14 @@ pub fn is_virtual(name: &str) -> bool {
     NEVER.iter().any(|p| name.starts_with(p))
 }
 
-/// Enumerate disks, with `sys` as the root of a sysfs tree and `mounts` the contents
-/// of `/proc/mounts`.
+/// Enumerate disks, with `sys` as the root of a sysfs tree and `in_use` the contents
+/// of the `/proc` files that say what is already committed.
 ///
 /// Taking both as parameters is what makes this testable: the tests below run it over
 /// a fixture directory, which is the only way to check the "do not offer the disk you
 /// booted from" rule without a live boot.
-pub fn enumerate(sys: &Path, mounts: &str) -> Vec<Disk> {
-    let in_use = disks_in_use(sys, mounts);
+pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
+    let in_use = disks_in_use(sys, in_use);
     let block = sys.join("block");
     let Ok(entries) = std::fs::read_dir(&block) else {
         return Vec::new();
@@ -105,10 +125,13 @@ pub fn enumerate(sys: &Path, mounts: &str) -> Vec<Disk> {
             },
             removable: attr(&dir, "removable").as_deref() == Some("1"),
             rotational: attr(&dir, "queue/rotational").as_deref() != Some("0"),
+            // A mount or a swap gives the better message, so `holders/` is only
+            // consulted when neither had anything to say about this disk.
             blocked: in_use
                 .iter()
                 .find(|(disk, _)| *disk == name)
-                .map(|(_, why)| why.clone()),
+                .map(|(_, why)| why.clone())
+                .or_else(|| held_by(sys, &name)),
             name,
         });
     }
@@ -126,13 +149,35 @@ pub fn enumerate(sys: &Path, mounts: &str) -> Vec<Disk> {
     disks
 }
 
-/// Which disks have something mounted from them, and why that blocks them.
+/// Which disks the running system is already using, and why that blocks them.
 ///
 /// Returns parent disk names, not partition names: a mount of `/dev/sdb1` blocks
 /// `sdb` as a whole, because the install rewrites the partition table.
-fn disks_in_use(sys: &Path, mounts: &str) -> Vec<(String, String)> {
+fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    for line in mounts.lines() {
+    // Swap first, so that a disk carrying both swap and a mount ends up described by
+    // the mount, which is the more useful thing to tell someone.
+    //
+    // Swap is not a mount and appears in no mount table, so a disk whose only job is
+    // swap was offered as a target. Erasing it takes the running system's swap out
+    // from under it mid-install.
+    for line in in_use.swaps.lines() {
+        let Some(source) = line.split_whitespace().next() else {
+            continue;
+        };
+        // The first line is a header, and a swap *file* lives on a filesystem that is
+        // itself mounted, so only device entries say anything new here.
+        if !source.starts_with("/dev/") {
+            continue;
+        }
+        for disk in backing_disks(sys, source.trim_start_matches("/dev/")) {
+            let why = "in use: the running system has active swap on it".to_string();
+            if !out.iter().any(|(d, _)| *d == disk) {
+                out.push((disk, why));
+            }
+        }
+    }
+    for line in in_use.mounts.lines() {
         let mut f = line.split_whitespace();
         let (Some(source), Some(target)) = (f.next(), f.next()) else {
             continue;
@@ -157,8 +202,9 @@ fn disks_in_use(sys: &Path, mounts: &str) -> Vec<(String, String)> {
         for disk in disks {
             if let Some(existing) = out.iter_mut().find(|(d, _)| *d == disk) {
                 // The live-medium reason wins over a generic one, whichever order the
-                // mounts appear in.
-                if why.starts_with("this is the disk") {
+                // mounts appear in; and any mount reason is more use to a reader than
+                // the swap one recorded above.
+                if why.starts_with("this is the disk") || existing.1.contains("swap") {
                     existing.1 = why.clone();
                 }
             } else {
@@ -202,22 +248,88 @@ fn collect_backing(sys: &Path, dev: &str, out: &mut Vec<String>, depth: usize) {
     // `mapper/<name>` and other aliases: find the dm device whose own name matches.
     let kernel_name = resolve_dm_alias(sys, dev).unwrap_or_else(|| name.to_string());
 
-    let slaves = sys.join("block").join(&kernel_name).join("slaves");
-    if let Ok(entries) = std::fs::read_dir(&slaves) {
-        let mut any = false;
-        for e in entries.flatten() {
-            any = true;
-            collect_backing(sys, &e.file_name().to_string_lossy(), out, depth + 1);
-        }
-        if any {
-            return;
-        }
+    if descend_into_slaves(sys, &kernel_name, out, depth) {
+        return;
     }
     if let Some(disk) = parent_disk(sys, &kernel_name) {
+        // A partition of a virtual device resolves to that device, not to anything
+        // physical: `md0p1` -> `md0`, and `md0` is never offered as a target, so
+        // recording it blocked nothing at all while the member disks underneath it
+        // stayed selectable. A mount from `/dev/md0p1` therefore left every disk in
+        // the array on offer for erasure. So a resolved parent that has slaves of its
+        // own is descended through rather than recorded.
+        if disk != kernel_name && descend_into_slaves(sys, &disk, out, depth + 1) {
+            return;
+        }
         if !out.contains(&disk) {
             out.push(disk);
         }
     }
+}
+
+/// Recurse into whatever `dev` is built on, reporting whether it was built on anything.
+///
+/// `false` means sysfs lists no `slaves/` for it, so it is as physical as this gets.
+fn descend_into_slaves(sys: &Path, dev: &str, out: &mut Vec<String>, depth: usize) -> bool {
+    let slaves = sys.join("block").join(dev).join("slaves");
+    let Ok(entries) = std::fs::read_dir(&slaves) else {
+        return false;
+    };
+    let mut any = false;
+    for e in entries.flatten() {
+        any = true;
+        collect_backing(sys, &e.file_name().to_string_lossy(), out, depth + 1);
+    }
+    any
+}
+
+/// Why `disk` is committed even though nothing is mounted or swapping from it.
+///
+/// A disk can be fully in use without appearing in any mount table: an md array that
+/// assembled at boot but was never mounted, a LUKS volume someone unlocked and left
+/// open, an LVM physical volume whose group is active. [`disks_in_use`] reads mounts
+/// and swap and sees none of that, so those disks were offered as targets — and
+/// erasing one member of a live array, or one PV of a group, takes the rest with it.
+///
+/// sysfs records the inverse of `slaves/` as `holders/`, on the whole disk and on each
+/// of its partitions, so this is a direct read rather than an inference.
+fn held_by(sys: &Path, disk: &str) -> Option<String> {
+    let dir = sys.join("block").join(disk);
+    // The disk itself, for a whole-disk member, plus each partition, which is where a
+    // holder usually attaches.
+    let mut places = vec![dir.clone()];
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            if e.path().join("partition").exists() {
+                places.push(e.path());
+            }
+        }
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    for place in places {
+        let Ok(entries) = std::fs::read_dir(place.join("holders")) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            reasons.push(describe_holder(sys, &e.file_name().to_string_lossy()));
+        }
+    }
+    reasons.sort();
+    reasons.dedup();
+    (!reasons.is_empty()).then(|| format!("in use: {}", reasons.join("; ")))
+}
+
+/// A holding device described the way its owner would recognize it.
+fn describe_holder(sys: &Path, kernel: &str) -> String {
+    let dir = sys.join("block").join(kernel);
+    if let Some(name) = attr(&dir, "dm/name").filter(|n| !n.is_empty()) {
+        // device-mapper: LUKS, LVM, and anything else layered through it.
+        return format!("the volume {name} is open on it");
+    }
+    if attr(&dir, "md/level").is_some() {
+        return format!("it is a member of the assembled array {kernel}");
+    }
+    format!("{kernel} is built on it")
 }
 
 /// Turn a `/dev/mapper/<name>`-style source into the `dm-N` sysfs knows it by.
@@ -264,7 +376,14 @@ pub fn parent_disk(sys: &Path, dev: &str) -> Option<String> {
 /// Enumerate the real system's disks.
 pub fn current() -> Vec<Disk> {
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    enumerate(&PathBuf::from("/sys"), &mounts)
+    let swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
+    enumerate(
+        &PathBuf::from("/sys"),
+        InUse {
+            mounts: &mounts,
+            swaps: &swaps,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -337,6 +456,188 @@ mod tests {
             let _ = std::os::unix::fs::symlink(&p, self.root.join("class/block").join(part));
             self
         }
+
+        /// Record that `holder` is built on `dev`, which is either a whole disk or one
+        /// of its partitions. This is the inverse of `slaves/`, and the kernel writes
+        /// both.
+        fn holder(&self, dev: &str, holder: &str) -> &Self {
+            let at = match self.root.join("block").join(dev) {
+                d if d.is_dir() => d,
+                _ => std::fs::canonicalize(self.root.join("class/block").join(dev)).unwrap(),
+            };
+            std::fs::create_dir_all(at.join("holders").join(holder)).unwrap();
+            self
+        }
+
+        /// An md array with no `slaves/`, for the cases where only its own identity
+        /// matters.
+        fn md_level(&self, name: &str, level: &str) -> &Self {
+            let d = self.root.join("block").join(name);
+            std::fs::create_dir_all(d.join("md")).unwrap();
+            std::fs::write(d.join("md/level"), format!("{level}\n")).unwrap();
+            self
+        }
+    }
+
+    #[test]
+    fn a_mount_from_a_partition_of_an_array_still_blocks_every_member() {
+        // `/dev/md0p1` resolved to `md0`, which is on the never-offer list anyway, so
+        // the block landed on nothing and both member disks stayed selectable. Wiping
+        // one of them destroys the array.
+        let f = Fixture::new("md-part");
+        f.disk("sda", 2048, false, "Fixed A")
+            .disk("sdb", 2048, false, "Fixed B")
+            .disk("sdc", 1024, true, "Stick")
+            .partition("sda", "sda1")
+            .partition("sdb", "sdb1")
+            .md("md0", &["sda1", "sdb1"])
+            .partition("md0", "md0p1");
+        let disks = enumerate(&f.root, InUse::mounted("/dev/md0p1 / ext4 rw 0 0\n"));
+        let blocked: Vec<&str> = disks
+            .iter()
+            .filter(|d| !d.usable())
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(blocked, ["sda", "sdb"]);
+        assert!(disks.iter().any(|d| d.name == "sdc" && d.usable()));
+    }
+
+    #[test]
+    fn a_disk_carrying_only_swap_is_blocked() {
+        // Swap is not a mount and appears in no mount table, so a disk whose only job
+        // is swap was offered for erasure.
+        let f = Fixture::new("swap");
+        f.disk("sda", 2048, false, "System")
+            .partition("sda", "sda2")
+            .disk("sdb", 1024, true, "Stick");
+        let swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n\
+                     /dev/sda2                               partition\t8388604\t0\t-2\n";
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts: "",
+                swaps,
+            },
+        );
+        let sda = disks.iter().find(|d| d.name == "sda").unwrap();
+        assert_eq!(
+            sda.blocked.as_deref(),
+            Some("in use: the running system has active swap on it")
+        );
+        assert!(disks.iter().any(|d| d.name == "sdb" && d.usable()));
+    }
+
+    #[test]
+    fn a_swap_file_on_a_filesystem_is_not_a_second_reason() {
+        // The header line and a swap *file* both have to be skipped: the file lives on
+        // a filesystem that is itself mounted, and the mount is the better message.
+        let f = Fixture::new("swapfile");
+        f.disk("sda", 2048, false, "System").partition("sda", "sda1");
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts: "/dev/sda1 / ext4 rw 0 0\n",
+                swaps: "Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t2097148\t0\t-2\n",
+            },
+        );
+        assert_eq!(
+            disks[0].blocked.as_deref(),
+            Some("in use: something is mounted from it at /")
+        );
+    }
+
+    #[test]
+    fn a_mount_describes_a_disk_that_also_carries_swap() {
+        // Both sources name the same disk. The mount is what a reader can act on, and
+        // it must win whichever order the two are read in.
+        let f = Fixture::new("swap-and-mount");
+        f.disk("sda", 2048, false, "System")
+            .partition("sda", "sda1")
+            .partition("sda", "sda2");
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts: "/dev/sda1 / ext4 rw 0 0\n",
+                swaps: "Filename\tType\n/dev/sda2 partition 1 0 -2\n",
+            },
+        );
+        assert_eq!(
+            disks[0].blocked.as_deref(),
+            Some("in use: something is mounted from it at /")
+        );
+    }
+
+    #[test]
+    fn an_assembled_but_unmounted_array_blocks_its_members() {
+        // Nothing is mounted and nothing is swapping, so neither /proc file says a
+        // word about these disks -- but the array is live, and erasing one member
+        // destroys the rest. sysfs records the holder, so it is a direct read.
+        let f = Fixture::new("held-md");
+        f.disk("sda", 2048, false, "Member A")
+            .disk("sdb", 2048, false, "Member B")
+            .disk("sdc", 1024, true, "Stick")
+            .partition("sda", "sda1")
+            .partition("sdb", "sdb1")
+            .md("md0", &["sda1", "sdb1"])
+            .md_level("md0", "raid1")
+            .holder("sda1", "md0")
+            .holder("sdb1", "md0");
+        let disks = enumerate(&f.root, InUse::default());
+        for name in ["sda", "sdb"] {
+            let d = disks.iter().find(|d| d.name == name).unwrap();
+            assert_eq!(
+                d.blocked.as_deref(),
+                Some("in use: it is a member of the assembled array md0"),
+                "{name}"
+            );
+        }
+        assert!(disks.iter().any(|d| d.name == "sdc" && d.usable()));
+    }
+
+    #[test]
+    fn an_unlocked_volume_blocks_the_disk_under_it_with_nothing_mounted() {
+        // Someone unlocked a LUKS volume or activated a volume group and never
+        // mounted it. Writing a new partition table under an open mapping corrupts it
+        // and can hang the kernel on the stale mapping.
+        let f = Fixture::new("held-dm");
+        f.disk("sda", 4096, false, "Encrypted")
+            .partition("sda", "sda3")
+            .dm("dm-0", "vault", &["sda3"])
+            .holder("sda3", "dm-0");
+        let disks = enumerate(&f.root, InUse::default());
+        assert_eq!(
+            disks[0].blocked.as_deref(),
+            Some("in use: the volume vault is open on it")
+        );
+    }
+
+    #[test]
+    fn a_holder_does_not_override_the_live_medium_message() {
+        // The stick the installer booted from can also carry a device-mapper overlay.
+        // The message a user needs is still the one about the live medium.
+        let f = Fixture::new("held-live");
+        f.disk("sdb", 1024, true, "Stick")
+            .partition("sdb", "sdb1")
+            .partition("sdb", "sdb3")
+            .dm("dm-0", "live-rw", &["sdb3"])
+            .holder("sdb3", "dm-0");
+        let disks = enumerate(
+            &f.root,
+            InUse::mounted("/dev/sdb1 /run/initramfs/live iso9660 ro 0 0\n"),
+        );
+        assert_eq!(
+            disks[0].blocked.as_deref(),
+            Some("this is the disk the installer itself booted from")
+        );
+    }
+
+    #[test]
+    fn a_plain_unused_disk_has_no_holders_and_stays_usable() {
+        // The other side of the holders check: it must not invent a reason.
+        let f = Fixture::new("held-none");
+        f.disk("sdb", 1024, true, "Stick").partition("sdb", "sdb1");
+        let disks = enumerate(&f.root, InUse::default());
+        assert!(disks[0].usable(), "{:?}", disks[0].blocked);
     }
 
     #[test]
@@ -352,7 +653,7 @@ mod tests {
         f.disk("sdb", 2 * 1024 * 1024, true, "Cruzer");
         f.dm("dm-0", "vg-root", &["sda3"]);
 
-        let disks = enumerate(&f.root, "/dev/mapper/vg-root / ext4 rw 0 0\n");
+        let disks = enumerate(&f.root, InUse::mounted("/dev/mapper/vg-root / ext4 rw 0 0\n"));
         let sda = disks.iter().find(|d| d.name == "sda").expect("sda listed");
         assert!(
             !sda.usable(),
@@ -380,7 +681,7 @@ mod tests {
         f.disk("sdc", 2 * 1024 * 1024, true, "Cruzer");
         f.md("md0", &["sda1", "sdb1"]);
 
-        let disks = enumerate(&f.root, "/dev/md0 / ext4 rw 0 0\n");
+        let disks = enumerate(&f.root, InUse::mounted("/dev/md0 / ext4 rw 0 0\n"));
         for member in ["sda", "sdb"] {
             let d = disks.iter().find(|d| d.name == member).expect("listed");
             assert!(
@@ -408,7 +709,7 @@ mod tests {
         f.dm("dm-0", "vg-root", &["nvme0n1p3"]);
         f.dm("dm-1", "root-crypt", &["dm-0"]);
 
-        let disks = enumerate(&f.root, "/dev/mapper/root-crypt / ext4 rw 0 0\n");
+        let disks = enumerate(&f.root, InUse::mounted("/dev/mapper/root-crypt / ext4 rw 0 0\n"));
         let d = disks
             .iter()
             .find(|d| d.name == "nvme0n1")
@@ -420,7 +721,7 @@ mod tests {
     fn disks_are_listed_with_size_and_model() {
         let f = Fixture::new("basic");
         f.disk("sdb", 2 * 1024 * 1024, true, "Cruzer");
-        let disks = enumerate(&f.root, "");
+        let disks = enumerate(&f.root, InUse::mounted(""));
         assert_eq!(disks.len(), 1);
         assert_eq!(disks[0].path, "/dev/sdb");
         assert_eq!(disks[0].bytes, 1024 * 1024 * 1024);
@@ -438,7 +739,7 @@ mod tests {
         f.disk("sdb", 1 << 21, true, "Live");
         f.partition("sdb", "sdb1");
         let mounts = "/dev/sdb1 /run/live/medium iso9660 ro 0 0\n";
-        let disks = enumerate(&f.root, mounts);
+        let disks = enumerate(&f.root, InUse::mounted(mounts));
         let live = disks.iter().find(|d| d.name == "sdb").unwrap();
         assert!(!live.usable());
         assert!(
@@ -455,7 +756,7 @@ mod tests {
         let f = Fixture::new("mounted");
         f.disk("sda", 1 << 21, false, "SSD");
         f.partition("sda", "sda2");
-        let disks = enumerate(&f.root, "/dev/sda2 /home ext4 rw 0 0\n");
+        let disks = enumerate(&f.root, InUse::mounted("/dev/sda2 /home ext4 rw 0 0\n"));
         let d = &disks[0];
         assert!(!d.usable());
         assert!(d.blocked.as_deref().unwrap().contains("/home"), "{d:?}");
@@ -473,7 +774,7 @@ mod tests {
             "/dev/sdb2 /mnt ext4 rw 0 0\n/dev/sdb1 /run/live/medium iso9660 ro 0 0\n",
             "/dev/sdb1 /run/live/medium iso9660 ro 0 0\n/dev/sdb2 /mnt ext4 rw 0 0\n",
         ] {
-            let disks = enumerate(&f.root, mounts);
+            let disks = enumerate(&f.root, InUse::mounted(mounts));
             assert!(
                 disks[0].blocked.as_deref().unwrap().contains("booted from"),
                 "{mounts:?} gave {:?}",
@@ -499,7 +800,7 @@ mod tests {
         // An empty card reader slot reports size 0 and is not an install target.
         let f = Fixture::new("empty-slot");
         f.disk("sdc", 0, true, "Card Reader");
-        assert!(enumerate(&f.root, "").is_empty());
+        assert!(enumerate(&f.root, InUse::mounted("")).is_empty());
     }
 
     #[test]
@@ -508,7 +809,7 @@ mod tests {
         f.disk("sda", 1 << 30, false, "Big SSD");
         f.disk("sdb", 1 << 21, true, "Small stick");
         f.disk("sdc", 1 << 22, true, "Bigger stick");
-        let names: Vec<_> = enumerate(&f.root, "").into_iter().map(|d| d.name).collect();
+        let names: Vec<_> = enumerate(&f.root, InUse::mounted("")).into_iter().map(|d| d.name).collect();
         assert_eq!(names, vec!["sdb", "sdc", "sda"]);
     }
 
@@ -532,14 +833,14 @@ mod tests {
         assert_eq!(parent_disk(&f.root, "nvme0n1").as_deref(), Some("nvme0n1"));
         assert_eq!(parent_disk(&f.root, "nonsense"), None);
 
-        let disks = enumerate(&f.root, "/dev/nvme0n1p3 / ext4 rw 0 0\n");
+        let disks = enumerate(&f.root, InUse::mounted("/dev/nvme0n1p3 / ext4 rw 0 0\n"));
         let root = disks.iter().find(|d| d.name == "nvme0n1").unwrap();
         assert!(!root.usable(), "the booted system disk must be blocked");
     }
 
     #[test]
     fn a_missing_sysfs_is_an_empty_list_not_a_crash() {
-        assert!(enumerate(Path::new("/nonexistent-sysfs"), "").is_empty());
+        assert!(enumerate(Path::new("/nonexistent-sysfs"), InUse::mounted("")).is_empty());
     }
 
     #[test]
@@ -547,6 +848,6 @@ mod tests {
         let f = Fixture::new("pseudo");
         f.disk("sda", 1 << 21, false, "SSD");
         let mounts = "proc /proc proc rw 0 0\ntmpfs /tmp tmpfs rw 0 0\noverlay / overlay rw 0 0\n";
-        assert!(enumerate(&f.root, mounts)[0].usable());
+        assert!(enumerate(&f.root, InUse::mounted(mounts))[0].usable());
     }
 }
