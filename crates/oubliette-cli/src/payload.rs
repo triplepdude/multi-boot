@@ -387,9 +387,34 @@ mod tests {
 
     #[test]
     fn the_image_directory_matches_what_the_boot_menu_searches() {
-        // oubliette-boot generates `search` lines against this directory. If the two
-        // disagree the stick provisions cleanly and then finds no images at boot.
-        assert_eq!(ISO_DIR, "isos");
+        // The other side, which this never read. The body was `assert_eq!(ISO_DIR,
+        // "isos")` -- a constant against a transcription of itself, which catches a
+        // change to `ISO_DIR` and nothing about the agreement the comment describes.
+        //
+        // The directory is spelled independently in three places: here, where
+        // `copy-images` writes and `status` reads; `provision::DEFAULT_ISO_DIR`, which
+        // becomes the `PayloadLocation` behind every `iso-scan/filename=`, `findiso=`
+        // and `img_loop=` in the generated menu; and the installer's own join. So
+        // changing `DEFAULT_ISO_DIR` to `/images` left the images written to `isos/`
+        // while every menu entry asked the kernel for `/images/...`: a stick that
+        // provisions cleanly, reports healthy, and fails at `loopback loop $iso_path`
+        // on every entry. The suite stayed green.
+        //
+        // Compared as paths, since one carries a leading slash by design: this one is
+        // relative to the mount point and that one is absolute on the payload
+        // filesystem.
+        assert_eq!(
+            crate::provision::DEFAULT_ISO_DIR.trim_start_matches('/'),
+            ISO_DIR,
+            "the directory copy-images writes to and the one the boot menu searches \
+             have drifted apart; a stick would provision cleanly and find no images"
+        );
+        // And the leading slash itself, which is what makes it absolute in the menu.
+        assert!(
+            crate::provision::DEFAULT_ISO_DIR.starts_with('/'),
+            "DEFAULT_ISO_DIR must be absolute on the payload filesystem: {}",
+            crate::provision::DEFAULT_ISO_DIR
+        );
     }
 
     #[test]

@@ -684,6 +684,22 @@ mod tests {
         }
     }
 
+    /// The same catalog with a second operating system in it.
+    ///
+    /// Needed because a plan built from one selection cannot produce a second
+    /// data-holding container, and that is the case the `holds_data` guard exists for.
+    fn catalog_with_two() -> Catalog {
+        let mut c = catalog();
+        let mut second = c.entries[0].clone();
+        second.id = "ubuntu".into();
+        second.name = "Ubuntu".into();
+        second.recipe = BootRecipe::Casper;
+        second.url = "https://example.invalid/ubuntu.iso".into();
+        second.volume_id = Some("UBUNTU".into());
+        c.entries.push(second);
+        c
+    }
+
     fn app() -> Arc<App> {
         Arc::new(App::new(
             catalog(),
@@ -726,8 +742,91 @@ mod tests {
         // planner marks later data containers Decoy to satisfy it. Showing one of
         // those as "decoy", beside the words "hand this passphrase over", would
         // invite someone to surrender the passphrase to their own files.
-        // Per-OS persistence for the one image, plus the decoy/duress pair: the
-        // planner marks the data container Normal and both others Decoy.
+        // Both sides of the guard, directly, because the fixture below cannot reach
+        // one of them. `base()` has a single selection, so the planner produces
+        // fedora(Normal), decoy(Decoy, holding nothing) and duress(Duress) -- and the
+        // only container with `holds_data` true carries Normal. So the loop only ever
+        // exercised the `R::Normal` arm, and the `R::Decoy if !holds_data` guard that
+        // is the entire reason `holds_data` is a parameter was never reached with it
+        // true. Measured: replacing both `R::Decoy` arms with one unguarded arm
+        // returning "decoy"/"Hand this passphrase over" left the whole workspace green.
+        //
+        // Asserted on `describe` rather than only through a richer fixture because
+        // this does not depend on the planner continuing to order containers the way
+        // it does today.
+        use oubliette_manifest::RoleSpec;
+        let (label, text) = describe(RoleSpec::Decoy, true);
+        assert_eq!(
+            label, "your data",
+            "a Decoy-roled container that holds an operating system's data must not be \
+             labeled a decoy"
+        );
+        assert!(
+            !text.contains("Hand this"),
+            "a container holding real data is described as bait: {text}"
+        );
+        let (label, text) = describe(RoleSpec::Decoy, false);
+        assert_eq!(label, "decoy", "the real decoy must still be called one");
+        assert!(
+            text.contains("Hand this"),
+            "the real decoy no longer says what it is for: {text}"
+        );
+
+        // And through the planner, with a fixture that actually produces a Decoy-roled
+        // container holding real data. One per-OS selection plus one shared-encryption
+        // selection is enough: `wants_shared` pushes "shared" after the per-OS ones
+        // and `skip(1)` then marks it Decoy.
+        let two = Arc::new(App::new(
+            catalog_with_two(),
+            std::env::temp_dir().join("oubliette-installer-api-test-two"),
+        ));
+        let summary = two.plan(&two_selections()).unwrap();
+        assert!(
+            summary.containers.iter().any(|c| summary
+                .container_for
+                .iter()
+                .filter(|m| m.container.as_deref() == Some(c.name.as_str()))
+                .count()
+                > 0
+                && c.name != "fedora"),
+            "the fixture produced no second data-holding container, so the loop below \
+             is back to exercising one role: {:?}",
+            summary.containers
+        );
+        for c in &summary.containers {
+            let holds_data = summary
+                .container_for
+                .iter()
+                .any(|m| m.container.as_deref() == Some(c.name.as_str()));
+            if holds_data {
+                assert_ne!(
+                    c.role, "decoy",
+                    "{} holds an operating system's data and must not be called a decoy",
+                    c.name
+                );
+                assert!(
+                    !c.explanation.contains("Hand this"),
+                    "{} holds real data but is described as bait: {}",
+                    c.name,
+                    c.explanation
+                );
+            }
+        }
+    }
+
+    /// A plan with a second data-holding container, which `base()` does not produce.
+    fn two_selections() -> PlanRequest {
+        let mut req = base();
+        req.selections.push(SelectionRef {
+            source: SourceRef::Catalog("ubuntu".into()),
+            encryption: Encryption::PerOs,
+            persistence_bytes: 8 * 1024 * 1024 * 1024,
+        });
+        req
+    }
+
+    #[test]
+    fn the_original_single_selection_fixture_still_plans() {
         let summary = app().plan(&base()).unwrap();
         for c in &summary.containers {
             let holds_data = summary

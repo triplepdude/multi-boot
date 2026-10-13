@@ -551,16 +551,50 @@ mod tests {
 
     #[test]
     fn discover_prefers_ram_and_says_so() {
-        let s = Scratch::discover().expect("discover");
-        // In any normal Linux environment /run or /dev/shm is available. If neither
-        // is, the fallback must at least be honest about itself.
-        if !s.ram_backed() {
-            assert!(s.dir().starts_with(std::env::temp_dir()));
-        } else {
+        // The preference itself, which neither branch below pins. Both of them are
+        // satisfiable whether or not `discover` prefers RAM at all: with `PREFERRED`
+        // emptied, `discover_with` falls straight through to the on-disk temp
+        // directory with `ram_backed: false`, which is exactly what the first branch
+        // asserts -- so every detached LUKS2 header would go to disk, where the
+        // overwrite-then-unlink scrub in `Drop` is a request rather than a guarantee
+        // on flash, and the suite stayed green. That hazard is what the module header
+        // is about.
+        assert!(
+            !PREFERRED.is_empty(),
+            "nothing is preferred over the on-disk temp directory, so headers will be \
+             written to disk"
+        );
+        for base in PREFERRED {
             assert!(
-                s.dir().starts_with("/run") || s.dir().starts_with("/dev/shm"),
-                "claimed RAM-backed but is at {}",
-                s.dir().display()
+                base.starts_with('/'),
+                "{base} is not an absolute path, so it cannot be a mount point"
+            );
+        }
+        // And that the preference is actually consulted: given a RAM-backed candidate
+        // that exists, `discover_with` must choose it over the temp-directory
+        // fallback. Asked of the real function with the real mount table.
+        let chosen = Scratch::discover_with(PREFERRED, MOUNTS.as_ref()).expect("discover");
+        if chosen.ram_backed() {
+            assert!(
+                PREFERRED.iter().any(|b| chosen.dir().starts_with(b)),
+                "claimed RAM-backed but is not under any preferred base: {}",
+                chosen.dir().display()
+            );
+        } else {
+            // The honest fallback. Only legitimate when no preferred base is usable
+            // and RAM-backed, so that is checked rather than assumed.
+            for base in PREFERRED {
+                let dir = std::path::Path::new(base).join("oubliette");
+                assert!(
+                    !(Scratch::writable(&dir) && is_ram_backed(MOUNTS.as_ref(), &dir)),
+                    "fell back to {} although {base} is writable and RAM-backed",
+                    chosen.dir().display()
+                );
+            }
+            assert!(
+                chosen.dir().starts_with(std::env::temp_dir()),
+                "the fallback is not the temp directory: {}",
+                chosen.dir().display()
             );
         }
     }

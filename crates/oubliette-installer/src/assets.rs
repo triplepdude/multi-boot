@@ -130,12 +130,43 @@ mod tests {
 
         // And the classes that made it matter are still the ones at risk, so a new
         // one gets the same protection rather than silently reintroducing this.
+        //
+        // Read out of the page's `class` attributes, which is what the stylesheet
+        // selectors match. The check used to be
+        // `INDEX.contains("class=\"{class}\"") || INDEX.contains(class)`, and the
+        // second half is satisfied by the bare substring anywhere in the file -- which
+        // all three are, outside any class attribute: `data-panel=` appears six times,
+        // and `id="net"` and `id="bar-wrap"` once each. So the assertion held whatever
+        // the markup did, and renaming all three -- the exact drift its message says
+        // must force a deliberate update -- changed nothing. The first half was no
+        // better on its own: it only matches an element whose class attribute is
+        // *exactly* that one class, so `class="panel wide"` would have failed it.
+        let used = classes_used(INDEX);
         for class in ["panel", "net", "bar-wrap"] {
             assert!(
-                INDEX.contains(&format!("class=\"{class}\"")) || INDEX.contains(class),
-                "index.html no longer uses .{class}; update this test deliberately"
+                used.contains(class),
+                "index.html no longer uses .{class} as a class; update this test \
+                 deliberately, and check the replacement is covered by the [hidden] \
+                 rule above. Classes found: {used:?}"
             );
         }
+    }
+
+    /// Every class name that appears in a `class="..."` attribute in `html`.
+    ///
+    /// Deliberately not a substring search: see the caller.
+    fn classes_used(html: &str) -> std::collections::BTreeSet<&str> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut rest = html;
+        while let Some(at) = rest.find("class=\"") {
+            rest = &rest[at + 7..];
+            let Some(end) = rest.find('"') else { break };
+            for name in rest[..end].split_whitespace() {
+                out.insert(name);
+            }
+            rest = &rest[end..];
+        }
+        out
     }
 
     #[test]
