@@ -34,16 +34,26 @@
 //!
 //! ```text
 //!   slot i, on disk (SLOT_SIZE bytes, indistinguishable from random):
-//!   ┌────────────────────────┬──────────────────────────────────────────────┐
-//!   │ nonce (24 B, cleartext)│ XChaCha20 keystream ⊕ slot plaintext         │
-//!   └────────────────────────┴──────────────────────────────────────────────┘
+//!   ┌──────────────────┬──────────────┬────────────────────────────────────┐
+//!   │ nonce            │ tag          │ XChaCha20 keystream ⊕ slot        │
+//!   │ 24 B, cleartext  │ 32 B         │ plaintext                          │
+//!   └──────────────────┴──────────────┴────────────────────────────────────┘
 //!
 //!   slot plaintext (only recoverable with that slot's passphrase):
-//!   ┌────────┬───┬────┬────┬────────┬───────────────────┬────────────────────┐
-//!   │"OUBLSLOT"│ v │role│rsvd│ len u32│ LUKS2 header      │ random padding     │
-//!   │  8 B   │1 B│1 B │2 B │  4 B   │ len bytes         │ to end of slot     │
-//!   └────────┴───┴────┴────┴────────┴───────────────────┴────────────────────┘
+//!   ┌──────────┬───┬────┬────┬────────┬─────────┬─────────┬────────┬───────┐
+//!   │"OUBLSLOT"│ v │role│rsvd│ len u32│ extent  │ extent  │ LUKS2  │random │
+//!   │          │   │    │    │        │ off u64 │ len u64 │ header │ pad   │
+//!   │   8 B    │1 B│1 B │2 B │  4 B   │   8 B   │   8 B   │ len B  │to end │
+//!   └──────────┴───┴────┴────┴────────┴─────────┴─────────┴────────┴───────┘
+//!   └─────────────── 32-byte preamble, see `PREAMBLE_LEN` ──────────┘
 //! ```
+//!
+//! The two extent fields were missing from this diagram, which showed a 16-byte
+//! preamble with the header starting straight after the length. Anyone laying out or
+//! parsing a slot from the overview -- the first thing a reader of this file sees --
+//! would have put the header at plaintext offset 16 rather than 32, and the magic and
+//! version would still have matched on decrypt, so the mistake surfaces as a header
+//! `cryptsetup` rejects or a 16-byte-shifted one handed to dm-crypt.
 //!
 //! Key derivation, from a **public** 32-byte vault salt. The expensive step happens
 //! exactly once, no matter how many slots the vault has:
@@ -332,7 +342,22 @@ const INFO_SLOT_MAC: &[u8] = b"oubliette:vault:slot-mac";
 /// unlock path has no way to guess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataExtent {
-    /// Byte offset of the container's ciphertext from the start of the payload device.
+    /// Byte offset of the container's ciphertext from the start of the *persistence*
+    /// partition.
+    ///
+    /// The same origin the vault uses, so the vault is at offset 0 and container
+    /// extents begin at or after `slot_count * SLOT_SIZE`.
+    ///
+    /// This said "payload device", which in this codebase is a different partition --
+    /// the exFAT one holding the ISO images, with its own GPT entry at its own device
+    /// offset. Every producer and consumer already treats the offset as
+    /// persistence-relative: `oubliette-layout` lays container extents out from
+    /// `vault_bytes` within persistence, and provisioning and both unlock paths attach
+    /// them against the persistence device. A second producer written from this
+    /// sentence would compute extents against the wrong base, and since
+    /// `cryptsetup --header` never reads the data device, the mapping would attach
+    /// cleanly and produce garbage -- which is the worst case this field's own
+    /// documentation exists to rule out.
     pub offset: u64,
     /// Length of the container's ciphertext in bytes.
     pub length: u64,
@@ -403,10 +428,22 @@ impl Role {
 /// confidentiality parameter. Data confidentiality rests on LUKS2's own Argon2id
 /// keyslot KDF, which is applied independently after a slot is recovered. What the
 /// wrap KDF buys is that an attacker who wants to learn *which slots are real* — and
-/// therefore how many containers exist — must pay this cost per slot per candidate
-/// passphrase. Unlocking pays it `slot_count` times in the worst case, so the default
-/// is chosen to keep a full probe near a second on modest hardware rather than to
-/// maximize cost.
+/// therefore how many containers exist — must pay this cost once per candidate
+/// passphrase, after which the per-slot checks are cheap.
+///
+/// Once, not once per slot, for the attacker and the defender alike:
+/// [`Unlocker::derive`] runs Argon2id exactly once per attempt and each slot costs one
+/// HKDF expansion. This paragraph used to claim the cost was paid "per slot per
+/// candidate passphrase" and that unlocking paid it `slot_count` times -- stale text
+/// from the per-slot-salt design the module header explains was abandoned, and
+/// contradicted three times in this same file, including by the test
+/// `unlock_cost_does_not_scale_with_slot_count`. It matters because this is the one
+/// parameter whose meaning is explained next to the field a caller sets: read
+/// literally it overstates the attacker's work by a factor of `slot_count`, which is
+/// an argument for a lower `m_cost_kib` than is actually safe.
+///
+/// So the default is sized by what a full probe costs the defender -- near a second on
+/// modest hardware -- rather than to maximize an attacker cost that does not scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
     /// Memory cost in KiB.
@@ -441,7 +478,16 @@ impl Default for KdfParams {
 }
 
 impl KdfParams {
-    /// Peak memory, in bytes, that probing one slot will allocate.
+    /// Peak memory, in bytes, that one unlock attempt will allocate.
+    ///
+    /// The Argon2id working memory, which [`Unlocker::derive`] allocates once per
+    /// attempt whatever the slot count. This said "probing one slot", which is not what
+    /// it returns and not what the design does: `try_slot` allocates a 32-byte preamble
+    /// and, only on a match, the header itself. A caller budgeting
+    /// `slot_count * peak_memory_bytes()` -- the arithmetic that phrasing invites, and
+    /// the question that matters in an initramfs on a small machine -- would reserve
+    /// 2 GiB for an 8-slot vault at the 256 MiB default and conclude the unlock cannot
+    /// run, when the true peak is 256 MiB.
     pub fn peak_memory_bytes(&self) -> u64 {
         u64::from(self.m_cost_kib) * 1024
     }

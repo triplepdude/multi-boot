@@ -129,6 +129,13 @@ pub const KNOWN_TAGS: &[&str] = &[
     "libre",
 ];
 
+/// Container names [`plan`] creates itself, which a derived name must not take.
+///
+/// The three are written out rather than derived from the code below because that code
+/// is what would be wrong: nothing stopped an image called `shared.iso` from taking
+/// the name the shared container was about to use.
+const RESERVED_CONTAINER_NAMES: &[&str] = &["shared", "decoy", "duress"];
+
 /// How strong the check behind a digest is, next to a SHA-256 its publisher published.
 ///
 /// Only meaningful for an entry that has a [`OsEntry::digest_note`], which is to say
@@ -493,6 +500,33 @@ pub enum PlanError {
     /// Nothing was selected.
     #[error("no operating systems selected")]
     NothingSelected,
+    /// Two images would produce the same container name.
+    #[error(
+        "{second:?} and the container already named {name:?} (from {first:?}) would \
+         both be called {name:?}: a container is named after its image with everything \
+         outside a-z, 0-9 and - folded to -, so names that differ only in punctuation \
+         collide. Rename one of the images."
+    )]
+    ContainerNameClash {
+        /// The derived name they share.
+        name: String,
+        /// The container that already has it.
+        first: String,
+        /// The image that would have taken it.
+        second: String,
+    },
+    /// An image's derived container name is one the planner reserves.
+    #[error(
+        "{image:?} would be given a container called {name:?}, which is reserved: it \
+         is the name used for the {name} container this plan creates itself. Rename \
+         the image."
+    )]
+    ReservedContainerName {
+        /// The reserved name.
+        name: String,
+        /// The image that would have taken it.
+        image: String,
+    },
     /// The container sizes do not add up to a representable number of bytes.
     #[error(
         "the persistence containers add up to more bytes than a 64-bit count can \
@@ -792,6 +826,35 @@ pub fn plan(
                 } else {
                     cname
                 };
+                // Checked here, where the name is derived and the images that produced
+                // it are both in hand.
+                //
+                // The `DuplicateName` guard above compares on-stick filenames, which
+                // is a different string from this one: the folding erases every
+                // character outside `[a-z0-9-]`, so `fedora_43.iso` and
+                // `fedora-43.iso` both arrive as `fedora-43`. And nothing kept the
+                // derived name clear of the three this function reserves for itself --
+                // `shared`, `decoy` and `duress` -- so an image called `shared.iso`
+                // took the name the shared container was going to use.
+                //
+                // The clash was caught, by `Recipe::validate` one layer on, but in a
+                // vocabulary the user has never seen: `/api/plan` answered "recipe:
+                // duplicate container name 'shared'", which names no file and suggests
+                // nothing, from the planner whose stated contract is that every
+                // rejection carries a message a person can act on.
+                if let Some(other) = containers.iter().find(|c| c.name == cname) {
+                    return Err(PlanError::ContainerNameClash {
+                        name: cname,
+                        first: other.name.clone(),
+                        second: name.clone(),
+                    });
+                }
+                if RESERVED_CONTAINER_NAMES.contains(&cname.as_str()) {
+                    return Err(PlanError::ReservedContainerName {
+                        name: cname,
+                        image: name.clone(),
+                    });
+                }
                 containers.push(ContainerSpec {
                     name: cname.clone(),
                     bytes: sel.persistence_bytes,
@@ -1176,6 +1239,68 @@ mod tests {
             err.to_string().contains("shared encryption"),
             "advice missing: {err}"
         );
+    }
+
+    /// A local image, which is how a user supplies a file of their own.
+    fn local(name: &str, encryption: Encryption, bytes: u64) -> Selection {
+        Selection {
+            source: ImageSource::Local {
+                name: name.into(),
+                bytes: 2 * GIB,
+                sha256: "a".repeat(64),
+                recipe: BootRecipe::Casper,
+                volume_id: None,
+                has_loopback_cfg: false,
+                extra_cmdline: None,
+            },
+            encryption,
+            persistence_bytes: bytes,
+        }
+    }
+
+    #[test]
+    fn two_images_that_derive_the_same_container_name_are_refused_by_name() {
+        // The `DuplicateName` guard compares on-stick filenames, and the container
+        // name is a different string: everything outside a-z, 0-9 and - is folded to
+        // -, so these two distinct files both arrive as `fedora-43`. The clash was
+        // caught by `Recipe::validate` one layer on, as "recipe: duplicate container
+        // name 'fedora-43'" -- a message about a document the user has never seen,
+        // naming no file and suggesting nothing.
+        let sels = vec![
+            local("fedora_43.iso", Encryption::PerOs, 8 * GIB),
+            local("fedora-43.iso", Encryption::PerOs, 8 * GIB),
+        ];
+        let err = plan(&catalog(), &sels, &opts(256)).expect_err("should refuse");
+        let text = err.to_string();
+        assert!(
+            matches!(err, PlanError::ContainerNameClash { .. }),
+            "{err:?}"
+        );
+        // The two files by name, and something to do about it.
+        assert!(text.contains("fedora-43.iso"), "{text}");
+        assert!(text.contains("Rename one of the images"), "{text}");
+    }
+
+    #[test]
+    fn an_image_cannot_take_a_name_the_plan_reserves_for_itself() {
+        // `shared.iso` took the name the shared container was about to use, and the
+        // refusal came from `Recipe::validate` as "duplicate container name 'shared'".
+        for reserved in ["shared.iso", "decoy.iso", "duress.iso"] {
+            let mut o = opts(256);
+            o.include_duress = true;
+            let sels = vec![
+                local(reserved, Encryption::PerOs, 8 * GIB),
+                pick("ubuntu-24-04", Encryption::Shared, 0),
+            ];
+            let err = plan(&catalog(), &sels, &o).expect_err("should refuse");
+            let text = err.to_string();
+            assert!(
+                matches!(err, PlanError::ReservedContainerName { .. }),
+                "{reserved}: {err:?}"
+            );
+            assert!(text.contains(reserved), "{text}");
+            assert!(text.contains("Rename the image"), "{text}");
+        }
     }
 
     #[test]

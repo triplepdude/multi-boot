@@ -39,6 +39,19 @@ cat >> "$STUB_STDIN"
 for a in "$@"; do
     if [ "$a" = "--execute-duress" ]; then
         echo "DURESS EXECUTED" >> "$STUB_LOG"
+        # Noisy on both streams, deliberately. The real helper is: main.rs prints
+        # "oubliette-unlock: <error>" to stderr for a missing or malformed config, a
+        # missing persistence partition, a bad salt, or a vault whose slot count does
+        # not divide -- and it prints that only for a duress passphrase, which is
+        # exactly the tell the hook's `>/dev/null 2>&1` exists to hide.
+        #
+        # This stub used to exit silently here, which made check 6 vacuous: the only
+        # way the two stderr captures could differ was if the *hook itself* wrote
+        # something, so the redirection the check is named after was invisible to it.
+        # Measured: removing `>/dev/null 2>&1` from the hook's duress invocation left
+        # all seven checks passing.
+        echo "duress chatter on stderr" >&2
+        echo "duress chatter on stdout"
         exit 0
     fi
 done
