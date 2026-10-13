@@ -883,6 +883,24 @@ impl<R: Runner> Sys<R> {
             // the config insmods has to already be inside it.
             "hashsum",
             "crypto",
+            // And the digest itself, which `hashsum` does not pull in. `hashsum`
+            // resolves `--hash sha256` through `grub_crypto_lookup_md_by_name`, which
+            // finds nothing unless this module is registered, and the autoload hook
+            // can only read it from `$prefix/crypto.lst` plus a `.mod` file on the
+            // ESP -- and `boot::install` copies no `.mod` files there at all. So the
+            // one feature offered for a stick that has been out of its owner's hands
+            // printed "error: unknown hash." and then announced tampering, on every
+            // intact stick, every time. `moddep.lst` says `hashsum: crypto extcmd
+            // normal`, so the closure does not reach it; `crypto.lst` says
+            // `SHA256: gcry_sha256`. Confirmed by building with this list and without
+            // it: the name `gcry_sha256` is absent from the image until it is named
+            // here.
+            "gcry_sha256",
+            // `fwsetup`, for the firmware-settings entry, which the generator emits
+            // with no `insmod` at all. `command.lst` says `fwsetup: efifwsetup`, so
+            // that entry was dead too -- "can't find command `fwsetup'" -- which is
+            // cosmetic next to the integrity check but the same mistake.
+            "efifwsetup",
             "linux",
             "chain",
             "search",

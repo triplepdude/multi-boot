@@ -349,6 +349,161 @@ pub fn install<R: Runner>(
 mod tests {
     use super::*;
 
+    /// Where GRUB keeps the metadata for the target this project builds.
+    const GRUB_MODULE_DIR: &str = "/usr/lib/grub/x86_64-efi";
+
+    /// `command.lst`, as a map from command name to the module providing it.
+    ///
+    /// GRUB's own file, rather than a list kept by hand here: a command absent from it
+    /// is built into the kernel image and needs no module, and one present needs the
+    /// module it names. Lines are `name: module`, with a leading `*` marking an
+    /// extcmd, which says nothing about where it comes from.
+    fn command_providers() -> std::collections::HashMap<String, String> {
+        let text =
+            std::fs::read_to_string(format!("{GRUB_MODULE_DIR}/command.lst")).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| l.split_once(": "))
+            .map(|(cmd, module)| {
+                (
+                    cmd.trim_start_matches('*').to_string(),
+                    module.trim().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_command_the_menu_uses_comes_from_a_module_that_is_compiled_in() {
+        // The bug this exists for, twice over. `grub-mkimage` produces a monolithic
+        // image, so a command whose module is not named in `grub_modules()` is simply
+        // not there -- and `boot::install` copies no `.mod` files to the ESP, so
+        // nothing can be autoloaded either.
+        //
+        // The integrity check was the casualty: `hashsum --hash sha256` resolves the
+        // digest through `grub_crypto_lookup_md_by_name`, `crypto.lst` says
+        // `SHA256: gcry_sha256`, and `moddep.lst` says `hashsum: crypto extcmd normal`
+        // -- so the closure never reached it. The one feature offered for a stick that
+        // has been out of its owner's hands printed "error: unknown hash." and then
+        // announced tampering, on every intact stick, every time. `fwsetup` was the
+        // second: emitted with no `insmod` at all, provided by `efifwsetup`, also
+        // absent.
+        //
+        // The existing coverage checked `insmod` lines against the list, which is why
+        // it caught neither: `gcry_sha256` is never insmod-ed by name, and the
+        // firmware entry has no insmod to check. This reads the command words the
+        // generator actually emits and resolves each through GRUB's own `command.lst`.
+        if !Path::new(&format!("{GRUB_MODULE_DIR}/command.lst")).exists() {
+            return;
+        }
+        let providers = command_providers();
+        assert!(!providers.is_empty(), "command.lst parsed to nothing");
+        let compiled: std::collections::HashSet<&str> =
+            Sys::<oubliette_sys::DryRun>::grub_modules()
+                .iter()
+                .copied()
+                .collect();
+
+        let cfg = oubliette_boot::generate(&manifest(), &menu_options("1A2B-3C4D", "isos"))
+            .expect("generate");
+
+        // Shell-ish words that are grub script syntax rather than commands from a
+        // module, and the ones built into the image's core.
+        let syntax = [
+            "menuentry",
+            "submenu",
+            "if",
+            "then",
+            "else",
+            "elif",
+            "fi",
+            "while",
+            "do",
+            "done",
+            "function",
+            "{",
+            "}",
+            "[",
+            "set",
+            "export",
+            "insmod",
+            "return",
+            "break",
+            "true",
+            "false",
+        ];
+
+        let mut checked = 0;
+        for line in cfg.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some(word) = line.split_whitespace().next() else {
+                continue;
+            };
+            if syntax.contains(&word) || word.contains('=') {
+                continue;
+            }
+            if let Some(module) = providers.get(word) {
+                assert!(
+                    compiled.contains(module.as_str()),
+                    "the menu runs `{word}`, which comes from the `{module}` module, \
+                     and that module is not in grub_modules() -- so it is not in the \
+                     image and the command does not exist at boot"
+                );
+                checked += 1;
+            }
+        }
+        // The test is worth nothing if it resolved no commands at all.
+        assert!(checked >= 5, "only {checked} commands were resolved");
+    }
+
+    #[test]
+    fn every_digest_the_menu_names_comes_from_a_module_that_is_compiled_in() {
+        // The same question for `--hash`, which `command.lst` cannot answer: the
+        // digest is looked up by name at runtime and lives in its own `gcry_*` module.
+        // `crypto.lst` is the mapping, and it is GRUB's file, so adding a second
+        // algorithm to the generator cannot quietly go uncovered.
+        let lst = format!("{GRUB_MODULE_DIR}/crypto.lst");
+        if !Path::new(&lst).exists() {
+            return;
+        }
+        let text = std::fs::read_to_string(&lst).expect("crypto.lst");
+        let by_name: std::collections::HashMap<String, String> = text
+            .lines()
+            .filter_map(|l| l.split_once(": "))
+            .map(|(n, m)| (n.trim().to_ascii_lowercase(), m.trim().to_string()))
+            .collect();
+        let compiled: std::collections::HashSet<&str> =
+            Sys::<oubliette_sys::DryRun>::grub_modules()
+                .iter()
+                .copied()
+                .collect();
+
+        let cfg = oubliette_boot::generate(&manifest(), &menu_options("1A2B-3C4D", "isos"))
+            .expect("generate");
+
+        let mut checked = 0;
+        let words: Vec<&str> = cfg.split_whitespace().collect();
+        for (i, w) in words.iter().enumerate() {
+            if *w != "--hash" {
+                continue;
+            }
+            let named = words.get(i + 1).expect("--hash with no algorithm");
+            let module = by_name.get(&named.to_ascii_lowercase()).unwrap_or_else(|| {
+                panic!("the menu asks for --hash {named}, which crypto.lst does not list")
+            });
+            assert!(
+                compiled.contains(module.as_str()),
+                "the menu asks for --hash {named}, which comes from the `{module}` \
+                 module, and that module is not in grub_modules() -- so hashsum fails \
+                 with \"unknown hash\" and the check reports tampering on an intact stick"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 1, "the menu named no digest at all");
+    }
+
     #[test]
     fn the_grub_pre_flight_builds_with_every_module_the_install_uses() {
         // The point of the check is that it proves the real build will work, so it has
