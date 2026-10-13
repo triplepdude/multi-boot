@@ -582,6 +582,9 @@ fn candidates_for(recipe: BootRecipe) -> Option<&'static KernelCandidates> {
 fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String, BootError> {
     let iso_path = opts.payload.iso_path(&iso.path);
     let mut args: Vec<String> = Vec::new();
+    // Anything that has to come after everything else, an image's own parameters
+    // included. Only casper uses it, for its `---`.
+    let mut tail: Vec<String> = Vec::new();
 
     match iso.recipe {
         BootRecipe::Casper => {
@@ -593,9 +596,33 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
                 // nopersistent and persistent-path. The volume is found by LABEL.
                 args.push("persistent".into());
             }
-            args.push("--".into());
             args.push("quiet".into());
-            args.push("splash".into());
+            // `---`, three dashes, which is what Ubuntu's own loopback.cfg uses and
+            // what docs/BOOT-CHAIN.md:29 quotes.
+            //
+            // This was `--`, which is the kernel's own separator: `parse_args` stops
+            // at a standalone `--` and hands everything after it to init as argv,
+            // never parsing it as a kernel parameter. So `quiet` and every parameter
+            // an image added through `--cmdline-extra` reached `/init`'s argv instead
+            // of the kernel. Measured on Linux 6.12.107 under qemu with an init that
+            // prints its argv: with `... persistent -- quiet splash nomodeset` the
+            // kernel consumed none of them, and all four arrived as ARGV[1..4]; with
+            // `---` the same line gives `ARGV[2]=--- ARGV[3]=splash` and
+            // `iso-scan/filename` in the environment, because `quiet` and `nomodeset`
+            // were taken by the kernel.
+            //
+            // The cost was a boot that is not quiet -- printk suppression never
+            // applied -- and, worse, any real kernel parameter a user supplied being
+            // silently ignored, which is exactly the "mitigations off and it looks
+            // fine" failure that flag's help text says it exists to prevent. casper
+            // and initramfs-tools read /proc/cmdline directly, which carries the whole
+            // line either way, so the live-session side of `quiet` and `splash` kept
+            // working and hid it.
+            //
+            // `splash` is not a kernel parameter and belongs after the separator;
+            // plymouth reads it from /proc/cmdline.
+            tail.push("---".into());
+            tail.push("splash".into());
         }
         BootRecipe::Dracut => {
             let label = iso
@@ -649,13 +676,20 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
         }
         BootRecipe::EfiChainload | BootRecipe::Unknown => {}
     }
-    // Last, so an image's own parameters can override a default the family line set
-    // earlier: the kernel takes the last occurrence of a repeated parameter, and
-    // live-boot and dracut both read their parameters the same way.
+    // Last of the real parameters, so an image's own can override a default the family
+    // line set earlier: the kernel takes the last occurrence of a repeated parameter,
+    // and live-boot and dracut both read their parameters the same way.
+    //
+    // Before `tail`, not after it. The kernel does not treat `---` specially, so a
+    // parameter after it is still parsed and this is not what fixed the bug above --
+    // but Ubuntu's convention is that what follows `---` is meant for the system being
+    // installed rather than for this live session, and a parameter the user asked for
+    // on *this* boot belongs on this side of it.
     if let Some(extra) = iso.extra_cmdline.as_deref() {
         check_cmdline_extra(&iso.path, extra)?;
         args.push(extra.trim().to_string());
     }
+    args.extend(tail);
     Ok(args.join(" "))
 }
 
@@ -1077,6 +1111,39 @@ mod tests {
     }
 
     #[test]
+    fn an_images_own_parameters_land_where_the_kernel_will_parse_them() {
+        // The whole point of `--cmdline-extra`: a parameter the user asked for has to
+        // reach the kernel. With the old `--` it reached `/init`'s argv instead, so a
+        // `nomodeset` or an `mds=` was silently ignored -- the "mitigations off and it
+        // looks fine" failure the flag exists to prevent.
+        //
+        // Measured on Linux 6.12.107 under qemu with an init that prints its argv.
+        // The line this test pins -- `... quiet nomodeset --- splash` -- gives
+        // `ARGV[1]=--- ARGV[2]=splash`, with `quiet` and `nomodeset` absent because the
+        // kernel took them. The old form gave all four in argv and none to the kernel.
+        let mut m = manifest(vec![iso("ubuntu.iso", BootRecipe::Casper)]);
+        m.isos[0].extra_cmdline = Some("nomodeset".into());
+        let cfg = generate(&m, &opts()).expect("generate");
+
+        let line = cfg
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("linux ") && l.contains("casper"))
+            .expect("a casper linux line");
+        let (before, after) = line
+            .split_once(" --- ")
+            .unwrap_or_else(|| panic!("no three-dash separator in: {line}"));
+        assert!(
+            before.contains("nomodeset"),
+            "the image's own parameter is not on the kernel's side of the separator: \
+             {line}"
+        );
+        assert!(before.contains("quiet"), "{line}");
+        // `splash` is not a kernel parameter; plymouth reads it from /proc/cmdline.
+        assert!(after.contains("splash"), "{line}");
+    }
+
+    #[test]
     fn casper_gets_iso_scan_and_the_triple_dash() {
         let cfg = generate(
             &manifest(vec![iso("ubuntu.iso", BootRecipe::Casper)]),
@@ -1084,8 +1151,17 @@ mod tests {
         )
         .expect("generate");
         assert!(cfg.contains("iso-scan/filename=/isos/ubuntu.iso"), "{cfg}");
-        // casper requires the --- separator before the kernel's own arguments.
-        assert!(cfg.contains(" -- quiet splash"), "{cfg}");
+        // Three dashes, which is what this test has always been named for. The
+        // assertion pinned `" -- quiet splash"`, which only the two-dash form
+        // satisfies -- so the test, its own name and docs/BOOT-CHAIN.md:29 disagreed
+        // with the code, and the assertion was the one that was wrong. `--` is the
+        // kernel's separator: everything after it goes to init's argv and is never
+        // parsed as a kernel parameter.
+        assert!(cfg.contains(" quiet ---"), "{cfg}");
+        assert!(
+            !cfg.contains(" -- "),
+            "the two-dash separator is back: {cfg}"
+        );
         assert!(cfg.contains("linux (loop)/casper/vmlinuz"), "{cfg}");
         assert!(cfg.contains("initrd (loop)/casper/initrd"), "{cfg}");
     }
