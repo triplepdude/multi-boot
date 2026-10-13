@@ -83,8 +83,19 @@ and needs no installation:
    ISO mode would rebuild both and replace them with Rufus's.
 5. Press **Start** and accept the warning that the drive will be erased.
 
-[balenaEtcher](https://etcher.balena.io/) also works and is simpler still — select
-image, select drive, flash — at the cost of being a much larger download.
+[balenaEtcher](https://etcher.balena.io/) is the other tool people reach for, and at
+the time of writing it is worth skipping. Recent versions fail on opening *any* image
+with
+
+```
+Error opening source
+Error: (0 , h.requestMetadata) is not a function
+```
+
+which is a fault inside Etcher itself rather than anything about the file — the same
+message is reported for unrelated images on Windows, macOS and Linux (balena-io/etcher
+issues #4150 and #4138), with no fix released. Running it as administrator or renaming
+the file helps some people and not others. Rufus above does the same job.
 
 Two Windows tools to avoid for this image. **The built-in "Burn disc image"** writes
 an optical disc, not a stick. And **UNetbootin** and similar "make it bootable"
@@ -112,8 +123,9 @@ sudo dd if=out/oubliette-installer.iso of=/dev/sdX bs=4M status=progress conv=fs
 than assuming. `conv=fsync` matters: without it `dd` can return before the data has
 left the kernel's cache, and a stick pulled immediately afterwards is incomplete.
 
-[balenaEtcher](https://etcher.balena.io/) and GNOME Disks ("Restore Disk Image…")
-both work if you would rather not use `dd`.
+GNOME Disks ("Restore Disk Image…") works if you would rather not use `dd`.
+[balenaEtcher](https://etcher.balena.io/) is reported to fail on opening any image in
+recent versions; see the note under Windows above.
 
 #### macOS
 
