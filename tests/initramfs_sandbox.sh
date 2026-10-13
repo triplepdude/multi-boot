@@ -220,8 +220,13 @@ for stub in 05oubliette 20iso_scan 30driver_updates; do
     printf '#!/bin/sh\necho %s >> /tmp/ran\n' "$stub" > "/scripts/casper-premount/$stub"
     chmod 0755 "/scripts/casper-premount/$stub"
 done
-# live-premount deliberately has no ORDER: a hook directory without one belongs to a
-# release that has no such stage, and must be left alone rather than given one.
+# live-premount deliberately has no ORDER, which is the normal case: a real Debian
+# live-boot image ships no `/scripts/live-premount` at all, so the only reason the
+# directory exists is that our own archive created it. It must be given a complete
+# ORDER, because `run_scripts` returns early only when the directory is *absent* and
+# otherwise sources `$dir/ORDER` unconditionally -- and a failed `.` exits a
+# non-interactive POSIX shell, which in a real boot is init dying and the kernel
+# panicking with "Attempted to kill init". This check used to assert the opposite.
 rm -f /scripts/live-premount/ORDER
 
 # As initramfs-tools' init sources it, early, long before the premount stage.
@@ -243,9 +248,44 @@ grep -q '30driver_updates' /scripts/casper-premount/ORDER ||
     fail "ORDER should have six lines after the rewrite, has $(wc -l < /scripts/casper-premount/ORDER)"
 ok "the entries the release already had survive, in their original order"
 
-[ ! -e /scripts/live-premount/ORDER ] ||
-    fail "a hook directory with no ORDER was given one"
-ok "a hook directory with no ORDER is left alone"
+[ -f /scripts/live-premount/ORDER ] ||
+    fail "a stage directory with no ORDER was left without one, which panics init"
+[ "$(sed -n 1p /scripts/live-premount/ORDER)" = '/scripts/live-premount/05oubliette "$@"' ] ||
+    fail "the written ORDER does not invoke the hook:
+$(cat /scripts/live-premount/ORDER)"
+[ "$(sed -n 2p /scripts/live-premount/ORDER)" = '[ -e /conf/param.conf ] && . /conf/param.conf' ] ||
+    fail "the written ORDER is missing the param.conf line"
+[ "$(wc -l < /scripts/live-premount/ORDER | tr -d ' ')" = "2" ] ||
+    fail "the written ORDER should be exactly the two lines, has $(wc -l < /scripts/live-premount/ORDER)"
+ok "a stage directory with no ORDER is given a complete one"
+
+# And the thing that actually went wrong: init has to survive the premount stage.
+#
+# Run in a fresh `sh -c` holding a copy of initramfs-tools' real `run_scripts`, because
+# that is initramfs-tools' init: a non-interactive POSIX shell with no `set -e`. This
+# script runs under `set -eu`, which would end the subshell on the hook's own exit
+# status and hide the distinction being measured.
+#
+# The marker, not the exit status. A hook that returns nonzero is ordinary -- the real
+# one does here, with no stick to unlock -- and init carries on. The bug was the shell
+# *terminating*: `.` is a special builtin, so when it cannot open ORDER the shell exits
+# on the spot and never reaches the next line.
+_survived=$(
+    sh -c '
+        run_scripts() {
+            initdir=${1}
+            [ ! -d "${initdir}" ] && return
+            shift
+            . "${initdir}/ORDER"
+        }
+        run_scripts /scripts/live-premount > /dev/null 2>&1
+        echo SURVIVED
+    ' 2> /dev/null
+)
+[ "$_survived" = "SURVIVED" ] ||
+    fail "the shell did not survive run_scripts over the live-premount stage, which in \
+a real boot is init dying and the kernel panicking with 'Attempted to kill init'"
+ok "init survives the premount stage over a directory the archive created"
 
 cp /scripts/casper-premount/ORDER /tmp/order-once
 # shellcheck disable=SC1091
