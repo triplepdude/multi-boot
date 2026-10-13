@@ -741,7 +741,29 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
     out.push_str("    export iso_path\n");
     out.push_str("    loopback loop $iso_path\n");
 
-    if iso.has_loopback_cfg {
+    // The hand-off is for the plain entry only. A persistence entry has to take the
+    // family route below, because the image's own menu cannot be told about our
+    // container: `configfile` opens a new environment context, so there is nowhere to
+    // put `rd.live.overlay=` or `persistent`, and no way to load the second initrd
+    // that carries the helper.
+    //
+    // This condition used to be `has_loopback_cfg` alone, and `generate` separately
+    // refused to emit a persistence entry for such an image at all. Between them, an
+    // Ubuntu stick provisioned with encrypted persistence got a menu with no way to
+    // reach it: the vault, the containers, the `writable` filesystem with its
+    // `upper/`, `work/` and `persistence.conf`, and the archive on the ESP were all
+    // created, and the owner had no entry to boot. Nothing said so, and the stick
+    // looked complete. The entire casper persistence apparatus exists for this case --
+    // `PERSISTENCE_LABEL` is `writable` because casper insists on that label,
+    // `CASPER_UPPER_DIR` carries its own explanation, and the archive ships
+    // `scripts/casper-premount/05oubliette` with the ORDER rewriter -- and none of it
+    // could ever run.
+    //
+    // Dropping the condition in `generate` alone would have been worse than the
+    // omission: `entry` returned here before any persistence handling, so the second
+    // entry would have been a byte-identical hand-off titled "(persistent)", claiming
+    // persistence and booting a plain live session.
+    if iso.has_loopback_cfg && !persistent {
         // The image's authors already know the right command line. Use theirs.
         //
         // `$iso_path` is set above and is the documented interface: Ubuntu's
@@ -1006,13 +1028,14 @@ pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String,
     for iso in &manifest.isos {
         out.push_str(&entry(iso, opts, false)?);
         out.push('\n');
-        // A persistence entry only makes sense for families that take one.
+        // A persistence entry only makes sense for families that take one. An image
+        // that ships its own loopback.cfg still gets one: `entry` hands off only for
+        // the plain entry and builds the family line for this one. See there.
         if opts.offer_persistence
             && matches!(
                 iso.recipe,
                 BootRecipe::Casper | BootRecipe::Dracut | BootRecipe::LiveBoot
             )
-            && !iso.has_loopback_cfg
         {
             out.push_str(&entry(iso, opts, true)?);
             out.push('\n');
@@ -1141,6 +1164,65 @@ mod tests {
         assert!(before.contains("quiet"), "{line}");
         // `splash` is not a kernel parameter; plymouth reads it from /proc/cmdline.
         assert!(after.contains("splash"), "{line}");
+    }
+
+    #[test]
+    fn an_image_with_its_own_menu_still_gets_a_real_persistence_entry() {
+        // An Ubuntu stick provisioned with encrypted persistence used to get a menu
+        // with no way to reach it. `generate` refused to emit a persistence entry for
+        // an image with its own loopback.cfg, and `entry` returned at the hand-off
+        // before any persistence handling -- so the vault, the containers, the
+        // `writable` filesystem and the archive on the ESP were all created and the
+        // owner had no entry to boot. The whole casper persistence apparatus exists
+        // for exactly this case.
+        let mut m = manifest(vec![iso("ubuntu.iso", BootRecipe::Casper)]);
+        m.isos[0].has_loopback_cfg = true;
+        let mut o = opts();
+        o.offer_persistence = true;
+        let cfg = generate(&m, &o).expect("generate");
+
+        assert!(
+            cfg.contains("(persistent)"),
+            "no persistence entry at all: {cfg}"
+        );
+
+        // And it must be a real kernel line, not a second copy of the hand-off. That
+        // is the failure mode of fixing this in `generate` alone: an entry that claims
+        // persistence and boots a plain live session.
+        let persistent_block: String = cfg
+            .split("menuentry ")
+            .find(|b| b.starts_with('\'') && b.contains("(persistent)"))
+            .expect("a persistent block")
+            .to_string();
+        assert!(
+            persistent_block.contains("linux (loop)/casper/vmlinuz"),
+            "the persistence entry does not build a kernel line: {persistent_block}"
+        );
+        assert!(
+            !persistent_block.contains("configfile"),
+            "the persistence entry hands off to the image's own menu, which cannot \
+             know about our container: {persistent_block}"
+        );
+        // The parameters that make it persistent, and the second initrd carrying the
+        // helper that recovers the header from the vault.
+        assert!(
+            persistent_block.contains("persistent"),
+            "{persistent_block}"
+        );
+        assert!(
+            persistent_block.contains(initramfs::ARCHIVE_ESP_PATH),
+            "the persistence entry loads no archive: {persistent_block}"
+        );
+
+        // The plain entry still hands off, which is the whole point of having one.
+        let plain = cfg
+            .split("menuentry ")
+            .find(|b| b.starts_with('\'') && !b.contains("(persistent)") && b.contains("loop"))
+            .unwrap_or_else(|| panic!("no plain entry in: {cfg}"));
+        assert!(
+            plain.contains("configfile /boot/grub/loopback.cfg"),
+            "the plain entry stopped handing off: {plain}"
+        );
     }
 
     #[test]
