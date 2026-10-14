@@ -261,6 +261,37 @@ mod tests {
     }
 
     #[test]
+    fn the_page_knows_every_family_the_catalog_can_use() {
+        // The tag vocabulary was already checked against app.js. The family vocabulary
+        // was not, and it matters more: an unknown tag costs a filter button, while an
+        // unknown recipe used to cost the whole entry. app.js grouped the catalog by a
+        // fixed list of recipes, so one added to BootRecipe and not to FAMILIES matched
+        // no group -- counted in "N available" and rendered under no heading at all, so
+        // offered and unreachable at once.
+        //
+        // The page now puts anything it does not recognize under its last family, so
+        // the entry is reachable either way. This is what says the heading is wrong.
+        //
+        // The serialized name is what the page sees, because BootRecipe goes into the
+        // response through serde. Taken from serde rather than from `as_str` for that
+        // reason: `as_str` agreeing with `rename_all` is a separate thing, asserted in
+        // oubliette-manifest.
+        let mut missing: Vec<String> = Vec::new();
+        for recipe in oubliette_manifest::BootRecipe::ALL {
+            let json = serde_json::to_string(recipe).expect("a unit variant serializes");
+            let name = json.trim_matches('"').to_string();
+            if !SCRIPT.contains(&format!("[\"{name}\", \"")) {
+                missing.push(name);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "app.js FAMILIES has no heading for these recipes from BootRecipe::ALL: \
+             {missing:?}. Until one is added they are grouped under the last family."
+        );
+    }
+
+    #[test]
     fn the_page_does_what_it_is_supposed_to_when_it_is_actually_run() {
         // Every other test here reads app.js as text: that its ids match the markup,
         // that it names every catalog tag, that it loads nothing from the network.
@@ -272,35 +303,40 @@ mod tests {
         // ui/test/ loads the real index.html and the real app.js into a small DOM
         // with a stubbed server and then asks what is on screen. It needs a
         // JavaScript engine, which is the only reason this shells out.
-        let suite = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/test/disks.mjs");
-        assert!(suite.is_file(), "{} is missing", suite.display());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/test");
+        // Named rather than globbed, so a suite that is added and not listed here is a
+        // suite that never runs -- which is the failure mode of every skip in this
+        // repository.
+        for name in ["disks.mjs", "catalog.mjs"] {
+            let suite = dir.join(name);
+            assert!(suite.is_file(), "{} is missing", suite.display());
 
-        let run = std::process::Command::new("node").arg(&suite).output();
-        let out = match run {
-            Ok(out) => out,
-            Err(e) => {
-                // Skipped rather than failed, so the suite still runs on a machine
-                // with no node. CI sets the flag, because a silent skip reports green
-                // while testing nothing.
-                if std::env::var("OUBLIETTE_REQUIRE_NODE").as_deref() == Ok("1") {
-                    panic!("OUBLIETTE_REQUIRE_NODE=1 but node could not be run: {e}");
+            let out = match std::process::Command::new("node").arg(&suite).output() {
+                Ok(out) => out,
+                Err(e) => {
+                    // Skipped rather than failed, so the suite still runs on a machine
+                    // with no node. CI sets the flag, because a silent skip reports
+                    // green while testing nothing.
+                    if std::env::var("OUBLIETTE_REQUIRE_NODE").as_deref() == Ok("1") {
+                        panic!("OUBLIETTE_REQUIRE_NODE=1 but node could not be run: {e}");
+                    }
+                    eprintln!("skipping: node is not installed ({e})");
+                    return;
                 }
-                eprintln!("skipping: node is not installed ({e})");
-                return;
-            }
-        };
-        let log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.status.success(), "the page's own tests failed:\n{log}");
-        // A suite that ran nothing at all exits 0 too, which is the failure mode this
-        // whole test exists to avoid.
-        assert!(
-            log.contains("passed") && !log.contains("0/0"),
-            "the page's tests reported nothing:\n{log}"
-        );
+            };
+            let log = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{name} failed:\n{log}");
+            // A suite that ran nothing at all exits 0 too, which is the failure mode
+            // this whole test exists to avoid.
+            assert!(
+                log.contains("passed") && !log.contains("0/0"),
+                "{name} reported nothing:\n{log}"
+            );
+        }
     }
 
     #[test]

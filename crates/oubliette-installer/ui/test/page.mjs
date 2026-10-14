@@ -119,6 +119,19 @@ export async function open(reply) {
                 blocked: row.getAttribute("aria-disabled") === "true",
                 node: row,
             })),
+        /** The one-line status under the catalog, or null when it is hidden. */
+        catalogStatus: () => {
+            const node = q("#catalog-status");
+            return node.hidden ? null : { state: node.dataset.state, text: node.textContent };
+        },
+        /** The "N available" / "N of M match" line beside the catalog filter. */
+        catalogCount: () => q("#catalog-count").textContent,
+        /** The operating systems on screen, by heading. */
+        families: () =>
+            document.querySelectorAll("#catalog .family").map((h) => h.textContent),
+        /** The operating systems on screen, by name. */
+        systems: () =>
+            document.querySelectorAll("#catalog .os .name").map((n) => n.textContent),
         /** The one-line status under the disk list, or null when it is hidden. */
         diskStatus: () => {
             const node = q("#disks-status");
@@ -127,6 +140,22 @@ export async function open(reply) {
         /** Whether "No disks found. Plug one in" is on screen. */
         sayingNoDisks: () => !q("#disks-empty").hidden,
         canContinue: () => !q('[data-panel="disk"] [data-next]').disabled,
+    };
+}
+
+/** A catalog entry as `/api/catalog` reports one. */
+export function entry(over = {}) {
+    return {
+        id: "ubuntu-24.04",
+        name: "Ubuntu 24.04 LTS",
+        description: "The one most guides assume",
+        recipe: "casper",
+        bytes: 6 * 1024 ** 3,
+        released: "2024-04",
+        tags: ["general"],
+        digestNote: "from the vendor's SHA256SUMS",
+        digestStrength: "strong",
+        ...over,
     };
 }
 

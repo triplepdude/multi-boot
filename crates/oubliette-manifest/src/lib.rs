@@ -172,6 +172,43 @@ pub enum BootRecipe {
     Unknown,
 }
 
+impl BootRecipe {
+    /// Every variant.
+    ///
+    /// For callers that have to enumerate the vocabulary rather than match on it. The
+    /// installer's page carries a heading per family and groups the catalog by it, and
+    /// a test walks this list to check the page has not fallen behind: an entry whose
+    /// recipe the page does not know was counted in "N available" and rendered under no
+    /// heading at all, so it was offered and unreachable at the same time.
+    ///
+    /// A list cannot be exhaustive by construction. [`BootRecipe::as_str`] below is, so
+    /// adding a variant stops this crate compiling, and whoever fixes that is sent here.
+    pub const ALL: &'static [Self] = &[
+        Self::Dracut,
+        Self::Casper,
+        Self::LiveBoot,
+        Self::Archiso,
+        Self::EfiChainload,
+        Self::Unknown,
+    ];
+
+    /// The name this serializes to, which is the name every consumer outside Rust sees.
+    ///
+    /// Exhaustive on purpose. Adding a variant breaks this match, and whoever fixes it
+    /// must also add the variant to [`BootRecipe::ALL`] and a heading for it to
+    /// `crates/oubliette-installer/ui/app.js`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dracut => "dracut",
+            Self::Casper => "casper",
+            Self::LiveBoot => "live-boot",
+            Self::Archiso => "archiso",
+            Self::EfiChainload => "efi-chainload",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// An ISO in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsoEntry {
@@ -721,6 +758,98 @@ impl PublicManifest {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_recipe_is_in_all_and_names_itself_the_way_serde_does() {
+        // `ALL` is a list, so it cannot be exhaustive by construction, and a hardcoded
+        // count does not fix that: a variant added and left out of `ALL` leaves the
+        // count correct and the list short. Written that way first, and walking the
+        // drift by hand -- add a variant, fix `as_str`, stop -- showed it passing.
+        //
+        // So the enum's own source is the ground truth. Scraped rather than listed,
+        // because a list here would be the thing it is checking.
+        let source = include_str!("lib.rs");
+        let body = source
+            .split_once("pub enum BootRecipe {")
+            .expect("the enum is declared in this file")
+            .1
+            .split_once("\n}")
+            .expect("the declaration ends")
+            .0;
+        let declared: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with("#["))
+            .map(|l| l.trim_end_matches(','))
+            .collect();
+        // If the scrape breaks, it would quietly find nothing and assert nothing.
+        assert!(
+            declared.len() >= 6,
+            "only found {declared:?} in the BootRecipe declaration; the scrape above \
+             no longer matches how the enum is written, so it is checking nothing"
+        );
+        for variant in &declared {
+            assert!(
+                BootRecipe::ALL.iter().any(|r| r.as_str() == kebab(variant)),
+                "BootRecipe::{variant} is declared but missing from BootRecipe::ALL. \
+                 Add it there, and add a heading for it to \
+                 crates/oubliette-installer/ui/app.js -- the installer's page groups \
+                 the catalog by these names."
+            );
+        }
+        assert_eq!(
+            BootRecipe::ALL.len(),
+            declared.len(),
+            "BootRecipe::ALL has {} entries for {} declared variants",
+            BootRecipe::ALL.len(),
+            declared.len()
+        );
+
+        // No duplicates, so a copy-paste slip in ALL is not silently a shorter list.
+        let mut names: Vec<&str> = BootRecipe::ALL.iter().map(|r| r.as_str()).collect();
+        names.sort_unstable();
+        let unique = names.len();
+        names.dedup();
+        assert_eq!(
+            unique,
+            names.len(),
+            "two entries in ALL name the same recipe"
+        );
+
+        // And every name round-trips through the representation every consumer outside
+        // Rust sees. `as_str` and `#[serde(rename_all = "kebab-case")]` are two
+        // spellings of the same vocabulary, and the installer's page matches on the
+        // serde one.
+        for recipe in BootRecipe::ALL {
+            let name = recipe.as_str();
+            let parsed: Result<RecipeWrapper, _> = toml::from_str(&format!("r = \"{name}\""));
+            let round = parsed
+                .map(|w| w.r)
+                .expect("every name as_str gives deserializes");
+            assert_eq!(round, *recipe, "{name} round-tripped to something else");
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RecipeWrapper {
+        r: BootRecipe,
+    }
+
+    /// What `#[serde(rename_all = "kebab-case")]` does to a variant name.
+    fn kebab(variant: &str) -> String {
+        let mut out = String::new();
+        for (i, c) in variant.chars().enumerate() {
+            if c.is_ascii_uppercase() {
+                if i > 0 {
+                    out.push('-');
+                }
+                out.push(c.to_ascii_lowercase());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const SALT: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";

@@ -36,6 +36,12 @@ jobs:
       # Unit tests only here: the integration suites need root, and run in the job
       # below where that is arranged.
       - run: cargo test --workspace --lib --bins
+      # A doc comment is the only explanation most of this code has, and a broken
+      # intra-doc link is a reader sent to a page that is not there. rustdoc also eats
+      # an unbracketed `<out>` as an HTML tag, which silently deletes the placeholder a
+      # sentence is about. Eight such warnings had accumulated with nothing looking.
+      - name: the docs build with no broken links
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   integration:
     name: integration against real cryptsetup

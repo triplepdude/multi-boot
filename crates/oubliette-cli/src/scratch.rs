@@ -188,7 +188,7 @@ impl Scratch {
     /// Write `bytes` to a 0600 file under this directory and return a handle that
     /// scrubs and removes it on drop.
     ///
-    /// `name` goes through [`sanitize_tag`] as well. It was not, and these names are
+    /// `name` goes through `sanitize_tag` as well. It was not, and these names are
     /// built from container names -- `format!("{}.hdr", spec.name)` -- which are checked
     /// for being non-empty and unique and nothing else. A container called `../../x` in
     /// a hand-written recipe put a detached LUKS2 header outside the scratch directory,

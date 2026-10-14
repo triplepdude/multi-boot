@@ -596,7 +596,7 @@ impl Layout {
     /// The persistence partition.
     ///
     /// Infallible by construction: [`plan`] always emits it, and
-    /// [`Self::assert_consistent`] rejects any layout where it is missing.
+    /// `assert_consistent` rejects any layout where it is missing.
     pub fn persistence(&self) -> &Partition {
         self.partitions
             .iter()

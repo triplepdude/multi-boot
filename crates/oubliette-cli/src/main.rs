@@ -144,7 +144,7 @@ enum Command {
     },
     /// Generate a key pair for signing catalogs.
     ///
-    /// Writes <out>.secret and <out>.pub. The secret is what lets anyone publish a
+    /// Writes `<out>.secret` and `<out>.pub`. The secret is what lets anyone publish a
     /// catalog this build's users will accept, so it belongs somewhere offline.
     CatalogKeygen {
         /// Base path for the two files to write.
@@ -159,7 +159,7 @@ enum Command {
         /// The secret key, as written by catalog-keygen.
         #[arg(long)]
         key: PathBuf,
-        /// Where to write the signature. Defaults to <catalog>.sig.
+        /// Where to write the signature. Defaults to `<catalog>.sig`.
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -168,7 +168,7 @@ enum Command {
         /// The catalog to check.
         #[arg(long)]
         catalog: PathBuf,
-        /// The signature. Defaults to <catalog>.sig.
+        /// The signature. Defaults to `<catalog>.sig`.
         #[arg(long)]
         signature: Option<PathBuf>,
         /// Public key to trust, as 64 hex characters or a path to a .pub file.

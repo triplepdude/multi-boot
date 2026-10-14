@@ -25,6 +25,9 @@ const state = {
   disksRead: false,
   disk: null,
   catalog: [],
+  /* Whether the operating system list has ever been read. Distinguishes "this build
+   * ships no systems", which cannot happen, from "nothing has answered yet". */
+  catalogRead: false,
   /* Tags whose buttons are pressed. Empty means no tag filter at all. */
   tags: new Set(),
   /* Selections keyed by a stable id: "cat:<id>" or "local:<path>". */
@@ -230,13 +233,43 @@ $("#refresh-disks").addEventListener("click", loadDisks);
 
 /* ------------------------------------------------------------------- catalog */
 
+/* The operating system list.
+ *
+ * Read once at startup, with no poll and no button behind it, so a single failed
+ * request used to mean a permanently empty list -- with `0 available` as the only
+ * thing on screen and no way to retry but reloading the page, which nothing said to
+ * do. The catalog is compiled into the binary and `the_builtin_catalog_parses_and_is_
+ * not_empty` asserts it has entries, so an empty list here is always a failure to read
+ * it and never a fact about the machine: saying "0 available" was never true.
+ *
+ * Now a failure says what went wrong and leaves the flag clear, and the same timer
+ * that polls the disks retries this until it succeeds once. */
 async function loadCatalog() {
+  const status = $("#catalog-status");
+  let entries = null;
+  let failure = null;
   try {
     const cat = await api("/api/catalog");
-    state.catalog = cat.entries || [];
+    // `{}` or a null body would leave `entries` undefined and render an empty list as
+    // though the server had said there were none.
+    if (cat && Array.isArray(cat.entries)) entries = cat.entries;
+    else failure = "the installer answered with something that is not a list of systems";
   } catch (e) {
-    state.catalog = [];
+    failure = e.message;
   }
+
+  if (failure !== null) {
+    status.hidden = false;
+    status.dataset.state = "bad";
+    status.textContent = `could not read the list of operating systems: ${failure}. \
+Retrying. You can still use an image you already have, below.`;
+    renderCatalog();
+    return;
+  }
+
+  status.hidden = true;
+  state.catalog = entries;
+  state.catalogRead = true;
   renderCatalog();
 }
 
@@ -252,6 +285,23 @@ const FAMILIES = [
   ["efi-chainload", "Chainloaded"],
   ["unknown", "Not recognized"],
 ];
+
+/* Which heading an entry belongs under.
+ *
+ * The last family is a catch-all, so an entry whose recipe this file has never heard of
+ * lands under "Not recognized" rather than nowhere. It used to land nowhere: the loop
+ * matched `os.recipe === recipe` against a fixed list, so a recipe added to
+ * oubliette-manifest and not here was counted in "N available" and rendered under no
+ * heading -- offered and unreachable at once. `the_page_knows_every_family_the_catalog_
+ * can_use` now fails when that happens, and this is what the page does meanwhile.
+ */
+const CATCH_ALL = FAMILIES[FAMILIES.length - 1][0];
+const KNOWN_FAMILIES = new Set(FAMILIES.map(([r]) => r));
+
+function inFamily(os, recipe) {
+  if (os.recipe === recipe) return true;
+  return recipe === CATCH_ALL && !KNOWN_FAMILIES.has(os.recipe);
+}
 
 function familyLabel(recipe) {
   const hit = FAMILIES.find(([r]) => r === recipe);
@@ -355,7 +405,7 @@ function renderCatalog() {
      * of something already chosen, with no way to tell it is still chosen, is worse
      * than a slightly longer list. */
     const group = state.catalog.filter(
-      (os) => os.recipe === recipe
+      (os) => inFamily(os, recipe)
         && (matchesFilter(os, needle) || state.picked.has(`cat:${os.id}`)),
     );
     if (group.length === 0) continue;
@@ -400,7 +450,11 @@ function renderCatalog() {
   const total = state.catalog.length;
   const filtering = needle !== "" || state.tags.size > 0;
   if (count) {
-    count.textContent = filtering ? `${shown} of ${total} match` : `${total} available`;
+    count.textContent = !state.catalogRead
+      ? ""
+      : filtering
+        ? `${shown} of ${total} match`
+        : `${total} available`;
   }
   if (filtering && shown === 0) {
     host.append(el("p", {
@@ -885,8 +939,12 @@ async function main() {
     }
   } catch (_) { /* a fresh server with no state is the normal case */ }
 
-  // Disks come and go while someone is reading the page.
-  setInterval(() => { if (state.step === "disk") loadDisks(); }, 3000);
+  // Disks come and go while someone is reading the page, and a catalog read that
+  // failed has nothing else behind it: this is the only thing that will try again.
+  setInterval(() => {
+    if (state.step === "disk") loadDisks();
+    if (!state.catalogRead) loadCatalog();
+  }, 3000);
 }
 
 main();

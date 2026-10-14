@@ -8,9 +8,9 @@
 //!   executing, so `oubliette provision --dry-run` prints exactly the commands the
 //!   real path would run. Not an approximation written separately and left to drift —
 //!   the same code, with the side effects removed.
-//! - **Testability.** [`Recording`] lets tests assert on the exact argument vectors
-//!   produced for a given plan, so "did we pass `--sizelimit`?" is a unit test rather
-//!   than a thing you find out by corrupting a container.
+//! - **Testability.** [`DryRun`] records every invocation, so tests can assert on the
+//!   exact argument vectors a plan produces: "did we pass `--sizelimit`?" is a unit test
+//!   rather than a thing you find out by corrupting a container.
 //! - **Passphrase hygiene in one place.** Passphrases go to a command's stdin, never
 //!   into `argv` where they would be visible in `/proc`. [`Invocation`] has no way to
 //!   express "passphrase as an argument", and [`Invocation::redacted`] is what gets

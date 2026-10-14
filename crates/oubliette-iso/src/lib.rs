@@ -729,7 +729,7 @@ fn read_small_file<R: ImageRead>(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Pick a recipe from the markers found, honoring [`MARKERS`] order.
+/// Pick a recipe from the markers found, honoring `MARKERS` order.
 pub fn infer_recipe(markers: &[String]) -> BootRecipe {
     for m in MARKERS {
         if markers.iter().any(|f| f.eq_ignore_ascii_case(m.path)) {

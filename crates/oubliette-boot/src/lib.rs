@@ -59,7 +59,7 @@ use oubliette_manifest::{BootRecipe, IsoEntry, PublicManifest};
 ///   one everything else has to accommodate. What it does with the filesystem once it
 ///   has found it is [`CASPER_UPPER_DIR`]'s problem, and not what you would guess.
 /// - **live-boot** defaults to `persistence` -- `custom_overlay_label="persistence"` in
-///   `components/0001-init-vars.sh` -- and takes `persistence-label=`, which [`cmdline`]
+///   `components/0001-init-vars.sh` -- and takes `persistence-label=`, which `cmdline`
 ///   passes.
 /// - **dracut** finds the device by name from `rd.live.overlay=`, so the label does not
 ///   matter to it.

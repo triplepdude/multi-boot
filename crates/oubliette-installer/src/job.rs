@@ -29,8 +29,8 @@ pub struct JobRequest {
     pub plan: crate::api::PlanRequest,
     /// One passphrase per container, keyed by container name.
     ///
-    /// Scrubbed and dropped by [`take_secrets`] as soon as the `ContainerSecret` list
-    /// is built, which is the only thing that should outlive this request. They were
+    /// Cleared by [`start`] as soon as the `ContainerSecret` list is built, which is
+    /// the only thing that should outlive this request. They were
     /// left as ordinary heap `String`s and carried into the install thread for the
     /// length of the whole install, then freed unscrubbed -- in a root process that
     /// keeps running after the install, since the kiosk session lasts until the

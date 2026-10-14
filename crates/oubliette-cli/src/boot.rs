@@ -205,7 +205,7 @@ pub fn check_unlock_helper(
 /// The pre-flight required the `grub-mkimage` *binary* and nothing more. The modules it
 /// needs are a separate package: on Debian and Ubuntu the binary is in `grub-common`
 /// and `/usr/lib/grub/x86_64-efi/` is in `grub-efi-amd64-bin`. A host with one and not
-/// the other passed [`crate::provision::REQUIRED_TOOLS`], had its disk repartitioned,
+/// the other passed `provision::REQUIRED_TOOLS`, had its disk repartitioned,
 /// formatted, filled with CSPRNG output and sealed, and then failed here:
 ///
 /// ```text
