@@ -276,6 +276,16 @@ test("a failure during the install offers no way back", async () => {
 });
 
 test("an install already in flight is resumed rather than offered again", async () => {
+    /* This test used to pass for the wrong reason, which is worth recording because it
+     * is the hazard of every substitute: `renderProgress` assigns to
+     * `$("#bar-fill").style.width`, the DOM shim had no `style`, and the TypeError was
+     * swallowed by the page's own empty catch -- legitimate there, since a fresh server
+     * with no state is the normal case. So `renderPhases` and `follow` never ran, and
+     * the two assertions below them happened to be satisfied before the throw.
+     *
+     * The shim has `style` now, and the assertions reach past where it threw: the
+     * phase pills and the opened progress stream are the observable end of the resume
+     * path, so a throw anywhere in it shows up here rather than being swallowed. */
     const page = await open(
         server([STICK], {
             "/api/catalog": { entries: [UBUNTU] },
@@ -291,6 +301,39 @@ test("an install already in flight is resumed rather than offered again", async 
     assert.equal(page.step(), "install");
     assert.equal(page.shown("#install-back"), null);
     assert.match(page.q("#log").textContent, /creating partitions/);
+
+    // renderPhases ran, and marks the phase the server reported as the current one.
+    const phases = page.phases();
+    assert.ok(phases.length > 0, "renderPhases never ran, so nothing reached past the bar");
+    const current = phases.filter((p) => p.state === "current").map((p) => p.label);
+    assert.deepEqual(current, ["Encrypting"], `phase pills: ${JSON.stringify(phases)}`);
+    assert.deepEqual(
+        phases.filter((p) => p.state === "done").map((p) => p.label),
+        ["Downloading"],
+        "the phases before the current one should be done",
+    );
+
+    // follow() ran, so the page is watching the install rather than sitting on a
+    // snapshot. The token goes in the query string because EventSource allows no
+    // headers -- that is the one call that cannot carry X-Oubliette-Token.
+    assert.equal(page.streams.length, 1, "the progress stream was never opened");
+    assert.match(page.streams[0], /^\/api\/progress\?token=test-token$/);
+});
+
+test("a finished install does not reopen the progress stream", async () => {
+    // EventSource reconnects on its own whenever a connection ends, including the clean
+    // end after an install finishes, and the server replays the whole log to each new
+    // reader. Resuming onto a done install must not start that.
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/state": { phase: "done", events: [{ t: "log", text: "finished" }] },
+        }),
+    );
+    assert.equal(page.step(), "install");
+    assert.equal(page.shown("#install-title"), "Finished");
+    assert.ok(page.shown("#done-card"), "a finished install should show the done card");
+    assert.equal(page.streams.length, 0, "a finished install reopened the progress stream");
 });
 
 let failed = 0

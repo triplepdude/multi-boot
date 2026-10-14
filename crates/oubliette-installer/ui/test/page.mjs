@@ -67,6 +67,7 @@ export async function open(reply) {
     const { document, window, root } = globals(HTML.replace("__OUBLIETTE_TOKEN__", "test-token"));
 
     const asked = [];
+    const streams = [];
     // The three-second poll is captured rather than started: a test that wants it
     // calls `poll()`, so nothing happens behind an assertion's back.
     const polls = [];
@@ -96,9 +97,14 @@ export async function open(reply) {
         performance: { now: () => 0 },
         setInterval: (fn) => polls.push(fn),
         clearInterval: () => {},
-        // The progress stream. Nothing here drives an install, so it only has to exist
-        // without throwing: `new EventSource(...)` runs at the top of `follow()`.
+        // The progress stream. Recorded rather than ignored: opening it is the last
+        // thing the resume path does, so "did follow() run" is the only observable
+        // difference between a resume that completed and one that threw part way and
+        // was swallowed by the page's own empty catch.
         EventSource: class {
+            constructor(url) {
+                streams.push(url);
+            }
             addEventListener() {}
             close() {}
         },
@@ -127,6 +133,14 @@ export async function open(reply) {
         root,
         scope,
         asked,
+        /** URLs the page opened a progress stream on, in order. */
+        streams,
+        /** The phase pills and their state, as `renderPhases` left them. */
+        phases: () =>
+            document.querySelectorAll("#phases .phase").map((p) => ({
+                label: p.textContent,
+                state: p.dataset.state,
+            })),
         q,
         /** Run the periodic refresh once, as the browser's timer would. */
         async poll() {

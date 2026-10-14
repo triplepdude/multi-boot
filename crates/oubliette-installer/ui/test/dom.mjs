@@ -49,6 +49,17 @@ export class Element {
         this.listeners = new Map();
         this.ownText = "";
         this.classList = new ClassList(this);
+        /* Enough of `style` to be assigned to.
+         *
+         * Without it, `renderProgress`'s `$("#bar-fill").style.width = ...` threw a
+         * TypeError, and because the page's resume path runs inside a try whose catch
+         * is empty -- a fresh server with no state being the normal case -- the throw
+         * was swallowed and `renderPhases` and `follow` never ran. The test for that
+         * path passed anyway, on the two assertions that happened to be satisfied
+         * before the throw. A shim that is missing something the page uses makes every
+         * assertion after that point vacuous, which is the whole hazard of testing
+         * against a substitute. */
+        this.style = {};
         const self = this;
         // `node.dataset.state = "bad"` has to reach the attribute, because the
         // stylesheet selects on `[data-state="bad"]` and a test may read it back.
