@@ -138,6 +138,52 @@ test("a passphrase goes to the container it was typed under", async () => {
     });
 });
 
+test("two containers cannot be given the same passphrase", async () => {
+    /* The server refuses this, and the reason is the whole point of the vault: probing
+     * returns the lowest matching slot, so a duress passphrase equal to the real one
+     * silently opens the real volume instead -- under coercion, which is the one
+     * moment it must not. Caught here while the fields are still on screen rather
+     * than after the confirmation, and until now nothing asserted that it was. */
+    const page = await open(
+        server([STICK], { "/api/catalog": { entries: [UBUNTU] }, "/api/plan": DURESS_PLAN }),
+    );
+    page.q("#disks .opt").fire("click");
+    await page.click('[data-panel="disk"] [data-next]');
+    page.q("#catalog .os").fire("click");
+    await page.click('[data-panel="systems"] [data-next]');
+    await page.click('[data-panel="encryption"] [data-next]');
+    await settle();
+
+    const inputs = page.passphraseInputs();
+    assert.equal(inputs.length, 3);
+    const type = (i, value) => {
+        inputs[i].value = value;
+        inputs[i].fire("input", { target: inputs[i] });
+    };
+
+    // One still empty: blocked, and it says which.
+    type(0, "a passphrase for work");
+    type(1, "a passphrase for decoy");
+    assert.equal(page.q('[data-panel="passphrases"] [data-next]').disabled, true);
+    assert.match(page.shown("#passphrase-error"), /still needed: duress/);
+
+    // All three filled, two the same: blocked, and it says which two and why.
+    type(2, "a passphrase for work");
+    assert.equal(
+        page.q('[data-panel="passphrases"] [data-next]').disabled,
+        true,
+        "a duress passphrase equal to the real one was allowed through",
+    );
+    const said = page.shown("#passphrase-error");
+    assert.match(said, /work and duress have the same passphrase/);
+    assert.match(said, /silently open the other's volume/);
+
+    // Made distinct: allowed.
+    type(2, "a different passphrase for duress");
+    assert.equal(page.q('[data-panel="passphrases"] [data-next]').disabled, false);
+    assert.equal(page.shown("#passphrase-error"), null);
+});
+
 test("a refusal before anything is written leaves a way back", async () => {
     /* The bug. src/job.rs ends several of its refusals with "Nothing was written.
      * Start again." -- the stick replugged, something mounted from it, an install
