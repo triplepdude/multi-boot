@@ -29,8 +29,12 @@ cat <<'MSG'
   disks, and root has no password, so a network login service would hand the machine
   to anyone who could reach it.
 
-  To provision a stick from here instead:
+  To provision a stick from here instead. This takes a SECOND stick: one to run
+  this installer from, one to install onto. Naming the one you booted from is
+  refused rather than obeyed -- but two identical sticks in two identical ports
+  look alike, so read `lsblk` rather than guessing which /dev/sdX is which.
 
+      lsblk
       oubliette init --device-bytes $((64 * 1024 ** 3)) --name mine > mine.toml
       oubliette plan --recipe mine.toml
       oubliette provision --recipe mine.toml --device /dev/sdX --yes

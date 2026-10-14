@@ -418,6 +418,7 @@ dependencies = [
  "oubliette-unlock",
  "oubliette-vault",
  "rand_core",
+ "serde",
  "sha2",
  "thiserror",
  "zeroize",

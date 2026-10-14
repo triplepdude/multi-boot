@@ -27,7 +27,15 @@ pub use oubliette_catalog::signing;
 
 pub mod api;
 pub mod assets;
-pub mod disks;
+/// Finding the disks a person might install onto, and the one they must not.
+///
+/// Lives in `oubliette-cli` now, and is re-exported here so that `crate::disks` still
+/// means what it did. The rule "never write the disk you booted from" has to hold on
+/// both paths into provisioning, and the command-line one had no such check at all --
+/// so it is one module, used by both, rather than two that agree today. The direction
+/// is forced: this crate already depends on `oubliette-cli`, because an install runs
+/// through it.
+pub use oubliette_cli::disks;
 pub mod http;
 pub mod job;
 pub mod progress;

@@ -84,6 +84,24 @@ pub enum ProvisionError {
         /// Device path.
         path: String,
     },
+    /// The device is one the running system is using -- usually the stick this is
+    /// running from.
+    #[error(
+        "{path} is in use by the running system: {why}\n  \
+         Provisioning rewrites the partition table from the first sector, so this \
+         would destroy it while it is being read.\n  \
+         If that is the stick this installer booted from, it is the wrong one: \
+         installing takes two sticks, one to run from and one to make, and `lsblk` \
+         lists both. If something of yours is mounted from it instead, unmount it \
+         and try again.\n  \
+         Nothing was written."
+    )]
+    DiskInUse {
+        /// What was given.
+        path: String,
+        /// Why it must not be written, as the disk enumerator puts it.
+        why: String,
+    },
     /// The device given is a partition, not a whole disk.
     #[error(
         "{path} is a partition of {disk}, not a whole disk. Provisioning rewrites the \
@@ -287,6 +305,29 @@ pub fn partition_path(device: &Path, number: u32) -> PathBuf {
     }
 }
 
+/// Refuse a device the running system is using.
+///
+/// A separate function with its roots as parameters, so the refusal itself is tested
+/// over a fixture rather than only on a machine that happens to have a live medium
+/// attached. The rule is [`crate::disks::why_not`]: one module, shared with the
+/// graphical installer, which greys the same disk out of the list it offers.
+fn refuse_a_disk_in_use(
+    sysfs: &Path,
+    in_use: crate::disks::InUse<'_>,
+    device: &Path,
+) -> Result<(), ProvisionError> {
+    match crate::disks::why_not(sysfs, in_use, device) {
+        Some(why) => Err(ProvisionError::DiskInUse {
+            path: device.display().to_string(),
+            // The reason is written for the list the interface shows, where "in use:
+            // something is mounted from it at /" is a complete sentence on its own.
+            // Here it follows "is in use by the running system:", which said it twice.
+            why: why.strip_prefix("in use: ").unwrap_or(&why).to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// The whole disk `device` is a partition of, or `None` if it is not a partition.
 ///
 /// sysfs marks a partition with a `partition` file and puts it inside its disk's
@@ -366,7 +407,7 @@ const SYSFS_BLOCK: &str = "/sys/class/block";
 ///
 /// `sysfs_block` is a parameter so the tests can run it over a fixture directory,
 /// which is the only way to check the stale-table case without repartitioning a real
-/// disk. `oubliette_installer::disks::enumerate` takes its sysfs root for the same
+/// disk. [`crate::disks::enumerate`] takes its sysfs root for the same
 /// reason.
 fn partition_mismatch(
     sysfs_block: &Path,
@@ -570,6 +611,30 @@ pub fn run<R: Runner>(
         if !opts.secrets.iter().any(|s| s.name == c.name) {
             return Err(ProvisionError::MissingPassphrase(c.name.clone()));
         }
+    }
+
+    // Refuse the disk the running system is using. On a live boot that is the stick
+    // this is running from, and nothing here checked for it: the graphical installer
+    // greys that row out and says why, while this path wrote whatever it was pointed
+    // at. Which matters most on exactly the machine where the graphical installer did
+    // not start, because the text it falls back to tells the reader to run
+    // `oubliette provision --device /dev/sdX --yes` -- and two identical sticks in two
+    // identical ports give no way to tell which is which.
+    //
+    // Asked of one module with `disks::enumerate`, not reimplemented, so the two paths
+    // cannot come to disagree about which disk is off limits. Gated on a live runner
+    // like the checks below: a dry run writes nothing, and the real run is refused
+    // before it does.
+    if sys.runner().is_live() {
+        let (mounts, swaps) = crate::disks::committed_here();
+        refuse_a_disk_in_use(
+            Path::new("/sys"),
+            crate::disks::InUse {
+                mounts: &mounts,
+                swaps: &swaps,
+            },
+            &opts.device,
+        )?;
     }
 
     // Refuse a partition. Everything below rewrites the partition table of whatever
@@ -1638,6 +1703,75 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_disk_the_installer_is_running_from_is_refused() {
+        /* The graphical installer has always greyed that disk out of the list it
+         * offers. This path had no such check at all, so `oubliette provision --device
+         * /dev/sdX --yes` wrote whatever it was pointed at -- and it is the path the
+         * text on a machine whose interface failed to start tells the reader to use,
+         * with two identical sticks in two identical ports and no way to tell which
+         * is which. */
+        let root = std::env::temp_dir().join("oubliette-refuse-in-use");
+        let _ = std::fs::remove_dir_all(&root);
+        let disk = |name: &str| {
+            let d = root.join("block").join(name);
+            std::fs::create_dir_all(d.join("queue")).unwrap();
+            std::fs::write(d.join("size"), "2097152\n").unwrap();
+            std::fs::write(d.join("removable"), "1\n").unwrap();
+            std::fs::write(d.join("queue/rotational"), "0\n").unwrap();
+            std::fs::create_dir_all(root.join("class/block")).unwrap();
+            let _ = std::os::unix::fs::symlink(&d, root.join("class/block").join(name));
+        };
+        let partition = |of: &str, name: &str| {
+            let p = root.join("block").join(of).join(name);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("partition"), "1\n").unwrap();
+            let _ = std::os::unix::fs::symlink(&p, root.join("class/block").join(name));
+        };
+        disk("sda");
+        disk("sdb");
+        partition("sda", "sda1");
+        let mounts = "/dev/sda1 /run/live/medium iso9660 ro 0 0\n";
+        let in_use = || crate::disks::InUse::mounted(mounts);
+
+        let refused = refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sda"))
+            .expect_err("the disk the installer booted from must be refused");
+        let said = refused.to_string();
+        assert!(said.contains("booted from"), "{said}");
+        // The message has to answer the question the reader actually has, which is
+        // which of the two sticks in front of them to name.
+        assert!(said.contains("two sticks"), "{said}");
+        assert!(said.contains("Nothing was written"), "{said}");
+
+        // The one they mean is not refused. A check that said no to everything would
+        // pass the half above and be useless.
+        refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sdb"))
+            .expect("the other stick must still be usable");
+
+        // And an image file, which is how provisioning is tested and exercised.
+        refuse_a_disk_in_use(&root, in_use(), Path::new("/tmp/stick.img"))
+            .expect("an image file is not a disk the system is using");
+
+        // A mounted filesystem is the other way this fires, and its reason is written
+        // for the interface's list, where it stands alone. Spliced into a sentence it
+        // said "is in use by the running system: in use: something is mounted...".
+        partition("sdb", "sdb2");
+        let also_mounted = format!("{mounts}/dev/sdb2 /home ext4 rw 0 0\n");
+        let said = refuse_a_disk_in_use(
+            &root,
+            crate::disks::InUse::mounted(&also_mounted),
+            Path::new("/dev/sdb"),
+        )
+        .expect_err("a disk with a mounted filesystem must be refused")
+        .to_string();
+        assert!(
+            said.starts_with("/dev/sdb is in use by the running system: something is mounted"),
+            "{said}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

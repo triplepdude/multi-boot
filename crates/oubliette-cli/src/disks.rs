@@ -474,10 +474,42 @@ pub fn parent_disk(sys: &Path, dev: &str) -> Option<String> {
     None
 }
 
+/// Why `device` must not be written to, if it must not be.
+///
+/// The rule `enumerate` applies to the whole list, asked about one device. Both ways
+/// into provisioning need it and only one had it: the interface greys the row out and
+/// says why, while `oubliette provision --device /dev/sdX --yes` wrote whatever it was
+/// pointed at -- including the stick it was running from, which the text shown on a
+/// machine whose interface failed to start tells the reader to type.
+///
+/// A partition answers for its disk, because provisioning rewrites the table. A
+/// device sysfs does not describe as a disk at all -- a loop device, an image file --
+/// answers `None`: those are deliberately writable, and they are how this is tested.
+pub fn why_not(sys: &Path, in_use: InUse<'_>, device: &Path) -> Option<String> {
+    let given = device.file_name()?.to_string_lossy().into_owned();
+    let disk = parent_disk(sys, &given)?;
+    enumerate(sys, in_use)
+        .into_iter()
+        .find(|d| d.name == disk)
+        .and_then(|d| d.blocked)
+}
+
+/// What the running system has committed, as the two `/proc` files say.
+///
+/// Returned as the two strings rather than as an [`InUse`] because that borrows them.
+/// Unreadable counts as nothing committed, which is the permissive answer -- but the
+/// alternative is refusing every disk on a system whose `/proc` is not mounted, and
+/// that is every container this is tested in.
+pub fn committed_here() -> (String, String) {
+    (
+        std::fs::read_to_string("/proc/mounts").unwrap_or_default(),
+        std::fs::read_to_string("/proc/swaps").unwrap_or_default(),
+    )
+}
+
 /// Enumerate the real system's disks.
 pub fn current() -> Vec<Disk> {
-    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    let swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
+    let (mounts, swaps) = committed_here();
     enumerate(
         &PathBuf::from("/sys"),
         InUse {
@@ -945,6 +977,83 @@ mod tests {
         );
         // And the other disk is untouched by that.
         assert!(disks.iter().find(|d| d.name == "sda").unwrap().usable());
+    }
+
+    #[test]
+    fn asking_about_one_device_gives_the_same_answer_as_the_list() {
+        // What the command line asks. It used to ask nobody: `oubliette provision
+        // --device /dev/sdX --yes` wrote whatever it was pointed at, the live medium
+        // included, while the graphical installer greyed that same disk out. Asked of
+        // this module rather than reimplemented, so the two cannot drift.
+        let f = Fixture::new("whynot");
+        f.disk("sda", 1 << 21, false, "SSD");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.disk("sdc", 1 << 21, true, "Target");
+        f.partition("sdb", "sdb1");
+        f.partition("sda", "sda2");
+        let mounts = "/dev/sdb1 /run/live/medium iso9660 ro 0 0\n/dev/sda2 /home ext4 rw 0 0\n";
+        let in_use = || InUse::mounted(mounts);
+
+        let live = why_not(&f.root, in_use(), Path::new("/dev/sdb"));
+        assert!(
+            live.as_deref().unwrap_or_default().contains("booted from"),
+            "the disk the installer booted from was not refused: {live:?}"
+        );
+        assert!(
+            why_not(&f.root, in_use(), Path::new("/dev/sda"))
+                .as_deref()
+                .unwrap_or_default()
+                .contains("/home"),
+            "a disk with a mounted filesystem was not refused"
+        );
+        // The stick someone actually means is not refused, which is the half that
+        // makes the check usable rather than merely safe.
+        assert_eq!(why_not(&f.root, in_use(), Path::new("/dev/sdc")), None);
+
+        // Every answer matches the list the interface shows, for every disk.
+        for d in enumerate(&f.root, in_use()) {
+            assert_eq!(
+                why_not(&f.root, in_use(), Path::new(&d.path)),
+                d.blocked,
+                "{} disagrees with the list",
+                d.path
+            );
+        }
+    }
+
+    #[test]
+    fn a_partition_is_answered_for_by_its_disk() {
+        // Provisioning rewrites the table of whatever it is given, so being handed
+        // `/dev/sdb1` of the live medium is the same mistake as being handed
+        // `/dev/sdb`. It is refused for being a partition too, but only after this.
+        let f = Fixture::new("whynot-part");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.partition("sdb", "sdb1");
+        let mounts = "/dev/sdb1 /run/live/medium iso9660 ro 0 0\n";
+        assert!(
+            why_not(&f.root, InUse::mounted(mounts), Path::new("/dev/sdb1"))
+                .as_deref()
+                .unwrap_or_default()
+                .contains("booted from")
+        );
+    }
+
+    #[test]
+    fn a_device_sysfs_does_not_call_a_disk_is_not_refused() {
+        // A loop device and an image file are how provisioning is tested, and writing
+        // one is the point rather than a mistake. `None` here is deliberate: the
+        // refusal is about disks the running system is using, not about everything it
+        // cannot identify.
+        let f = Fixture::new("whynot-loop");
+        f.disk("sdb", 1 << 21, true, "Target");
+        let mounts = "/dev/loop0 / squashfs ro 0 0\n";
+        for path in ["/dev/loop0", "/tmp/stick.img", "/dev/sdz"] {
+            assert_eq!(
+                why_not(&f.root, InUse::mounted(mounts), Path::new(path)),
+                None,
+                "{path} was refused"
+            );
+        }
     }
 
     #[test]

@@ -16,9 +16,11 @@ rather than from any choice made here. If you intend to rely on the duress passp
 [DURESS.md](DURESS.md) is not optional reading either: in some jurisdictions triggering
 it is itself an offense.
 
-**You need two sticks.** One to run the installer from, one to install onto. The
-installer refuses to target the disk it booted from, so trying to use a single stick
-just produces a list with nothing selectable in it.
+**You need two sticks.** One to run the installer from, one to install onto. Both
+paths refuse to target the disk they booted from: the graphical installer greys that
+row out and says why, and `oubliette provision` refuses the device and says which of
+the two sticks to name instead. So trying to use a single stick cannot destroy the
+installer you are running, but it also cannot work.
 
 ## The graphical installer
 

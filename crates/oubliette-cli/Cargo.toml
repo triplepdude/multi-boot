@@ -22,6 +22,9 @@ oubliette-iso = { path = "../oubliette-iso", version = "0.1.0" }
 oubliette-unlock = { path = "../oubliette-unlock", version = "0.1.0" }
 oubliette-catalog = { path = "../oubliette-catalog", version = "0.1.0" }
 clap = { workspace = true }
+# For `disks::Disk`, which the installer serves as JSON. The module lives here because
+# both paths into provisioning have to refuse the disk they booted from.
+serde = { workspace = true }
 thiserror = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
