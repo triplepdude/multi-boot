@@ -278,6 +278,40 @@ ok "the installer's server answers on loopback"
 loaded dm_mod and dm_crypt."
 ok "device-mapper is usable in the booted image, so provisioning can furnish containers"
 
+# The disk the installer booted from must never be offered as a target, and the rule
+# that finds it reads the mount table: live-boot mounts the medium and the mount names
+# the partition. The menu's `toram` entry breaks that -- live-boot unmounts the medium
+# and moves a tmpfs onto the same mountpoint -- so the disk is also identified by the
+# ISO9660 volume id written on it, which build.sh records in the image.
+#
+# What this proves: the file is in the built image, carrying the id the image was
+# built with, so the identification has something to work from. What it does not
+# prove is the toram boot itself. That would need a third run with enough RAM to hold
+# the whole medium, which 2 GiB is not, and a run that fails for want of memory
+# reports nothing about this code. The scan that reads the id, and that the reason
+# reaches the disk list, are unit-tested in crates/oubliette-cli/src/disks.rs against
+# a medium the mount table does not name. A test that claimed more would be worse
+# than one that claims this.
+volid="$(exp medium-volid)"
+case "$volid" in
+    "" | absent)
+        fail "the image has no /etc/oubliette/medium-volid, so on a toram boot the \
+installer cannot recognize the disk it booted from and would offer it as a target. \
+image/build.sh writes it; see disks::MEDIUM_VOLID_FILE."
+        ;;
+esac
+ok "the image records its own volume id ($volid), so the medium can be recognized"
+
+# And that the disk list actually refuses it on this boot, by whichever of the two
+# rules applies here.
+case "$(exp disks)" in
+    *"booted from"*) ok "the installer refuses the disk it booted from" ;;
+    *)
+        fail "the installer's disk list does not mark the disk it booted from:
+$(exp disks)"
+        ;;
+esac
+
 [ "$(exp mkfs-ext4)" = "yes" ] ||
     fail "mkfs.ext4 is missing from the image, and provisioning runs it after the \
 disk has been repartitioned"

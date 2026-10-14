@@ -765,6 +765,32 @@ fi
 # both paths, so a root built today can be checked against the overlay tomorrow.
 overlay_files > "$OVERLAY_MANIFEST"
 
+# Tell the running system which volume identifier its own medium carries.
+#
+# The installer must never offer the disk it booted from as a target, and it finds that
+# disk in the mount table: live-boot mounts the medium at /run/live/medium and the
+# mount names the partition. Under `toram` -- the second entry in the menu below --
+# that stops being true. live-boot copies the medium into a tmpfs and then, in
+# copy_live_to, unmounts the medium and moves the tmpfs onto the same mountpoint, so
+# nothing in the mount table names the stick at all and it was offered like any other
+# disk.
+#
+# The volume id is still written on the stick after that unmount, and it is how
+# live-boot found the medium to begin with. So it is recorded here, where it is known,
+# for crates/oubliette-cli/src/disks.rs to read. Written after the overlay is applied
+# and deliberately not part of it: it is a build-time value, not a file this repository
+# can ship, and the overlay manifest above would flag it as drift on every reused
+# build. See disks::MEDIUM_VOLID_FILE -- the path is shared and this is the only thing
+# that writes it.
+say "recording the medium's volume id for the installer to recognize"
+mkdir -p "$ROOT/etc/oubliette"
+printf '%s\n' "$OUBLIETTE_VOLID" > "$ROOT/etc/oubliette/medium-volid"
+if [ "$(cat "$ROOT/etc/oubliette/medium-volid")" != "$OUBLIETTE_VOLID" ]; then
+    die "could not record the medium's volume id in $ROOT/etc/oubliette/medium-volid.
+Without it the installer cannot recognize the disk it booted from when the menu's
+toram entry is used, and would offer that disk as a target."
+fi
+
 # The libraries the browser loads by name, which apt cannot be asked for.
 #
 # libepoxy resolves GL at runtime with dlopen -- libEGL.so.1, libGL.so.1,

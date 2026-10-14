@@ -18,10 +18,17 @@ use std::path::{Path, PathBuf};
 /// own logical block size.
 const SYSFS_SECTOR: u64 = 512;
 
+/// Why the installer's own medium must not be written.
+///
+/// One spelling, because two rules reach it -- the mount table, and the volume-id scan
+/// that covers the case where the mount table cannot -- and the installer's page and
+/// the command line both match on part of this text.
+const LIVE_MEDIUM_REASON: &str = "this is the disk the installer itself booted from";
+
 /// What the running system says is already committed.
 ///
-/// Grouped rather than passed as two strings so the one call site that reads the real
-/// files cannot swap them: getting that wrong would quietly stop blocking mounted
+/// Grouped rather than passed as separate strings so the one call site that reads the
+/// real files cannot swap them: getting that wrong would quietly stop blocking mounted
 /// disks, which is the check here that matters most.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InUse<'a> {
@@ -29,17 +36,54 @@ pub struct InUse<'a> {
     pub mounts: &'a str,
     /// Contents of `/proc/swaps`.
     pub swaps: &'a str,
+    /// Kernel names of the disks carrying the installer's own image, for when the
+    /// mount table cannot say which one it booted from.
+    ///
+    /// Normally it can: live-boot mounts the medium at `/run/live/medium` and the
+    /// mount names the partition. Under `toram` it cannot. live-boot copies the
+    /// medium into a tmpfs and then, from `copy_live_to` in
+    /// `components/9990-toram-todisk.sh`:
+    ///
+    /// ```text
+    /// umount ${copyfrom}
+    /// mount -r -o move ${copyto} ${copyfrom}
+    /// ```
+    ///
+    /// -- so `/run/live/medium` is still mounted, from `tmpfs`, and the real
+    /// partition is not mounted anywhere. Every rule below works from the mount
+    /// table, which no longer mentions the stick at all, so the disk the installer
+    /// booted from was offered as a target like any other. The image's boot menu
+    /// offers `toram` as its second entry.
+    ///
+    /// Found by reading the ISO9660 volume identifier off each disk instead, which is
+    /// how live-boot found the medium in the first place. See [`media_by_volume_id`].
+    ///
+    /// Plural because two disks can carry the same image -- someone who wrote the
+    /// installer to two sticks -- and which of them is being run from cannot be told
+    /// apart by contents. Every one of them is refused, because picking one would be
+    /// wrong half the time on the question of which disk may be erased.
+    ///
+    /// Read once, when the list is first asked for, and not again: see
+    /// [`committed_here`]. So a stick plugged in later and carrying the same image is
+    /// not in here -- which is the right answer rather than a gap, because a disk that
+    /// was not attached at startup is not a disk this was booted from, and re-writing
+    /// a spare installer stick is a thing someone may legitimately want to do.
+    pub media: &'a [String],
 }
 
 impl<'a> InUse<'a> {
-    /// Only mounts, for a caller with nothing to say about swap.
+    /// Only mounts, for a caller with nothing to say about swap or the medium.
     pub fn mounted(mounts: &'a str) -> Self {
-        Self { mounts, swaps: "" }
+        Self {
+            mounts,
+            swaps: "",
+            media: &[],
+        }
     }
 }
 
-/// What the running system has committed, as read from `/proc` and sysfs.
-struct Committed {
+/// Which disks must not be written, as read from `/proc` and sysfs.
+struct Verdict {
     /// Disk kernel name, and why it must not be written.
     disks: Vec<(String, String)>,
     /// A ZFS pool is imported.
@@ -182,7 +226,7 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
 ///
 /// Returns parent disk names, not partition names: a mount of `/dev/sdb1` blocks
 /// `sdb` as a whole, because the install rewrites the partition table.
-fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Committed {
+fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Verdict {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut zfs_imported = false;
     // Swap first, so that a disk carrying both swap and a mount ends up described by
@@ -243,7 +287,7 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Committed {
         let why = if target.starts_with("/run/live/medium")
             || target.starts_with("/run/initramfs/live")
         {
-            "this is the disk the installer itself booted from".to_string()
+            LIVE_MEDIUM_REASON.to_string()
         } else {
             format!("in use: something is mounted from it at {target}")
         };
@@ -260,7 +304,19 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Committed {
             }
         }
     }
-    Committed {
+    // And the medium, when it was identified by its contents rather than by a mount.
+    // Last, so it only speaks where nothing else did -- except that it overrides a
+    // generic reason, because "this is the disk the installer itself booted from" is
+    // the one a reader needs. Under `toram` nothing above says anything at all: see
+    // `InUse::medium`.
+    for medium in in_use.media {
+        let why = LIVE_MEDIUM_REASON.to_string();
+        match out.iter_mut().find(|(d, _)| d == medium) {
+            Some(existing) => existing.1 = why,
+            None => out.push((medium.clone(), why)),
+        }
+    }
+    Verdict {
         disks: out,
         zfs_imported,
     }
@@ -494,29 +550,134 @@ pub fn why_not(sys: &Path, in_use: InUse<'_>, device: &Path) -> Option<String> {
         .and_then(|d| d.blocked)
 }
 
-/// What the running system has committed, as the two `/proc` files say.
+/// What the running system has committed, owned, ready to be borrowed as an [`InUse`].
 ///
-/// Returned as the two strings rather than as an [`InUse`] because that borrows them.
+/// One function, so that the graphical installer and the command line answer the
+/// question from the same evidence. A struct rather than a tuple because the strings
+/// have to outlive the borrow, and because getting the order of two same-typed strings
+/// wrong would quietly stop blocking mounted disks -- the check here that matters most.
+pub struct Committed {
+    /// Contents of `/proc/mounts`.
+    pub mounts: String,
+    /// Contents of `/proc/swaps`.
+    pub swaps: String,
+    /// Disks carrying the installer's own image, by kernel name.
+    pub media: Vec<String>,
+}
+
+impl Committed {
+    /// Borrow this as the rule's input.
+    pub fn in_use(&self) -> InUse<'_> {
+        InUse {
+            mounts: &self.mounts,
+            swaps: &self.swaps,
+            media: &self.media,
+        }
+    }
+}
+
+/// Read what the running system has committed.
+///
 /// Unreadable counts as nothing committed, which is the permissive answer -- but the
 /// alternative is refusing every disk on a system whose `/proc` is not mounted, and
 /// that is every container this is tested in.
-pub fn committed_here() -> (String, String) {
-    (
-        std::fs::read_to_string("/proc/mounts").unwrap_or_default(),
-        std::fs::read_to_string("/proc/swaps").unwrap_or_default(),
-    )
+///
+/// The volume-id scan runs once per process and is remembered. It reads 2 KiB from
+/// every disk, and the interface polls the list every three seconds; the medium does
+/// not change under a running installer, so re-reading it would be two hundred reads
+/// an hour to learn nothing. The mount table, which does change, is read every time.
+pub fn committed_here() -> Committed {
+    static MEDIA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    Committed {
+        mounts: std::fs::read_to_string("/proc/mounts").unwrap_or_default(),
+        swaps: std::fs::read_to_string("/proc/swaps").unwrap_or_default(),
+        media: MEDIA
+            .get_or_init(|| {
+                let volid = std::fs::read_to_string(MEDIUM_VOLID_FILE).unwrap_or_default();
+                media_by_volume_id(Path::new("/sys"), Path::new("/dev"), volid.trim())
+            })
+            .clone(),
+    }
 }
 
 /// Enumerate the real system's disks.
 pub fn current() -> Vec<Disk> {
-    let (mounts, swaps) = committed_here();
-    enumerate(
-        &PathBuf::from("/sys"),
-        InUse {
-            mounts: &mounts,
-            swaps: &swaps,
-        },
-    )
+    let committed = committed_here();
+    enumerate(&PathBuf::from("/sys"), committed.in_use())
+}
+
+/// Where the image records the ISO9660 volume identifier it was built with.
+///
+/// Written by `image/build.sh`, which passes the same string to xorriso's `-volid`.
+/// Absent on anything but the installer image, which is the right answer there: a
+/// desktop running this tool booted from no medium of ours.
+pub const MEDIUM_VOLID_FILE: &str = "/etc/oubliette/medium-volid";
+
+/// Byte offset of the ISO9660 Primary Volume Descriptor: sector 16 of 2048 bytes.
+const PVD_OFFSET: u64 = 16 * 2048;
+
+/// Offset of the 32-byte volume identifier within the descriptor, and its length.
+///
+/// Measured against an ISO built by the same xorriso invocation the image uses, not
+/// taken from memory: `0x01 "CD001" 0x01` at the start of the sector, and the
+/// identifier space-padded at offset 40.
+const VOLID_AT: usize = 40;
+const VOLID_LEN: usize = 32;
+
+/// The ISO9660 volume identifier written on `device`, if it carries one.
+///
+/// Reads one 2048-byte sector. `None` for anything that is not an ISO9660 image --
+/// including every error, because a disk that cannot be read is not a disk that was
+/// identified, and this only ever adds a refusal.
+fn iso_volume_id(device: &Path) -> Option<String> {
+    use std::io::{Read, Seek};
+
+    let mut f = std::fs::File::open(device).ok()?;
+    f.seek(std::io::SeekFrom::Start(PVD_OFFSET)).ok()?;
+    let mut sector = [0u8; 2048];
+    f.read_exact(&mut sector).ok()?;
+    // A Primary Volume Descriptor, and not a supplementary or terminator one.
+    if sector[0] != 1 || &sector[1..6] != b"CD001" {
+        return None;
+    }
+    let raw = &sector[VOLID_AT..VOLID_AT + VOLID_LEN];
+    let id = String::from_utf8_lossy(raw)
+        .trim_end_matches([' ', '\0'])
+        .to_string();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Every disk carrying an ISO9660 image whose volume identifier is `volid`.
+///
+/// How live-boot found the medium to begin with, asked again from userspace, because
+/// under `toram` the mount table no longer names it. One 2 KiB read per disk.
+///
+/// `dev` is a parameter beside `sys` so a test can point both at a directory of
+/// fixture files rather than at real block devices.
+pub fn media_by_volume_id(sys: &Path, dev: &Path, volid: &str) -> Vec<String> {
+    // An early-out, not a correctness guard: a disk whose identifier field is blank
+    // already answers `None` below, so removing this changes no answer and no test
+    // fails. What it saves is reading 2 KiB from every disk on every machine that is
+    // not the installer image, which is where there is no volume id to look for.
+    if volid.is_empty() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(sys.join("block")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_virtual(&name) {
+            continue;
+        }
+        if iso_volume_id(&dev.join(&name)).as_deref() == Some(volid) {
+            found.push(name);
+        }
+    }
+    // A stable order, so the list the interface shows does not reorder between polls.
+    found.sort();
+    found
 }
 
 #[cfg(test)]
@@ -739,7 +900,14 @@ mod tests {
             .disk("sdb", 1024, true, "Stick");
         let swaps = "Filename\t\t\t\tType\t\tSize\tUsed\tPriority\n\
                      /dev/sda2                               partition\t8388604\t0\t-2\n";
-        let disks = enumerate(&f.root, InUse { mounts: "", swaps });
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts: "",
+                swaps,
+                media: &[],
+            },
+        );
         let sda = disks.iter().find(|d| d.name == "sda").unwrap();
         assert_eq!(
             sda.blocked.as_deref(),
@@ -760,6 +928,7 @@ mod tests {
             InUse {
                 mounts: "/dev/sda1 / ext4 rw 0 0\n",
                 swaps: "Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t2097148\t0\t-2\n",
+                media: &[],
             },
         );
         assert_eq!(
@@ -781,6 +950,7 @@ mod tests {
             InUse {
                 mounts: "/dev/sda1 / ext4 rw 0 0\n",
                 swaps: "Filename\tType\n/dev/sda2 partition 1 0 -2\n",
+                media: &[],
             },
         );
         assert_eq!(
@@ -1054,6 +1224,199 @@ mod tests {
                 "{path} was refused"
             );
         }
+    }
+
+    /// Write a file that begins with an ISO9660 Primary Volume Descriptor naming
+    /// `volid`, the way a stick written with the installer image does.
+    ///
+    /// Built by hand rather than with xorriso so the test needs no tools, and checked
+    /// against a real `xorriso -as mkisofs -volid OUBLIETTE` image: `0x01 "CD001"
+    /// 0x01` at the start of sector 16, then the identifier space-padded at offset 40.
+    fn iso_with_volid(at: &Path, volid: &str) {
+        let mut image = vec![0u8; 17 * 2048];
+        let pvd = 16 * 2048;
+        image[pvd] = 1;
+        image[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+        image[pvd + 6] = 1;
+        let field = &mut image[pvd + 40..pvd + 72];
+        field.fill(b' ');
+        field[..volid.len()].copy_from_slice(volid.as_bytes());
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, image).unwrap();
+    }
+
+    #[test]
+    fn the_image_writes_the_volume_id_where_this_module_reads_it() {
+        /* Two halves in two languages, agreeing on one path by habit otherwise.
+         * image/build.sh writes the file and this module reads it; if either moves,
+         * the installer silently loses the ability to recognize the disk it booted
+         * from under `toram` and offers it as a target -- with nothing failing
+         * anywhere to say so. That is the same drift the duplicated ISO_DIR and the
+         * two GRUB module lists had.
+         *
+         * This also pins the volume id itself: build.sh passes OUBLIETTE_VOLID to
+         * xorriso's -volid and writes the same variable to this file, so the check is
+         * that one variable reaches both. */
+        let build = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../image/build.sh");
+        let script = match std::fs::read_to_string(&build) {
+            Ok(s) => s,
+            // Published as a crate rather than checked out, so the image build is not
+            // beside it. Nothing to check, rather than a failure.
+            Err(_) => return,
+        };
+        let path = MEDIUM_VOLID_FILE.trim_start_matches('/');
+        assert!(
+            script.contains(&format!("\"$ROOT/{path}\"")),
+            "image/build.sh does not write $ROOT/{path}, which is where \
+             disks::MEDIUM_VOLID_FILE says the volume id is recorded. One of the two \
+             moved; both have to."
+        );
+        assert!(
+            script.contains("-volid \"$OUBLIETTE_VOLID\""),
+            "image/build.sh no longer passes $OUBLIETTE_VOLID to xorriso, so the id \
+             recorded in the image may not be the one written on the medium"
+        );
+        assert!(
+            script.contains("> \"$ROOT/etc/oubliette/medium-volid\"")
+                && script.contains("\"$OUBLIETTE_VOLID\" > "),
+            "image/build.sh writes the volume-id file from something other than \
+             $OUBLIETTE_VOLID"
+        );
+    }
+
+    #[test]
+    fn the_medium_is_found_by_its_volume_id_when_no_mount_names_it() {
+        /* Under `toram` the mount table stops naming the stick. live-boot copies the
+         * medium into a tmpfs and then, in `copy_live_to`:
+         *
+         *     umount ${copyfrom}
+         *     mount -r -o move ${copyto} ${copyfrom}
+         *
+         * so /run/live/medium is still mounted, from `tmpfs`, and the partition is not
+         * mounted anywhere. Every other rule in this module reads the mount table, so
+         * the disk the installer booted from was offered as a target like any other --
+         * and `toram` is the second entry in the image's own boot menu.
+         *
+         * The volume id is how live-boot found the medium to begin with, and it is
+         * still written on the stick after the unmount. */
+        let f = Fixture::new("volid");
+        f.disk("sda", 1 << 21, false, "SSD");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.disk("sdc", 1 << 21, true, "Target");
+        let dev = f.root.join("dev");
+        iso_with_volid(&dev.join("sdb"), "OUBLIETTE");
+        iso_with_volid(&dev.join("sdc"), "ubuntu-24.04.1-desktop-amd64");
+        std::fs::write(dev.join("sda"), vec![0u8; 17 * 2048]).unwrap();
+
+        let media = media_by_volume_id(&f.root, &dev, "OUBLIETTE");
+        assert_eq!(
+            media,
+            vec!["sdb".to_string()],
+            "the medium was not identified"
+        );
+
+        // What toram leaves behind: the mountpoint is there, its source is not a
+        // device, and so nothing in the mount table says anything about any disk.
+        let mounts = "tmpfs /run/live/medium tmpfs ro 0 0\n";
+        let without = enumerate(&f.root, InUse::mounted(mounts));
+        assert!(
+            without.iter().all(|d| d.usable()),
+            "this is the state the bug was in; if it no longer is, this test is \
+             asserting the wrong thing: {without:?}"
+        );
+
+        let with = enumerate(
+            &f.root,
+            InUse {
+                mounts,
+                swaps: "",
+                media: &media,
+            },
+        );
+        let live = with.iter().find(|d| d.name == "sdb").unwrap();
+        assert!(!live.usable());
+        assert!(
+            live.blocked.as_deref().unwrap().contains("booted from"),
+            "{:?}",
+            live.blocked
+        );
+        // And only that one. A rule that blocked the stick someone means to write
+        // would be worse than the hole it closes.
+        assert!(with.iter().find(|d| d.name == "sdc").unwrap().usable());
+        assert!(with.iter().find(|d| d.name == "sda").unwrap().usable());
+    }
+
+    #[test]
+    fn two_disks_carrying_the_image_are_both_refused() {
+        // Someone who wrote the installer to two sticks, or who is part way through
+        // writing a third. Which one is being run from cannot be told apart by
+        // contents, and picking one would be wrong half the time about which disk may
+        // be erased.
+        let f = Fixture::new("volid-two");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.disk("sdc", 1 << 21, true, "Also live");
+        let dev = f.root.join("dev");
+        iso_with_volid(&dev.join("sdb"), "OUBLIETTE");
+        iso_with_volid(&dev.join("sdc"), "OUBLIETTE");
+        let media = media_by_volume_id(&f.root, &dev, "OUBLIETTE");
+        assert_eq!(media, vec!["sdb".to_string(), "sdc".to_string()]);
+        for d in enumerate(
+            &f.root,
+            InUse {
+                mounts: "",
+                swaps: "",
+                media: &media,
+            },
+        ) {
+            assert!(!d.usable(), "{} was offered", d.path);
+        }
+    }
+
+    #[test]
+    fn a_volume_id_that_is_not_ours_or_not_there_identifies_nothing() {
+        let f = Fixture::new("volid-none");
+        f.disk("sdb", 1 << 21, true, "Live");
+        let dev = f.root.join("dev");
+        iso_with_volid(&dev.join("sdb"), "OUBLIETTE");
+
+        // A different image.
+        assert!(media_by_volume_id(&f.root, &dev, "SOMETHING-ELSE").is_empty());
+        // No recorded volume id at all, which is every machine that is not running
+        // the installer image. An empty one must not match a blank identifier field.
+        assert!(media_by_volume_id(&f.root, &dev, "").is_empty());
+        // A disk that is not an ISO at all, and one that cannot be read.
+        std::fs::write(dev.join("sdb"), vec![0u8; 17 * 2048]).unwrap();
+        assert!(media_by_volume_id(&f.root, &dev, "OUBLIETTE").is_empty());
+        std::fs::remove_file(dev.join("sdb")).unwrap();
+        assert!(media_by_volume_id(&f.root, &dev, "OUBLIETTE").is_empty());
+    }
+
+    #[test]
+    fn the_volume_id_is_read_the_way_a_real_iso_writes_it() {
+        /* The offsets came from a real image, not from memory, and this is where that
+         * is recorded: an ISO built by the same xorriso invocation image/build.sh uses
+         * has `001 C D 0 0 1 001` at byte 32768 and `O U B L I E T T E` followed by
+         * spaces at 32808. If a future reader doubts the constants, rebuild it:
+         *
+         *     xorriso -as mkisofs -volid OUBLIETTE -o t.iso somedir
+         *     dd if=t.iso bs=1 skip=32768 count=8 | od -c
+         *     dd if=t.iso bs=1 skip=32808 count=32 | od -c
+         */
+        let dir = std::env::temp_dir().join("oubliette-volid-shape");
+        let _ = std::fs::remove_dir_all(&dir);
+        let at = dir.join("t.iso");
+        iso_with_volid(&at, "OUBLIETTE");
+        let raw = std::fs::read(&at).unwrap();
+        assert_eq!(&raw[32768..32776], b"\x01CD001\x01\x00");
+        assert_eq!(&raw[32808..32840], b"OUBLIETTE                       ");
+        assert_eq!(iso_volume_id(&at).as_deref(), Some("OUBLIETTE"));
+        // Trailing padding is not part of the name, and a descriptor that is not a
+        // primary one is not read as if it were.
+        let mut not_primary = raw.clone();
+        not_primary[32768] = 2;
+        std::fs::write(dir.join("supp.iso"), &not_primary).unwrap();
+        assert_eq!(iso_volume_id(&dir.join("supp.iso")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

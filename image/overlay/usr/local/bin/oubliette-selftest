@@ -46,6 +46,14 @@ say catalog "$(curl -s --max-time 10 -H "X-Oubliette-Token: $TOKEN" \
     "$URL/api/catalog" | grep -o '"id":' | wc -l)"
 say disks "$(curl -s --max-time 10 -H "X-Oubliette-Token: $TOKEN" "$URL/api/disks")"
 
+# The volume identifier of this image, as image/build.sh recorded it. The installer
+# must never offer the disk it booted from, and it normally finds that disk in the
+# mount table -- but under the menu's `toram` entry live-boot unmounts the medium and
+# moves a tmpfs onto its mountpoint, so the mount table stops naming it. This file is
+# what lets the disk be recognized by its contents instead. Absent means that
+# protection is gone on a toram boot, which nothing else here would notice.
+say medium-volid "$(cat /etc/oubliette/medium-volid 2> /dev/null || echo absent)"
+
 say firmware "$(find /lib/firmware -maxdepth 1 -mindepth 1 2>/dev/null | wc -l)"
 say network-manager "$(systemctl is-active NetworkManager.service)"
 say resolved "$(systemctl is-active systemd-resolved.service)"

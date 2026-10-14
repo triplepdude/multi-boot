@@ -626,15 +626,8 @@ pub fn run<R: Runner>(
     // like the checks below: a dry run writes nothing, and the real run is refused
     // before it does.
     if sys.runner().is_live() {
-        let (mounts, swaps) = crate::disks::committed_here();
-        refuse_a_disk_in_use(
-            Path::new("/sys"),
-            crate::disks::InUse {
-                mounts: &mounts,
-                swaps: &swaps,
-            },
-            &opts.device,
-        )?;
+        let committed = crate::disks::committed_here();
+        refuse_a_disk_in_use(Path::new("/sys"), committed.in_use(), &opts.device)?;
     }
 
     // Refuse a partition. Everything below rewrites the partition table of whatever
