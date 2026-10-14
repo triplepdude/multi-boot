@@ -69,6 +69,23 @@ pub enum RoleSpec {
     ReadOnly,
 }
 
+impl RoleSpec {
+    /// The name this role is spelled with in a recipe.
+    ///
+    /// Exhaustive on purpose: adding a role breaks this match, and whoever fixes it is
+    /// the person who has to decide what `validate` should say about the new role --
+    /// which is how `read-only` came to be accepted and then provisioned as something
+    /// nobody intended.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Decoy => "decoy",
+            Self::Duress => "duress",
+            Self::ReadOnly => "read-only",
+        }
+    }
+}
+
 impl From<RoleSpec> for Role {
     fn from(r: RoleSpec) -> Self {
         match r {
@@ -415,6 +432,53 @@ pub enum ManifestError {
         /// The size it asked for.
         bytes: u64,
     },
+    /// A duress container named a volume that is not a decoy.
+    #[error(
+        "container '{name}' is a duress entry for '{target}', which is a {role} \
+         container and not a decoy. A duress passphrase opens what it names and \
+         revokes everything else, so pointing it at the real volume means \
+         surrendering that passphrase under coercion unlocks the real volume and \
+         destroys the decoy's passphrase along with it -- the exact opposite of what \
+         a duress passphrase is for. Point it at a container with role = \"decoy\"."
+    )]
+    OpensNonDecoy {
+        /// The duress entry.
+        name: String,
+        /// What it claimed to open.
+        target: String,
+        /// The target's actual role, as the recipe spells it.
+        role: &'static str,
+    },
+    /// Two duress containers named the same volume.
+    #[error(
+        "containers '{a}' and '{b}' are both duress entries for '{target}'. Only one \
+         duress passphrase per container is provisioned, so the other would be asked \
+         for, typed, and then never sealed into any vault slot -- a passphrase that \
+         opens nothing and fails visibly under coercion. Give each decoy at most one \
+         duress entry."
+    )]
+    TwoDuressForOneTarget {
+        /// The first duress entry.
+        a: String,
+        /// The second.
+        b: String,
+        /// The volume they both name.
+        target: String,
+    },
+    /// A top-level key the recipe format does not have.
+    #[error(
+        "this recipe has a top-level key '{found}' that is not part of the format{} \
+         A recipe that parses with a mistyped key is a recipe whose contents are \
+         silently dropped: `[[containers]]` instead of `[[container]]` validates as a \
+         stick with no containers at all, and plans one, and provisions one.",
+        .nearest.map(|n| format!("; did you mean '{n}'?")).unwrap_or(".".to_string())
+    )]
+    UnknownRecipeKey {
+        /// The key that is not part of the format.
+        found: String,
+        /// The closest key that is, when one is close enough to suggest.
+        nearest: Option<&'static str>,
+    },
     /// A non-duress container used `opens`.
     #[error(
         "container '{0}' names a container to open but is not a duress entry; only a \
@@ -514,6 +578,31 @@ where
     Ok(normalize_digest(&raw))
 }
 
+/// Whether `candidate` is close enough to `known` to suggest it for a mistyped key.
+///
+/// Deliberately narrow: a plural or singular of the same word, or one typo. Anything
+/// looser suggests a key that has nothing to do with what was written, which is worse
+/// than suggesting nothing -- the message is useful only because it is usually right.
+fn nearly_the_same(known: &str, candidate: &str) -> bool {
+    if known == candidate {
+        return true;
+    }
+    // The case that actually happens: `container` written as `containers`.
+    if candidate.strip_suffix('s') == Some(known) || known.strip_suffix('s') == Some(candidate) {
+        return true;
+    }
+    // One substitution, for a slip of the finger on a key of the same length.
+    if known.len() == candidate.len() {
+        let differing = known
+            .chars()
+            .zip(candidate.chars())
+            .filter(|(a, b)| a != b)
+            .count();
+        return differing == 1;
+    }
+    false
+}
+
 fn validate_isos(isos: &[IsoEntry]) -> Result<(), ManifestError> {
     let mut seen = std::collections::BTreeSet::new();
     for iso in isos {
@@ -551,11 +640,62 @@ impl Recipe {
         }
     }
 
+    /// Top-level keys a recipe may have, as TOML spells them.
+    ///
+    /// Not derived from the struct, because `#[serde(deny_unknown_fields)]` would
+    /// reject a future format's new key before [`Recipe::validate`] could report the
+    /// version mismatch that actually explains it. Listed here so the check runs in
+    /// the right order and can suggest the key that was meant.
+    const KEYS: &'static [&'static str] = &[
+        "format_version",
+        "name",
+        "layout",
+        "vault_slots",
+        "kdf",
+        "vault_salt",
+        "container",
+        "iso",
+    ];
+
     /// Parse a recipe from TOML, validating it.
     pub fn from_toml(s: &str) -> Result<Self, ManifestError> {
         let recipe: Recipe = toml::from_str(s).map_err(|e| ManifestError::Toml(e.to_string()))?;
+        // The version first, so a recipe from a future format says so rather than
+        // being picked apart key by key.
+        recipe.check_version()?;
+        /* Then every top-level key, because serde drops the ones it does not know and
+         * every field here has a `default`. `[[containers]]` -- the plural, which is
+         * what the field is called in Rust and what anyone writing one by hand reaches
+         * for -- parsed to an empty container list and validated cleanly, planned a
+         * stick with 16 MiB of persistence holding an empty vault, and would have
+         * provisioned one: a deniable-storage device with no storage in it, after tens
+         * of minutes of filling it with random bytes. Measured on this tree. */
+        let table: toml::Table =
+            toml::from_str(s).map_err(|e| ManifestError::Toml(e.to_string()))?;
+        for key in table.keys() {
+            if Self::KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            return Err(ManifestError::UnknownRecipeKey {
+                found: key.clone(),
+                nearest: Self::KEYS
+                    .iter()
+                    .copied()
+                    .find(|known| nearly_the_same(known, key)),
+            });
+        }
         recipe.validate()?;
         Ok(recipe)
+    }
+
+    /// Whether this recipe's format is the one this build understands.
+    fn check_version(&self) -> Result<(), ManifestError> {
+        if self.format_version != FORMAT_VERSION {
+            return Err(ManifestError::UnsupportedVersion {
+                found: self.format_version,
+            });
+        }
+        Ok(())
     }
 
     /// Render to TOML.
@@ -565,11 +705,9 @@ impl Recipe {
 
     /// Check every rule the rest of the code then gets to assume.
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.format_version != FORMAT_VERSION {
-            return Err(ManifestError::UnsupportedVersion {
-                found: self.format_version,
-            });
-        }
+        // Also checked in `from_toml` before the key scan, so a future format's recipe
+        // is explained by its version rather than by whichever new key came first.
+        self.check_version()?;
         if let Some(salt) = &self.vault_salt {
             parse_vault_salt(salt)?;
         }
@@ -616,25 +754,55 @@ impl Recipe {
             return Err(ManifestError::DuressWithoutDecoy);
         }
 
-        // And `opens` has to mean what it says, in both directions. The broken
+        // And `opens` has to mean what it says, in every direction. The broken
         // arrangement this field was added to remove -- a duress entry with a volume of
         // its own -- must not be expressible, or it comes back the first time somebody
-        // writes a recipe by hand.
-        let names: std::collections::BTreeSet<&str> = self
+        // writes a recipe by hand. Three of those arrangements were expressible: the
+        // comment claimed otherwise and only checked two of them.
+        let volumes: std::collections::BTreeMap<&str, RoleSpec> = self
             .containers
             .iter()
             .filter(|c| c.opens.is_none())
-            .map(|c| c.name.as_str())
+            .map(|c| (c.name.as_str(), c.role))
             .collect();
+        // Which duress entry already claimed each target, so a second one is named
+        // rather than silently dropped at provision time.
+        let mut claimed: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
         for c in &self.containers {
             match (&c.opens, c.role) {
                 (Some(target), RoleSpec::Duress) => {
                     if target == &c.name {
                         return Err(ManifestError::OpensItself(c.name.clone()));
                     }
-                    if !names.contains(target.as_str()) {
+                    let Some(role) = volumes.get(target.as_str()) else {
                         return Err(ManifestError::OpensUnknownContainer {
                             name: c.name.clone(),
+                            target: target.clone(),
+                        });
+                    };
+                    // The target has to be the decoy. Nothing checked this, so a
+                    // hand-written `opens = "work"` validated, planned, and provisioned
+                    // -- putting the duress passphrase on the real volume's LUKS header
+                    // and sealing the real volume's extent into the duress slot. The
+                    // passphrase surrendered under coercion then opened the real volume
+                    // read-write, and the scrub destroyed the decoy's slot and the real
+                    // passphrase's. Every doc and the comment above say this is the one
+                    // thing that cannot happen.
+                    if *role != RoleSpec::Decoy {
+                        return Err(ManifestError::OpensNonDecoy {
+                            name: c.name.clone(),
+                            target: target.clone(),
+                            role: role.as_str(),
+                        });
+                    }
+                    // One duress entry per target. `provision::run` collects these into
+                    // a map keyed by the target, so a second entry for the same decoy
+                    // replaced the first: its passphrase was demanded and consumed and
+                    // then sealed into nothing, leaving a passphrase that opens no slot.
+                    if let Some(first) = claimed.insert(target.as_str(), c.name.as_str()) {
+                        return Err(ManifestError::TwoDuressForOneTarget {
+                            a: first.to_string(),
+                            b: c.name.clone(),
                             target: target.clone(),
                         });
                     }
@@ -1148,6 +1316,174 @@ mod tests {
                 path: "fedora-42-workstation.iso".into(),
                 problem: "got 5".into()
             }
+        );
+    }
+
+    #[test]
+    fn a_duress_entry_cannot_be_pointed_at_the_real_volume() {
+        /* The worst arrangement this crate can express, and nothing refused it. The
+         * legal-target set was built from `opens.is_none()` alone, with no role filter,
+         * so `opens = "real"` validated.
+         *
+         * What it then provisions: `provision::run` keys its duress map by the target
+         * name, so the duress passphrase is added as a second keyslot on the REAL
+         * volume's LUKS2 header, and the real volume's extent is sealed into the duress
+         * vault slot. Surrendering that passphrase under coercion opens the real volume
+         * read-write, and the duress scrub erases every other slot -- the real
+         * passphrase's and the decoy's. The decoy that was supposed to open is the one
+         * destroyed.
+         *
+         * docs/DURESS.md, `ContainerSpec::opens`, oubliette-cli/src/unlock.rs and the
+         * comment above the check in `validate` all state that the duress passphrase
+         * opens the decoy. Only the comment claimed it was enforced. */
+        let mut r = three_role_recipe();
+        r.containers[2].opens = Some("real".into());
+        assert_eq!(
+            r.validate()
+                .expect_err("a duress entry for the real volume must be refused"),
+            ManifestError::OpensNonDecoy {
+                name: "duress".into(),
+                target: "real".into(),
+                role: "normal",
+            }
+        );
+
+        // Any non-decoy, not just the normal one.
+        r.containers[0].role = RoleSpec::ReadOnly;
+        let why = r
+            .validate()
+            .expect_err("a duress entry for a read-only volume too");
+        assert!(
+            matches!(
+                why,
+                ManifestError::OpensNonDecoy {
+                    role: "read-only",
+                    ..
+                }
+            ),
+            "{why:?}"
+        );
+
+        // And the decoy is still allowed, which is the half that makes this usable.
+        r.containers[0].role = RoleSpec::Normal;
+        r.containers[2].opens = Some("decoy".into());
+        r.validate()
+            .expect("pointing at the decoy is the whole point");
+    }
+
+    #[test]
+    fn two_duress_entries_cannot_name_the_same_decoy() {
+        /* `provision::run` collects duress entries into a map keyed by the target, so a
+         * second entry for the same decoy replaced the first. Its passphrase was still
+         * demanded at the prompt and consumed -- and then sealed into nothing. The
+         * operator ends up with a passphrase they believe is a duress passphrase and
+         * which opens no slot at all, which under coercion fails visibly: the thing
+         * `DuressWithoutDecoy` exists to prevent, arrived at by another route. */
+        let mut r = three_role_recipe();
+        r.containers.push(ContainerSpec {
+            name: "duress2".into(),
+            bytes: 0,
+            slot: 7,
+            role: RoleSpec::Duress,
+            opens: Some("decoy".into()),
+        });
+        assert_eq!(
+            r.validate()
+                .expect_err("two duress entries for one decoy must be refused"),
+            ManifestError::TwoDuressForOneTarget {
+                a: "duress".into(),
+                b: "duress2".into(),
+                target: "decoy".into(),
+            }
+        );
+
+        // Two duress entries are fine when they open different decoys.
+        r.containers.push(ContainerSpec {
+            name: "decoy2".into(),
+            bytes: 8 * GIB,
+            slot: 2,
+            role: RoleSpec::Decoy,
+            opens: None,
+        });
+        r.containers[3].opens = Some("decoy2".into());
+        r.validate().expect("one duress entry each is fine");
+    }
+
+    #[test]
+    fn a_mistyped_top_level_key_is_named_rather_than_dropped() {
+        /* Every field on `Recipe` has a `default`, and serde drops keys it does not
+         * know, so `[[containers]]` -- the plural, which is what the field is called in
+         * Rust and what anyone writing a recipe by hand reaches for -- parsed as a
+         * recipe with no containers. It validated, and `oubliette plan` printed a stick
+         * with 16 MiB of persistence holding an empty vault and said "(no containers
+         * declared)". Provisioning it would have spent tens of minutes filling a
+         * deniable-storage device that has no storage in it. */
+        let good = three_role_recipe().to_toml().expect("serializes");
+        Recipe::from_toml(&good).expect("the fixture round-trips");
+
+        let typo = good.replace("[[container]]", "[[containers]]");
+        assert!(
+            typo.contains("[[containers]]"),
+            "the replacement did nothing"
+        );
+        let why = Recipe::from_toml(&typo).expect_err("a mistyped key must be refused");
+        assert_eq!(
+            why,
+            ManifestError::UnknownRecipeKey {
+                found: "containers".into(),
+                nearest: Some("container"),
+            }
+        );
+        // The message has to carry the suggestion, because that is the whole value of
+        // the check over a bare "unknown key".
+        let said = why.to_string();
+        assert!(said.contains("did you mean 'container'?"), "{said}");
+
+        // A key with no near relative is still refused, without inventing a suggestion.
+        let unrelated = format!("flibbertigibbet = 1\n{good}");
+        assert_eq!(
+            Recipe::from_toml(&unrelated).expect_err("still refused"),
+            ManifestError::UnknownRecipeKey {
+                found: "flibbertigibbet".into(),
+                nearest: None,
+            }
+        );
+
+        // And a recipe from a future format is explained by its version rather than by
+        // whichever of its new keys happened to come first.
+        let future = good.replace(
+            &format!("format_version = {FORMAT_VERSION}"),
+            "format_version = 99\nsomething_new = true",
+        );
+        assert_eq!(
+            Recipe::from_toml(&future).expect_err("a future format is refused"),
+            ManifestError::UnsupportedVersion { found: 99 }
+        );
+    }
+
+    #[test]
+    fn the_key_suggestion_does_not_fire_on_anything_unrelated() {
+        // A suggestion is useful only because it is usually right. These must get none.
+        for key in ["kdfs", "name", "containerized", "vault", "x"] {
+            let near = Recipe::KEYS
+                .iter()
+                .copied()
+                .find(|k| nearly_the_same(k, key));
+            match key {
+                // Plural of a real key, or the key itself.
+                "kdfs" => assert_eq!(near, Some("kdf")),
+                "name" => assert_eq!(near, Some("name")),
+                // Not close to anything.
+                _ => assert_eq!(near, None, "{key} wrongly suggested {near:?}"),
+            }
+        }
+        // One substitution on a key of the same length is a slip worth catching.
+        assert_eq!(
+            Recipe::KEYS
+                .iter()
+                .copied()
+                .find(|k| nearly_the_same(k, "contaimer")),
+            Some("container")
         );
     }
 
