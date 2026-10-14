@@ -274,11 +274,51 @@ asks for a size of its own. A duress passphrase that
 opens nothing fails *visibly*, which tells the person applying the coercion that they
 have found something — worse than having no duress passphrase at all.
 
+## Never test the duress passphrase on a stick you care about
+
+Typing it anywhere — the boot prompt, the distribution's own LUKS prompt, or
+`oubliette unlock` on a running system — scrubs every other vault slot immediately and
+irreversibly. That includes the slot holding the real volume's passphrase. There is no
+confirmation, by design: a prompt that asked "are you sure?" would advertise the feature
+to whoever is watching you type.
+
+So test it on a stick provisioned for the purpose, not on the one carrying your data.
+The scrub happens *before* anything is opened, so interrupting it — pulling the stick,
+cutting the power — does not save the slot; it only leaves the container unopened as
+well.
+
 ## Status
 
 The duress policy, the scrub, and the indistinguishable output are implemented and
-tested, including against a real device. What is **not** implemented is duress at boot
-time: the scrub currently happens from the CLI on a running system. For it to matter at
-a border it has to happen in the initramfs, before anything mounts — which is why the
-role is sealed in the slot. Note the open
-problem that Fedora's live initrd ships no `cryptsetup` binary.
+tested, including against a real device, and **duress at boot time is implemented on
+both boot paths**:
+
+- `boot/initramfs/prompt.sh` runs `oubliette-unlock --open`, which identifies the
+  matched slot's role and scrubs the others itself before opening anything
+  (`crates/oubliette-unlock/src/main.rs`). The script does nothing different for a
+  duress passphrase, deliberately: it is readable on the stick, so anything it branched
+  on would advertise the feature.
+- `boot/initramfs/oubliette-askpass` runs `--execute-duress` where the *distribution*
+  prompts for a LUKS passphrase rather than this project doing it.
+
+`tests/duress_e2e.sh` drives the whole chain through the real static musl helper, and
+`tests/askpass_hook.sh` drives the diversion against a stubbed one.
+
+This section used to say the opposite: that boot-time duress was still to come and that
+revocation only happened from the command line on an already-running system. That was
+true of an earlier tree, and it was not updated when the helper gained the policy. It is
+the most dangerous kind of stale documentation — a reader who believed it would conclude
+that trying the duress passphrase at the boot prompt was inert, and would destroy the
+real volume's passphrase finding out otherwise. Hence the warning above it, and the test
+in `crates/oubliette-unlock/src/main.rs` that now pins this page to the code and to
+`prompt.sh` so the three cannot drift apart again. (The old wording is not quoted here,
+because that test matches on the shape of the claim and a quotation of it would trip.)
+
+What remains a real constraint is narrower than that section claimed. Probing the vault
+and running the scrub need **no `cryptsetup` whatsoever** — both are done against the
+raw device in pure Rust, which is why the helper is a static musl binary with no
+library dependencies. Only `--open` shells out, for `losetup` and `cryptsetup`, and
+Fedora's live initrd ships no `cryptsetup` binary — only `libcryptsetup.so.12` and
+`systemd-cryptsetup`. So on such an initrd a duress passphrase still revokes the other
+slots and then reports plainly that it cannot map the container. The revocation is the
+part that has to work at a border, and it does.

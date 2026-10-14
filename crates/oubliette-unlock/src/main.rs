@@ -281,6 +281,110 @@ fn execute_duress(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_docs_agree_that_duress_at_boot_is_implemented() {
+        /* docs/DURESS.md's Status section said duress at boot was NOT implemented and
+         * that "the scrub currently happens from the CLI on a running system". That was
+         * true of an earlier tree. The `--open` path below gained `execute_duress` --
+         * its own comment records the bug being fixed -- and the document was not
+         * updated.
+         *
+         * Which makes it the most dangerous kind of stale doc. A reader who believed it
+         * would conclude that trying the duress passphrase at the boot prompt was
+         * inert, and would irreversibly revoke the real volume's passphrase finding out
+         * otherwise. The scrub needs no cryptsetup, so it happens even on an initrd
+         * that cannot then open anything.
+         *
+         * So the three are pinned to each other here: the code does it, the boot script
+         * reaches the code that does it, and the document does not say otherwise.
+         */
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+        /* 1. The `--open` path scrubs, and scrubs BEFORE opening.
+         *
+         * Searched in the code only, with the test module cut off first. Written
+         * without that cut, the check for "the scrub comes before the open" passed
+         * when the scrub was moved after it -- because the text it searched included
+         * this test's own assertion, which names `device::open_container`. A check
+         * matching its own source is the proxy problem in its purest form. */
+        let me = include_str!("main.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        /* Scoped to the `Action::Open` arm. `execute_duress` is called from two arms,
+         * and searching the whole file found the `ExecuteDuress` one first -- which
+         * sits above `device::open_container`, so the ordering assertion held no
+         * matter what the Open arm did. Written that way first, and deleting the Open
+         * arm's scrub outright left this test green: it was asserting the wrong call
+         * site, which is the bug it exists to prevent. */
+        let open_arm = code
+            .split_once("Action::Open => {")
+            .map(|(_, rest)| rest)
+            .expect("there is an Action::Open arm");
+        let scrub_at = open_arm
+            .find("execute_duress(")
+            .expect("the --open arm must call execute_duress, or a duress passphrase typed at the boot prompt is an ordinary passphrase");
+        let open_at = open_arm
+            .find("device::open_container(")
+            .expect("the --open arm must open the container");
+        assert!(
+            scrub_at < open_at,
+            "the scrub must come before the container is opened: an interruption \
+             between the two -- a yanked stick, a reset -- must leave the revocation \
+             done rather than leave it undone with the container open"
+        );
+
+        /* 2. The boot script reaches it, by invoking the helper with --open.
+         *
+         * Comments stripped first. `--open` appears in two of this script's comments,
+         * so checking the whole file passed with the real invocation changed to
+         * something else entirely. */
+        let prompt = std::fs::read_to_string(root.join("boot/initramfs/prompt.sh"))
+            .expect("boot/initramfs/prompt.sh is readable");
+        let runnable: String = prompt
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            runnable.contains("--open"),
+            "prompt.sh no longer invokes the helper with --open outside its comments, \
+             so nothing at boot reaches the duress policy"
+        );
+        assert!(
+            runnable.contains("$_oubliette_helper"),
+            "prompt.sh no longer invokes the helper at all"
+        );
+
+        // 3. The document does not claim otherwise. Matched on the shape of the claim
+        //    rather than its exact wording, so a rephrase that still says it does not
+        //    work still fails.
+        let doc = std::fs::read_to_string(root.join("docs/DURESS.md"))
+            .expect("docs/DURESS.md is readable");
+        let lowered = doc.to_lowercase();
+        for claim in [
+            "not implemented is duress at boot",
+            "duress at boot time is not implemented",
+            "scrub currently happens from the cli",
+        ] {
+            assert!(
+                !lowered.contains(claim),
+                "docs/DURESS.md still says {claim:?}, but the --open path above runs \
+                 the scrub and prompt.sh calls it. A reader who believes that tries \
+                 the duress passphrase at the boot prompt and loses the real volume's \
+                 passphrase."
+            );
+        }
+        // And it warns the reader not to try it on a stick they care about, which is
+        // the practical consequence of all of the above.
+        assert!(
+            lowered.contains("never test the duress passphrase"),
+            "docs/DURESS.md no longer warns against testing the duress passphrase on a \
+             stick that matters"
+        );
+    }
+
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
     }
