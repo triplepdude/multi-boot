@@ -47,6 +47,10 @@
   <div class="list" id="disks" role="radiogroup" aria-label="Target disk"></div>
   <p class="empty" id="disks-empty" hidden>No disks found. Plug one in — the list
      refreshes on its own.</p>
+  <!-- Says what the last look at the disks actually did. Without it, a refresh that
+       failed looked exactly like a refresh that found nothing, and the message above
+       blamed the user's hardware for a server that had stopped answering. -->
+  <p class="note" id="disks-status" hidden aria-live="polite"></p>
   <footer>
     <button class="ghost" id="refresh-disks" type="button">Refresh</button>
     <button class="primary" data-next="systems" disabled>Continue</button>

@@ -261,6 +261,49 @@ mod tests {
     }
 
     #[test]
+    fn the_page_does_what_it_is_supposed_to_when_it_is_actually_run() {
+        // Every other test here reads app.js as text: that its ids match the markup,
+        // that it names every catalog tag, that it loads nothing from the network.
+        // None of them runs it, so none of them could see that a single dropped
+        // request emptied the disk list, unpicked the chosen disk, and left "No disks
+        // found. Plug one in" on screen -- a server fault reported as missing
+        // hardware, on the one screen where being wrong costs a disk.
+        //
+        // ui/test/ loads the real index.html and the real app.js into a small DOM
+        // with a stubbed server and then asks what is on screen. It needs a
+        // JavaScript engine, which is the only reason this shells out.
+        let suite = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/test/disks.mjs");
+        assert!(suite.is_file(), "{} is missing", suite.display());
+
+        let run = std::process::Command::new("node").arg(&suite).output();
+        let out = match run {
+            Ok(out) => out,
+            Err(e) => {
+                // Skipped rather than failed, so the suite still runs on a machine
+                // with no node. CI sets the flag, because a silent skip reports green
+                // while testing nothing.
+                if std::env::var("OUBLIETTE_REQUIRE_NODE").as_deref() == Ok("1") {
+                    panic!("OUBLIETTE_REQUIRE_NODE=1 but node could not be run: {e}");
+                }
+                eprintln!("skipping: node is not installed ({e})");
+                return;
+            }
+        };
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "the page's own tests failed:\n{log}");
+        // A suite that ran nothing at all exits 0 too, which is the failure mode this
+        // whole test exists to avoid.
+        assert!(
+            log.contains("passed") && !log.contains("0/0"),
+            "the page's tests reported nothing:\n{log}"
+        );
+    }
+
+    #[test]
     fn an_unknown_asset_is_a_404() {
         assert!(!is_asset("/../etc/passwd"));
         assert_eq!(serve("/nope.css").status, 404);

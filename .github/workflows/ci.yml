@@ -17,6 +17,9 @@ env:
   OUBLIETTE_REQUIRE_QEMU: "1"
   OUBLIETTE_REQUIRE_IMAGE: "1"
   OUBLIETTE_REQUIRE_EXFAT: "1"
+  # The installer's page is run, not just read, by crates/oubliette-installer/ui/test.
+  # That needs a JavaScript engine; the hosted runners have one.
+  OUBLIETTE_REQUIRE_NODE: "1"
 
 jobs:
   check:

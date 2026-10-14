@@ -19,6 +19,10 @@ const STEPS = ["disk", "systems", "encryption", "passphrases", "review", "instal
 const state = {
   step: "disk",
   disks: [],
+  /* Whether a disk list has ever been read successfully. Distinguishes "this machine
+   * has no disks attached" from "nothing has answered yet", which the page used to
+   * show with the same sentence. */
+  disksRead: false,
   disk: null,
   catalog: [],
   /* Tags whose buttons are pressed. Empty means no tag filter at all. */
@@ -116,23 +120,80 @@ function nextButton(panel) {
 
 /* ----------------------------------------------------------------------- disks */
 
+/* Refreshes in flight, so a slow reply cannot land on top of a newer one.
+ *
+ * The list is polled every three seconds and the button pokes the same function, so
+ * two reads overlap whenever one takes longer than the gap -- which a dying USB stick
+ * makes routine, because sysfs reads for it block. The older reply then arrived last
+ * and won, putting a disk back in the list after it was gone. */
+let diskSeq = 0;
+
 async function loadDisks() {
+  const seq = ++diskSeq;
+  const button = $("#refresh-disks");
+  button.disabled = true;
+  let disks = null;
+  let failure = null;
   try {
-    state.disks = await api("/api/disks");
+    const got = await api("/api/disks");
+    // A 200 carrying something other than a list is not a disk list. Treated as a
+    // failure rather than iterated, because `for (const d of null)` throws out of
+    // this function and leaves the button disabled forever.
+    if (Array.isArray(got)) disks = got;
+    else failure = "the installer answered with something that is not a disk list";
   } catch (e) {
-    state.disks = [];
+    failure = e.message;
   }
-  // A disk that went away cannot stay selected.
+  if (seq !== diskSeq) return;
+  button.disabled = false;
+
+  const status = $("#disks-status");
+  if (failure !== null) {
+    /* The previous list is kept. Emptying it on a failed read was worse than
+     * useless: a single dropped request wiped every disk, silently unpicked the one
+     * the user had chosen, disabled Continue, and left "No disks found. Plug one in"
+     * on screen -- a server fault reported as missing hardware. Once the server has
+     * restarted and minted a new token the page's own token is stale, every request
+     * is a 403, and that read never succeeds again, so the wrong message was also
+     * the permanent one. */
+    status.hidden = false;
+    status.dataset.state = "bad";
+    status.textContent = `could not read the disk list: ${failure}`;
+    renderDisks();
+    return;
+  }
+
+  state.disks = disks;
+  state.disksRead = true;
+  // A disk that went away cannot stay selected. Only ever decided from a list that
+  // was actually read.
   if (state.disk && !state.disks.some((d) => d.path === state.disk.path)) {
     state.disk = null;
   }
+  /* Said out loud on success too, so the button is visibly doing something. With
+   * nothing to show, a refresh that worked and found no change was indistinguishable
+   * from a button that was never wired up. */
+  status.hidden = false;
+  status.dataset.state = "good";
+  status.textContent = `checked at ${clock()} — ${
+    state.disks.length === 1 ? "1 disk" : `${state.disks.length} disks`
+  } attached`;
   renderDisks();
+}
+
+/* Local wall-clock time, to the second. A live image usually has no working clock, so
+ * this is only ever read as "did that number change when I pressed the button". */
+function clock() {
+  return new Date().toTimeString().slice(0, 8);
 }
 
 function renderDisks() {
   const list = $("#disks");
   list.replaceChildren();
-  $("#disks-empty").hidden = state.disks.length > 0;
+  /* "No disks found" is a claim about the machine, so it is only made once a list
+   * has actually been read. Before that -- and after a read that failed -- it would
+   * be describing a request that never arrived. */
+  $("#disks-empty").hidden = !state.disksRead || state.disks.length > 0;
 
   for (const d of state.disks) {
     const chosen = state.disk && state.disk.path === d.path;
