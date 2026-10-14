@@ -76,45 +76,64 @@ export XDG_CACHE_HOME=/run/oubliette-kiosk/cache
 export XDG_RUNTIME_DIR=/run/oubliette-kiosk
 mkdir -p "$XDG_CACHE_HOME"
 
-# Hardware rendering first, software second, rather than one attempt and a signal.
+# Three ways to get the interface on screen, in order of how little they need.
 #
-# `exec cog` meant that anything cog did to itself -- including the NULL dereference
-# above -- reached the journal as nothing but systemd's "code=killed, signal=SEGV",
-# and the text fallback then told the reader the reason was in the journal when the
-# journal had no reason in it. Running it as a child instead lets this say what
-# happened, and lets a failure be retried with llvmpipe, which is in the image for
-# exactly the machines whose GPU driver cannot do it.
-try_cog() {
-    cog --platform=drm "$URL"
+# cog's `drm` platform draws straight onto the KMS device, which is why this image
+# needs no compositor where it works -- and it does work, in CI and under QEMU. On an
+# HP ZBook with Raptor Lake graphics it does not, in three different ways depending on
+# which renderer Mesa hands it: a NULL dereference during setup, the same again under
+# llvmpipe, and once a crash in buffer-pool management *after* the page had already
+# rendered. Mesa's Iris driver refuses that GPU outright, so cog falls back to a
+# `modeset` renderer and dies there.
+#
+# So: the minimal path first, then a real compositor, then the same with software
+# rendering. cage is a single-application Wayland compositor over wlroots; it does the
+# KMS, GBM and EGL work that cog's own backend is getting wrong, and cog talks to it
+# through `--platform=wl`.
+#
+# Run as a child rather than with exec, so a crash can be reported and the next way
+# tried. `exec cog` meant a SIGSEGV reached the journal as nothing but systemd's
+# "code=killed, signal=SEGV", and the text fallback then told the reader the reason was
+# in the journal when the journal had no reason in it.
+#
+# `|| status=$?` rather than a bare call, because this script runs under `set -e`,
+# where a failing command ends it before the next line -- which would skip the
+# fallbacks entirely. Written the obvious way first, and the test caught it.
+report() {
+    if [ "$2" -gt 128 ]; then
+        echo "oubliette-kiosk: $1 was killed by signal $(($2 - 128))" >&2
+    else
+        echo "oubliette-kiosk: $1 exited $2" >&2
+    fi
 }
 
-# `|| status=$?` rather than `try_cog; status=$?`, because this script runs under
-# `set -e`, where a bare failing command ends the script before the next line -- which
-# would skip the retry and reproduce the very thing being fixed. Caught by testing the
-# retry against a cog stub that kills itself with SIGSEGV.
 status=0
-try_cog || status=$?
+cog --platform=drm "$URL" || status=$?
 [ "$status" = 0 ] && exit 0
+report "cog on the KMS device" "$status"
 
-if [ "$status" -gt 128 ]; then
-    echo "oubliette-kiosk: cog was killed by signal $((status - 128)) on the hardware \
-renderer; retrying with software rendering" >&2
+if command -v cage > /dev/null; then
+    echo "oubliette-kiosk: trying a compositor instead" >&2
+    status=0
+    cage -- cog --platform=wl "$URL" || status=$?
+    [ "$status" = 0 ] && exit 0
+    report "cog under cage" "$status"
+
+    # wlroots' software renderer, for a GPU whose driver Mesa will not use. Set for
+    # both layers: WLR_RENDERER is the compositor's, LIBGL_ALWAYS_SOFTWARE the
+    # browser's.
+    echo "oubliette-kiosk: trying a compositor with software rendering" >&2
+    status=0
+    WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+        cage -- cog --platform=wl "$URL" || status=$?
+    [ "$status" = 0 ] && exit 0
+    report "cog under cage with software rendering" "$status"
 else
-    echo "oubliette-kiosk: cog exited $status on the hardware renderer; retrying with \
-software rendering" >&2
+    echo "oubliette-kiosk: cage is not installed, so there is no compositor to fall \
+back to" >&2
 fi
 
-export LIBGL_ALWAYS_SOFTWARE=1
-export GALLIUM_DRIVER=llvmpipe
-status=0
-try_cog || status=$?
-[ "$status" = 0 ] && exit 0
-
-if [ "$status" -gt 128 ]; then
-    echo "oubliette-kiosk: cog was killed by signal $((status - 128)) with software \
-rendering too. The last segfault address and library are in dmesg:" >&2
-    echo "    dmesg | grep -i segfault | tail -3" >&2
-else
-    echo "oubliette-kiosk: cog exited $status with software rendering too" >&2
-fi
+echo "oubliette-kiosk: every way of showing the interface failed. What crashed and \
+where is in the kernel's log:" >&2
+echo "    dmesg | grep -i segfault | tail -5" >&2
 exit "$status"

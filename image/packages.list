@@ -127,6 +127,24 @@ libegl-mesa0
 # cog's own DRM platform module instead. "Couldn't open %s: %s" is libepoxy's own
 # format string, which is how this was traced.
 libgles2
+# A kiosk compositor, for the machines where cog's own DRM backend cannot cope.
+#
+# cog draws straight onto a KMS device through its `drm` platform, which is why this
+# image needs no compositor at all -- where that works. On an HP ZBook with Raptor
+# Lake graphics it does not: three different crashes inside libcogplatform-drm.so
+# depending on which renderer Mesa hands it, including one after the page had already
+# rendered. Mesa's Iris driver refuses that GPU outright ("unusable for Iris"), cog
+# falls back to a `modeset` renderer and dies in buffer-pool management.
+#
+# cage is a single-application Wayland compositor over wlroots: it does the KMS, GBM
+# and EGL setup that cog's backend is getting wrong, and cog talks to it through the
+# `wl` platform instead. Four megabytes with wlroots and xwayland, against an image
+# that otherwise cannot show its own interface on that hardware.
+#
+# The `drm` platform stays the first thing tried, because it works in CI and on
+# machines where it works there is no reason to start a compositor. See
+# /usr/local/bin/oubliette-kiosk.
+cage
 # Keyboard layouts, for typing a passphrase.
 xkb-data
 # Inter for the interface, DejaVu for the monospaced log and as the fallback that
