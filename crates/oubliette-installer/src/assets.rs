@@ -307,7 +307,7 @@ mod tests {
         // Named rather than globbed, so a suite that is added and not listed here is a
         // suite that never runs -- which is the failure mode of every skip in this
         // repository.
-        for name in ["disks.mjs", "catalog.mjs"] {
+        for name in ["disks.mjs", "catalog.mjs", "install.mjs"] {
             let suite = dir.join(name);
             assert!(suite.is_file(), "{} is missing", suite.display());
 

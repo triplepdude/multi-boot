@@ -826,10 +826,29 @@ $("#go").addEventListener("click", async () => {
     state.passphrases.clear();
     follow();
   } catch (e) {
+    /* Refused before it began, so nothing has been written. Several of those refusals
+     * are correctable -- the stick was replugged, something got mounted from it, two
+     * containers were given the same passphrase -- and src/job.rs says so, ending with
+     * "Nothing was written. Start again." Going back is the only way to act on that,
+     * and until this button existed there was none: the panel has no navigation, so
+     * the only way out was reloading the page, which discards every selection and
+     * every passphrase. */
     $("#install-error").hidden = false;
     $("#install-error").textContent = e.message;
     $("#install-title").textContent = "Could not start";
+    $("#install-sub").hidden = true;
+    $("#install-back").hidden = false;
   }
+});
+
+/* Only ever reachable from the refusal above, so it cannot be used to walk away from
+ * an install that is part way through a disk. */
+$("#install-back").addEventListener("click", () => {
+  $("#install-back").hidden = true;
+  $("#install-error").hidden = true;
+  $("#install-sub").hidden = false;
+  $("#install-title").textContent = "Installing";
+  go("review");
 });
 
 function follow() {

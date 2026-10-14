@@ -783,6 +783,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_install_whose_confirmation_does_not_match_is_refused_before_anything_else() {
+        /* The retype on the review screen is the last thing between a mistyped device
+         * and a formatted disk, and the page can only disable a button. What makes it
+         * mean anything is that the server checks it independently -- a client that
+         * synthesized `confirmDevice` from the device it was already sending would
+         * make the whole confirmation decorative, and nothing here noticed.
+         *
+         * Reached without a disk, a catalog hit or device-mapper, because this is the
+         * first statement in `start`: everything expensive is behind it.
+         */
+        let app = Arc::new(crate::api::App::new(
+            oubliette_catalog::Catalog::from_toml(crate::BUILTIN_CATALOG)
+                .expect("the built-in catalog parses"),
+            std::env::temp_dir().join("oubliette-confirm-test"),
+        ));
+        let request = |device: &str, confirmed: &str| JobRequest {
+            plan: crate::api::PlanRequest {
+                device: device.into(),
+                name: "test".into(),
+                selections: Vec::new(),
+                shared_persistence_bytes: 0,
+                include_duress: false,
+                decoy_bytes: 0,
+                vault_slots: 8,
+                device_bytes: 64 * 1024 * 1024 * 1024,
+            },
+            passphrases: std::collections::HashMap::new(),
+            confirm_device: confirmed.into(),
+        };
+
+        for (device, confirmed, what) in [
+            ("/dev/sdb", "/dev/sda", "a different disk"),
+            ("/dev/sdb", "/dev/sdb1", "a partition of it"),
+            ("/dev/sdb", "dev/sdb", "a path missing its leading slash"),
+            ("/dev/sdb", "", "nothing typed at all"),
+            ("/dev/sdb", " /dev/sdb", "an untrimmed copy"),
+            ("", "", "no device, which must not confirm itself"),
+        ] {
+            let why = start(&app, request(device, confirmed))
+                .expect_err(&format!("{what} must not confirm {device}"));
+            assert!(
+                why.contains("confirmation did not match") || why.contains("device"),
+                "{what}: refused with {why:?}, which does not name the confirmation"
+            );
+        }
+
+        // And the one that should get past this check. It fails later, for want of a
+        // disk at that path, which is the next check rather than this one.
+        let why = start(&app, request("/dev/sdb", "/dev/sdb"))
+            .expect_err("there is no /dev/sdb on a test machine");
+        assert!(
+            !why.contains("confirmation did not match"),
+            "a matching confirmation was refused as a mismatch: {why}"
+        );
+    }
+
     fn disk(path: &str, bytes: u64, model: &str) -> crate::disks::Disk {
         crate::disks::Disk {
             path: path.into(),

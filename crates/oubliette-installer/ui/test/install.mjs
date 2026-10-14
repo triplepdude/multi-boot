@@ -1,0 +1,269 @@
+/* The walk from a chosen disk to the install, and what happens when it is refused.
+ *
+ * Run by `cargo test` through src/assets.rs, and directly with
+ * `node crates/oubliette-installer/ui/test/install.mjs`.
+ *
+ * This is the one screen where being wrong is irreversible, so what is checked here is
+ * the point of no return: what the page posts, that it posts it only once the device
+ * has been retyped, and that a refusal before anything is written leaves a way back.
+ *
+ * Two things here are deliberately NOT asserted, because they cannot be seen from
+ * outside the page, and a test that pretended otherwise would be the kind this
+ * repository keeps finding:
+ *
+ *   - That `confirmDevice` is the text the user typed rather than a copy of the device
+ *     the page is already sending. Both produce the same bytes -- the button is only
+ *     enabled when they match -- so no assertion here can tell them apart. What makes
+ *     the retype mean anything is the server checking it independently, and that is
+ *     asserted where it is checkable:
+ *     `an_install_whose_confirmation_does_not_match_is_refused_before_anything_else`
+ *     in src/job.rs, which had no test at all until this suite went looking.
+ *   - That the passphrases are dropped after a successful install. `state` is a
+ *     top-level const in a classic script, so it is not reachable from here, and there
+ *     is no second path that posts -- the install panel has no way forward and its way
+ *     back is only offered when the install never started. It is defence in depth
+ *     against a future path, not behavior.
+ */
+
+import assert from "node:assert/strict";
+
+import { disk, entry, open, plan, server, settle } from "./page.mjs";
+
+const STICK = disk({ path: "/dev/sdb", model: "SanDisk Ultra" });
+const UBUNTU = entry();
+
+const DURESS_PLAN = plan({
+    containers: [
+        { name: "work", bytes: 8 * 1024 ** 3, role: "normal", slot: 0, explanation: "the one you use" },
+        { name: "decoy", bytes: 4 * 1024 ** 3, role: "decoy", slot: 3, explanation: "what a search finds" },
+        { name: "duress", bytes: 1 * 1024 ** 3, role: "duress", slot: 5, explanation: "opens under coercion" },
+    ],
+    slotsUsed: 3,
+});
+
+const cases = []
+const test = (name, body) => cases.push([name, body])
+
+const loose = []
+process.on("unhandledRejection", (e) => loose.push(e))
+process.on("uncaughtException", (e) => loose.push(e))
+
+/** Walk from the disk step to the review step, filling in whatever is required. */
+async function walkToReview(page, { plan: thePlan } = {}) {
+    page.q("#disks .opt").fire("click");
+    await page.click('[data-panel="disk"] [data-next]');
+    page.q("#catalog .os").fire("click");
+    await page.click('[data-panel="systems"] [data-next]');
+    await page.click('[data-panel="encryption"] [data-next]');
+    await settle();
+    const names = (thePlan || plan()).containers.map((c) => c.name);
+    const inputs = page.passphraseInputs();
+    assert.equal(
+        inputs.length,
+        names.length,
+        `expected a passphrase box per container, got ${inputs.length} for ${names}`,
+    );
+    inputs.forEach((input, i) => {
+        input.value = `passphrase for ${names[i]} ok`;
+        input.fire("input", { target: input });
+    });
+    await page.click('[data-panel="passphrases"] [data-next]');
+    await settle();
+    assert.equal(page.step(), "review", "the walk did not reach the review step");
+}
+
+test("the install is not offered until the device has been retyped", async () => {
+    const page = await open(server([STICK], { "/api/catalog": { entries: [UBUNTU] } }));
+    await walkToReview(page);
+
+    assert.equal(page.q("#go").disabled, true, "the install was armed before confirmation");
+    page.type("#confirm-device", "/dev/sda");
+    assert.equal(page.q("#go").disabled, true, "the wrong device armed the install");
+    page.type("#confirm-device", " /dev/sdb ");
+    assert.equal(page.q("#go").disabled, false, "the right device did not arm the install");
+
+    // A disabled button dispatches nothing, which is the only thing standing between
+    // a mistyped device and a formatted disk.
+    page.type("#confirm-device", "");
+    assert.equal(page.q("#go").disabled, true);
+});
+
+test("what the page posts is what the server is told to erase", async () => {
+    let posted = null;
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/install": (_p, opts) => {
+                posted = JSON.parse(opts.body);
+                return {};
+            },
+        }),
+    );
+    await walkToReview(page);
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+
+    assert.ok(posted, "nothing was posted");
+    assert.equal(posted.device, "/dev/sdb");
+    assert.equal(posted.confirmDevice, "/dev/sdb", "the confirmation must travel with the request");
+    // src/job.rs looks each passphrase up by container name, so the keys are the
+    // contract: get them wrong and every install is refused for a missing passphrase.
+    assert.deepEqual(Object.keys(posted.passphrases), ["work"]);
+    assert.equal(page.step(), "install");
+});
+
+test("a passphrase goes to the container it was typed under", async () => {
+    /* Three boxes, three containers, one of them the duress one. A row-to-container
+     * mismatch here is the worst bug this page can have: the passphrase you believe
+     * opens the real volume opens the decoy, and you find out when you need it. */
+    let posted = null;
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/plan": DURESS_PLAN,
+            "/api/install": (_p, opts) => {
+                posted = JSON.parse(opts.body);
+                return {};
+            },
+        }),
+    );
+    await walkToReview(page, { plan: DURESS_PLAN });
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+
+    assert.deepEqual(posted.passphrases, {
+        work: "passphrase for work ok",
+        decoy: "passphrase for decoy ok",
+        duress: "passphrase for duress ok",
+    });
+});
+
+test("a refusal before anything is written leaves a way back", async () => {
+    /* The bug. src/job.rs ends several of its refusals with "Nothing was written.
+     * Start again." -- the stick replugged, something mounted from it, an install
+     * already running -- and this panel had no navigation at all, so there was no way
+     * to start again. Reloading the page was the only exit, and it discards every
+     * selection and every passphrase typed. */
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/install": {
+                status: 400,
+                body: {
+                    error:
+                        "/dev/sdb is not the disk that was confirmed any more: it was 64 GiB of " +
+                        "SanDisk Ultra, and is now 32 GiB of Kingston DT. Nothing was written. " +
+                        "Start again.",
+                },
+            },
+        }),
+    );
+    await walkToReview(page);
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+
+    assert.equal(page.step(), "install");
+    assert.match(page.shown("#install-error"), /Nothing was written\. Start again\./);
+    assert.equal(page.shown("#install-title"), "Could not start");
+    assert.ok(page.shown("#install-back"), "a refused install left no way back");
+
+    await page.click("#install-back");
+    assert.equal(page.step(), "review", "the way back did not go back");
+    assert.equal(page.shown("#install-error"), null, "the stale error followed the user back");
+    assert.equal(page.shown("#install-back"), null);
+    assert.equal(page.shown("#install-title"), "Installing");
+});
+
+test("going back keeps the passphrases, so a second attempt is one retype away", async () => {
+    let attempts = 0;
+    let posted = null;
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/install": (_p, opts) => {
+                attempts += 1;
+                if (attempts === 1) return { status: 400, body: { error: "an install is already running" } };
+                posted = JSON.parse(opts.body);
+                return {};
+            },
+        }),
+    );
+    await walkToReview(page);
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+    await page.click("#install-back");
+
+    // Retyping is required again: renderReview clears the box, deliberately.
+    assert.equal(page.q("#go").disabled, true, "the second attempt was armed without retyping");
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+    assert.equal(attempts, 2);
+    assert.deepEqual(
+        Object.keys(posted.passphrases),
+        ["work"],
+        "the passphrases were lost on the way back, so the walk had to be redone",
+    );
+});
+
+test("a failure during the install offers no way back", async () => {
+    /* The distinction the button rests on. A refusal means nothing was written; a
+     * failure part way through means the disk is part written, and offering to go back
+     * and start again there would be offering to walk away from a half-formatted stick
+     * as though it were fine. */
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/state": {
+                phase: "failed",
+                error: "writing random bytes to the persistence partition failed: input/output error",
+                events: [{ t: "log", text: "creating partitions" }],
+            },
+        }),
+    );
+    assert.equal(page.step(), "install", "a failed install should resume on the install step");
+    assert.match(page.shown("#install-error"), /input\/output error/);
+    assert.equal(
+        page.shown("#install-back"),
+        null,
+        "a part-written disk was offered a way back as though nothing had happened",
+    );
+});
+
+test("an install already in flight is resumed rather than offered again", async () => {
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/state": {
+                phase: "provisioning",
+                events: [
+                    { t: "log", text: "creating partitions" },
+                    { t: "progress", what: "filling", done: 1, total: 10 },
+                ],
+            },
+        }),
+    );
+    assert.equal(page.step(), "install");
+    assert.equal(page.shown("#install-back"), null);
+    assert.match(page.q("#log").textContent, /creating partitions/);
+});
+
+let failed = 0
+for (const [name, body] of cases) {
+    try {
+        await body()
+        await settle()
+        if (loose.length > 0) {
+            const first = loose[0]
+            loose.length = 0
+            throw new Error(`the page threw where nothing was waiting for it: ${first.stack || first}`)
+        }
+        console.log(`ok   ${name}`)
+    } catch (e) {
+        loose.length = 0
+        failed += 1
+        console.log(`FAIL ${name}`)
+        console.log(String(e.stack || e.message).split("\n").map((l) => `       ${l}`).join("\n"))
+    }
+}
+console.log(`\n${cases.length - failed}/${cases.length} passed`)
+process.exit(failed === 0 ? 0 : 1)

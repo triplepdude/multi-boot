@@ -18,9 +18,42 @@ const UI = dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 const HTML = readFileSync(join(UI, "index.html"), "utf8");
 const SCRIPT = readFileSync(join(UI, "app.js"), "utf8");
 
-/** Let every promise the page has chained settle. */
+/* Timers the page has set, honoring clearTimeout.
+ *
+ * The page debounces its re-plan behind a setTimeout, so a harness that dropped
+ * delayed callbacks never reached the passphrase step at all -- renderPassphrases
+ * returns early without a plan, and every walk through the flow found no inputs.
+ * Written that way first, and the walk is what caught it.
+ *
+ * Drained by `settle` rather than on a clock, so a test is deterministic: the delay
+ * only ever means "after the current burst of work", which is what a debounce is for.
+ */
+let nextTimer = 0;
+const timers = new Map();
+
+export function setTimer(fn, ms) {
+    if (!ms) {
+        fn();
+        return 0;
+    }
+    nextTimer += 1;
+    timers.set(nextTimer, fn);
+    return nextTimer;
+}
+
+export function clearTimer(id) {
+    timers.delete(id);
+}
+
+/** Let every promise the page has chained settle, and run the timers it set. */
 export async function settle() {
-    for (let i = 0; i < 200; i += 1) await new Promise((r) => setImmediate(r));
+    for (let round = 0; round < 40; round += 1) {
+        for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r));
+        if (timers.size === 0) continue;
+        const due = [...timers.values()];
+        timers.clear();
+        for (const fn of due) fn();
+    }
 }
 
 /**
@@ -56,8 +89,11 @@ export async function open(reply) {
         Error,
         Promise,
         encodeURIComponent,
-        setTimeout: (fn, ms) => (ms ? 0 : fn()),
-        clearTimeout: () => {},
+        setTimeout: setTimer,
+        clearTimeout: clearTimer,
+        // Read by renderProgress for its rate estimate. Fixed, so a test that asserts
+        // on the bar's text does not depend on how long the test took.
+        performance: { now: () => 0 },
         setInterval: (fn) => polls.push(fn),
         clearInterval: () => {},
         // The progress stream. Nothing here drives an install, so it only has to exist
@@ -140,6 +176,54 @@ export async function open(reply) {
         /** Whether "No disks found. Plug one in" is on screen. */
         sayingNoDisks: () => !q("#disks-empty").hidden,
         canContinue: () => !q('[data-panel="disk"] [data-next]').disabled,
+        /** Which panel is on screen. */
+        step: () =>
+            (document.querySelectorAll(".panel").find((p) => !p.hidden) || {}).dataset?.panel ??
+            null,
+        /** Type into an input and fire its handler, as a person would. */
+        type(sel, value) {
+            const node = q(sel);
+            if (!node) throw new Error(`no element matches ${sel}`);
+            node.value = value;
+            node.fire("input", { target: node });
+            return node;
+        },
+        /** The passphrase inputs, in the order the plan lists the containers. */
+        passphraseInputs: () => document.querySelectorAll("#passphrase-rows input"),
+        /** Text of an element, whitespace collapsed; null when it is hidden. */
+        shown(sel) {
+            const node = q(sel);
+            if (!node || node.hidden) return null;
+            return node.textContent.replace(/\s+/g, " ").trim();
+        },
+    };
+}
+
+/**
+ * A plan as `/api/plan` returns one.
+ *
+ * The server owns every number here -- app.js deliberately does no arithmetic about
+ * sizes or slots -- so a test supplies them rather than computing them.
+ */
+export function plan(over = {}) {
+    return {
+        device: "/dev/sdb",
+        deviceBytes: 64 * 1024 ** 3,
+        requiredBytes: 20 * 1024 ** 3,
+        downloads: [],
+        containerFor: [{ image: "ubuntu-24.04.iso", container: "work" }],
+        containers: [
+            {
+                name: "work",
+                bytes: 8 * 1024 ** 3,
+                role: "normal",
+                slot: 0,
+                explanation: "the one you use",
+            },
+        ],
+        slotsUsed: 1,
+        slotsAvailable: 8,
+        ...over,
     };
 }
 
@@ -187,6 +271,7 @@ export function server(disks, over = {}) {
         if (path === "/api/disks") return disks;
         if (path === "/api/catalog") return { entries: [] };
         if (path === "/api/state") return { phase: "idle", events: [] };
+        if (path === "/api/plan") return plan();
         return { status: 404, body: { error: `nothing stubbed for ${path}` } };
     };
 }
