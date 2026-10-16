@@ -278,6 +278,23 @@ ok "the installer's server answers on loopback"
 loaded dm_mod and dm_crypt."
 ok "device-mapper is usable in the booted image, so provisioning can furnish containers"
 
+# The image must carry no GPT header at LBA 1.
+#
+# That offset is the only thing telling an installer medium apart from a stick that was
+# written from one and has since been provisioned: both keep the same ISO9660 volume
+# identifier for good, because provisioning never clears byte 32768. See
+# disks::has_gpt. A build that started writing a real GPT here would make every
+# provisioned stick read as the medium again -- blocked on every machine, with a
+# message that is false -- and nothing in the Rust tests can see the built artifact.
+if dd if="$ISO" bs=1 skip=512 count=8 2>/dev/null | grep -qa "EFI PART"; then
+    fail "the image now carries a GPT header at byte 512.
+disks::has_gpt uses that offset to tell the installer medium apart from a stick that was
+already provisioned -- both keep the same volume id forever. With a GPT here, every
+stick ever made with this tool is identified as the disk the installer booted from.
+Either stop writing a GPT, or give has_gpt a different discriminator."
+fi
+ok "the image has no GPT at byte 512, so a provisioned stick stays distinguishable"
+
 # The disk the installer booted from must never be offered as a target, and the rule
 # that finds it reads the mount table: live-boot mounts the medium and the mount names
 # the partition. The menu's `toram` entry breaks that -- live-boot unmounts the medium

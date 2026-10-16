@@ -794,6 +794,38 @@ fn iso_volume_id(device: &Path) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
+/// Byte offset of the GPT header: LBA 1 at a 512-byte sector.
+const GPT_HEADER_OFFSET: u64 = 512;
+
+/// Whether `device` carries a GUID partition table.
+///
+/// The one thing that tells an installer medium apart from a stick that was written
+/// from one and has since been provisioned. Both carry the same ISO9660 volume
+/// identifier -- see [`media_by_volume_id`] for why that is not enough on its own.
+///
+/// `sgdisk --zap-all` and a fresh GPT leave bytes 32768 onwards untouched, because the
+/// first partition starts at `DEFAULT_ALIGNMENT` (4 MiB) and nothing clears the gap. So
+/// a provisioned stick keeps the volume identifier of the image it was made from, for
+/// good. Measured: `xorriso -as mkisofs -volid OUBLIETTE` with the flags
+/// `image/build.sh` uses, then `sgdisk --zap-all` plus a partition table, still reads
+/// `OUBLIETTE` at byte 32808.
+///
+/// What differs is byte 512. The image is an MBR-only hybrid -- even with
+/// `-isohybrid-gpt-basdat`, measured, that offset is zeroed -- and a provisioned stick
+/// has `EFI PART` there, because provisioning writes a real GPT.
+fn has_gpt(device: &Path) -> bool {
+    use std::io::{Read, Seek};
+
+    let Ok(mut f) = std::fs::File::open(device) else {
+        return false;
+    };
+    if f.seek(std::io::SeekFrom::Start(GPT_HEADER_OFFSET)).is_err() {
+        return false;
+    }
+    let mut signature = [0u8; 8];
+    f.read_exact(&mut signature).is_ok() && &signature == b"EFI PART"
+}
+
 /// Every disk carrying an ISO9660 image whose volume identifier is `volid`.
 ///
 /// How live-boot found the medium to begin with, asked again from userspace, because
@@ -818,9 +850,24 @@ pub fn media_by_volume_id(sys: &Path, dev: &Path, volid: &str) -> Vec<String> {
         if is_virtual(&name) {
             continue;
         }
-        if iso_volume_id(&dev.join(&name)).as_deref() == Some(volid) {
-            found.push(name);
+        let candidate = dev.join(&name);
+        if iso_volume_id(&candidate).as_deref() != Some(volid) {
+            continue;
         }
+        /* The volume identifier survives being provisioned, so matching it is not the
+         * same as being an installer medium. A stick written from this image and then
+         * turned into an oubliette stick still answers `OUBLIETTE` here, for good --
+         * nothing in provisioning clears byte 32768, which sits in the untouched gap
+         * before the first partition.
+         *
+         * Without this, every stick ever made with this tool was identified as the
+         * medium: blocked as "the disk the installer itself booted from" on any machine,
+         * which is false, and which made re-provisioning a stick you had already made
+         * impossible with no way to tell why. */
+        if has_gpt(&candidate) {
+            continue;
+        }
+        found.push(name);
     }
     // A stable order, so the list the interface shows does not reorder between polls.
     found.sort();
@@ -1687,6 +1734,105 @@ mod tests {
         // would be worse than the hole it closes.
         assert!(with.iter().find(|d| d.name == "sdc").unwrap().usable());
         assert!(with.iter().find(|d| d.name == "sda").unwrap().usable());
+    }
+
+    /// Write a GPT header signature at LBA 1, as provisioning does.
+    fn make_it_provisioned(at: &Path) {
+        use std::io::{Seek, Write};
+        let mut f = std::fs::OpenOptions::new().write(true).open(at).unwrap();
+        f.seek(std::io::SeekFrom::Start(512)).unwrap();
+        f.write_all(b"EFI PART").unwrap();
+    }
+
+    #[test]
+    fn a_stick_that_was_already_provisioned_is_not_the_medium() {
+        /* The volume identifier outlives being provisioned. `sgdisk --zap-all` and a
+         * fresh GPT do not touch byte 32768, which sits in the gap before the first
+         * partition at 4 MiB, so a stick made with this tool answers `OUBLIETTE` for
+         * good. Measured against a real image built with the flags image/build.sh uses.
+         *
+         * So matching the volume identifier is not the same as being the medium, and
+         * treating it as such meant every stick ever made was identified as the disk
+         * the installer booted from -- on any machine, forever. Blocked with a message
+         * that was false, and no way to re-provision a stick you had already made.
+         *
+         * What tells them apart is byte 512: the image is an MBR-only hybrid with that
+         * offset zeroed, even with `-isohybrid-gpt-basdat`, and a provisioned stick has
+         * `EFI PART` there. */
+        let f = Fixture::new("provisioned-not-medium");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.disk("sdc", 1 << 21, true, "Already made");
+        let dev = f.root.join("dev");
+        iso_with_volid(&dev.join("sdb"), "OUBLIETTE");
+        iso_with_volid(&dev.join("sdc"), "OUBLIETTE");
+
+        // Both carry the identifier, so both are found.
+        assert_eq!(
+            media_by_volume_id(&f.root, &dev, "OUBLIETTE"),
+            vec!["sdb".to_string(), "sdc".to_string()]
+        );
+
+        // Now sdc has been provisioned. It still carries the identifier.
+        make_it_provisioned(&dev.join("sdc"));
+        assert_eq!(
+            iso_volume_id(&dev.join("sdc")).as_deref(),
+            Some("OUBLIETTE"),
+            "provisioning must not be expected to clear the volume id -- it does not"
+        );
+        // And it is no longer the medium.
+        assert_eq!(
+            media_by_volume_id(&f.root, &dev, "OUBLIETTE"),
+            vec!["sdb".to_string()],
+            "a provisioned stick was still identified as the installer's medium"
+        );
+
+        // So it is offered, which is the whole point: you can re-make a stick.
+        let media = media_by_volume_id(&f.root, &dev, "OUBLIETTE");
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts: "/dev/sdb1 /run/live/medium iso9660 ro 0 0\n",
+                swaps: "",
+                media: &media,
+                medium_free: false,
+            },
+        );
+        let remade = disks.iter().find(|d| d.name == "sdc").unwrap();
+        assert!(
+            remade.usable(),
+            "a stick made earlier must be re-provisionable: {:?}",
+            remade.blocked
+        );
+        assert_eq!(remade.caution, None);
+        // And the one actually booted from is still refused.
+        assert!(!disks.iter().find(|d| d.name == "sdb").unwrap().usable());
+    }
+
+    #[test]
+    fn the_gpt_probe_reads_the_offset_a_real_table_uses() {
+        // The constant, pinned against what sgdisk writes. If a future reader doubts
+        // it: `sgdisk --zap-all f && sgdisk -n 1:8192:+128M f && dd if=f bs=1 skip=512
+        // count=8 | od -c` prints `E F I   P A R T`.
+        let dir = std::env::temp_dir().join("oubliette-gpt-probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.img");
+        iso_with_volid(&plain, "OUBLIETTE");
+        assert!(
+            !has_gpt(&plain),
+            "a written image must not read as partitioned"
+        );
+
+        let partitioned = dir.join("gpt.img");
+        iso_with_volid(&partitioned, "OUBLIETTE");
+        make_it_provisioned(&partitioned);
+        assert!(has_gpt(&partitioned));
+        let raw = std::fs::read(&partitioned).unwrap();
+        assert_eq!(&raw[512..520], b"EFI PART");
+
+        // A device that cannot be read is not a device that was identified.
+        assert!(!has_gpt(&dir.join("absent.img")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
