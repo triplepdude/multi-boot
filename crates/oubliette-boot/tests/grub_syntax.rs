@@ -277,9 +277,20 @@ fn a_path_with_spaces_is_refused_rather_than_quoted() {
         &opts(false),
     )
     .expect("generate");
-    assert_parses("safe-path", &cfg);
     assert!(
         cfg.contains("set iso_path='/isos/Fedora-Workstation-43.iso'"),
         "{cfg}"
     );
+
+    // Every other test in this file opens with `if skip() { return; }`, because every
+    // other test is about what GRUB's parser makes of the output and has nothing left
+    // to check without it. This one is not: the refusal above and the quoting here are
+    // pure Rust, and the parser check is the tail. Opening with the same guard would
+    // have thrown away the half that catches the bug on any machine without
+    // grub-script-check installed -- and leaving it out altogether, which is what was
+    // here, panicked on `Command::new` there instead of skipping. So the guard sits
+    // around the parser call alone.
+    if !skip() {
+        assert_parses("safe-path", &cfg);
+    }
 }
