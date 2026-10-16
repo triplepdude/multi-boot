@@ -50,6 +50,18 @@ enum Command {
         /// Required to actually write. Without it, provisioning refuses.
         #[arg(long)]
         yes: bool,
+        /// Allow writing the stick this installer booted from.
+        ///
+        /// Only possible after booting the menu's "copy to RAM first" entry, which
+        /// copies the medium into memory and unmounts the stick -- so nothing is
+        /// reading it and writing it is safe. This is what makes one stick enough,
+        /// instead of one to run from and one to write.
+        ///
+        /// What it costs is the installer: an install that fails part way leaves
+        /// neither a working installer nor a finished stick, and no second stick to
+        /// try again from. See docs/EMULATING.md to try it in a virtual machine first.
+        #[arg(long)]
+        overwrite_installer: bool,
         /// Read passphrases from this file, one per container in recipe order.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
@@ -324,6 +336,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             device,
             dry_run,
             yes,
+            overwrite_installer,
             passphrase_file,
             no_random_fill,
             unlock_helper,
@@ -332,6 +345,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             device,
             dry_run,
             yes,
+            overwrite_installer,
             passphrase_file,
             !no_random_fill,
             unlock_helper,
@@ -934,6 +948,7 @@ fn cmd_provision(
     device: PathBuf,
     dry_run: bool,
     yes: bool,
+    overwrite_installer: bool,
     passphrase_file: Option<PathBuf>,
     fill: bool,
     unlock_helper: Option<PathBuf>,
@@ -1098,6 +1113,7 @@ fn cmd_provision(
         }
     };
     let mut opts = provision::Options {
+        overwrite_installer,
         device: device.clone(),
         secrets,
         keyslot_cost: cost,
@@ -1436,6 +1452,7 @@ mod tests {
             PathBuf::from("/dev/sdx"),
             true,
             true,
+            false,
             Some(pw),
             false,
             Some(helper),
@@ -1596,6 +1613,7 @@ alignment = {align}
         let err = cmd_provision(
             &recipe_path,
             PathBuf::from("/dev/sdx"),
+            false,
             false,
             false,
             None,

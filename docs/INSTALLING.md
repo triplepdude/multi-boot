@@ -16,11 +16,23 @@ rather than from any choice made here. If you intend to rely on the duress passp
 [DURESS.md](DURESS.md) is not optional reading either: in some jurisdictions triggering
 it is itself an offense.
 
-**You need two sticks.** One to run the installer from, one to install onto. Both
-paths refuse to target the disk they booted from: the graphical installer greys that
-row out and says why, and `oubliette provision` refuses the device and says which of
-the two sticks to name instead. So trying to use a single stick cannot destroy the
-installer you are running, but it also cannot work.
+**Two sticks is the easy way.** One to run the installer from, one to install onto.
+Neither path will write the disk it booted from while it is still reading it: the
+graphical installer greys that row out and says why, and `oubliette provision` refuses
+the device and says which of the two sticks to name instead.
+
+**One stick works too, with a step.** Boot the menu's second entry, *"Install with
+oubliette (copy to RAM first)"*. live-boot copies the whole image into memory and
+unmounts the stick, so nothing is reading it any more and the installer will offer it —
+with what it costs on the row beside it, because an install that fails part way has
+already overwritten the installer and there is no second stick to retry from. On the
+command line that one needs `--overwrite-installer` as well as `--yes`.
+
+Pick the *first* entry and try the same thing and it is refused, because there the
+stick is still mounted. That is the check working rather than a fault.
+
+[EMULATING.md](EMULATING.md) runs either route in a virtual machine, so you can see
+what happens before doing it to hardware.
 
 ## The graphical installer
 

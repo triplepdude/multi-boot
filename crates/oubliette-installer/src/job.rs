@@ -44,6 +44,14 @@ pub struct JobRequest {
     /// what the user typed into the confirmation box, so a request that reaches this
     /// endpoint without a human having read the device path cannot succeed.
     pub confirm_device: String,
+    /// Whether the caller means to overwrite the installer's own stick.
+    ///
+    /// The medium is a legitimate target once a `toram` boot has copied it into RAM and
+    /// unmounted it, which is what makes one stick enough. It still destroys the
+    /// installer, so the request has to say so: the server could work out for itself
+    /// that the disk is free, but not that the page ever told the user what it costs.
+    #[serde(default)]
+    pub overwrite_installer: bool,
 }
 
 /// Where an install has got to.
@@ -255,6 +263,7 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 fn check_target(
     device: &str,
     confirmed: Option<&crate::disks::Disk>,
+    acknowledged: bool,
 ) -> Result<crate::disks::Disk, String> {
     let disks = crate::disks::current();
     let target = disks
@@ -263,6 +272,17 @@ fn check_target(
         .ok_or_else(|| format!("{device} is not attached any more"))?;
     if let Some(why) = &target.blocked {
         return Err(format!("{device} cannot be used: {why}"));
+    }
+    // The one disk that may be written and must not be written by accident: the
+    // installer's own, after a `toram` boot released it. Enforced here rather than left
+    // to the page, because the server can see that the disk is free but not that
+    // anybody was ever shown what writing it costs. A client that omits the
+    // acknowledgement gets the cost as its error, which is the same text the page
+    // shows beside the row.
+    if let Some(cost) = &target.caution {
+        if !acknowledged {
+            return Err(format!("{device}: {cost}"));
+        }
     }
     if let Some(was) = confirmed {
         same_disk(was, target)?;
@@ -301,7 +321,7 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
     // Re-checked here rather than trusted from the earlier /api/disks call, because
     // minutes of choosing passphrases may have passed and the user may have unplugged
     // something. Checked again in `run`, immediately before the wipe.
-    let target = check_target(&req.plan.device, None)?;
+    let target = check_target(&req.plan.device, None, req.overwrite_installer)?;
 
     // The size the partition table is laid out against comes from the real disk, not
     // from the request. `PlanRequest::device_bytes` is used as-is when it is non-zero,
@@ -530,7 +550,11 @@ fn run(
     // person cannot undo is the wipe.
     let unlock_helper = oubliette_cli::boot::find_unlock_helper().ok_or_else(|| {
         format!(
-            "the oubliette-unlock helper is missing from this installer image, and              encrypted persistence cannot boot without it. It is expected at {}.              Nothing was written to the disk.",
+            concat!(
+                "the oubliette-unlock helper is missing from this installer image, and ",
+                "encrypted persistence cannot boot without it. It is expected at {}. ",
+                "Nothing was written to the disk."
+            ),
             oubliette_cli::boot::HELPER_SEARCH
                 .first()
                 .copied()
@@ -579,12 +603,13 @@ fn run(
 
     // The last moment at which nothing has been written. Everything above this line
     // can be thrown away; nothing below it can.
-    check_target(&req.plan.device, Some(confirmed))?;
+    check_target(&req.plan.device, Some(confirmed), req.overwrite_installer)?;
 
     let provisioned = {
         let job = Arc::clone(job);
         let mut say = move |s: &str| job.say(s);
         let mut opts = oubliette_cli::provision::Options {
+            overwrite_installer: req.overwrite_installer,
             device: device.clone(),
             secrets,
             keyslot_cost: oubliette_cli::provision::KeyslotCost::default(),
@@ -812,6 +837,7 @@ mod tests {
             },
             passphrases: std::collections::HashMap::new(),
             confirm_device: confirmed.into(),
+            overwrite_installer: false,
         };
 
         for (device, confirmed, what) in [
@@ -849,6 +875,7 @@ mod tests {
             removable: true,
             rotational: false,
             blocked: None,
+            caution: None,
         }
     }
 

@@ -18,12 +18,92 @@ use std::path::{Path, PathBuf};
 /// own logical block size.
 const SYSFS_SECTOR: u64 = 512;
 
+/// Mountpoints a live boot puts its own medium on.
+///
+/// live-boot uses the first (`mountpoint="/run/live/medium"`, components/0001-init-vars.sh);
+/// dracut's dmsquash-live uses the second.
+const MEDIUM_MOUNTPOINTS: &[&str] = &["/run/live/medium", "/run/initramfs/live"];
+
+/// Whether the installer's own medium has been released: copied into RAM, unmounted,
+/// and therefore free to be written.
+///
+/// This is what makes a one-stick install possible. The boot menu's second entry adds
+/// `toram`, and live-boot's `copy_live_to` then does, from
+/// `components/9990-toram-todisk.sh` with `fstype=tmpfs` and `dev=tmpfs`:
+///
+/// ```text
+/// umount ${copyfrom}
+/// mount -r -o move ${copyto} ${copyfrom}
+/// ```
+///
+/// So a completed copy leaves a tmpfs on the medium's mountpoint and the real partition
+/// mounted nowhere. Nothing is reading the stick, and rewriting it costs nothing that
+/// the running system needs.
+///
+/// # Why this reads the mount table and not the kernel command line
+///
+/// `toram` on `/proc/cmdline` says what was *asked for*, not what happened.
+/// `copy_live_to` returns 1 when there is not enough free memory
+/// (`9990-toram-todisk.sh:48-52`) and `components/9990-main.sh:114` does not check its
+/// return value -- it logs and carries on. So on a machine with too little RAM the copy
+/// fails, the medium stays mounted, and the command line still says `toram`.
+///
+/// Trusting it would therefore offer the still-mounted boot medium as a target on
+/// exactly the low-memory machines where the copy failed, destroying the running
+/// installer part way through an install, on the hardware least able to recover. The
+/// mount table says what is true now, which is the only thing worth deciding this on.
+///
+/// Every ambiguous case answers `false`, which costs a one-stick install and nothing
+/// else.
+pub fn medium_released(mounts: &str) -> bool {
+    let mut saw_tmpfs = false;
+    for line in mounts.lines() {
+        let mut f = line.split_whitespace();
+        let (Some(source), Some(target), Some(fstype)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        // Compared exactly, not by prefix. The reason string above uses `starts_with`
+        // because it is only choosing a message; here a `/run/live/medium-copy` that
+        // happened to be a tmpfs would answer "the stick is free" about a stick that is
+        // still mounted. `/proc/mounts` octal-escapes any space or tab in a path, so a
+        // crafted mountpoint fails this comparison rather than passing it -- strict,
+        // which is the safe direction.
+        if !MEDIUM_MOUNTPOINTS.contains(&target) {
+            continue;
+        }
+        // A block device on the medium's mountpoint means the stick is still mounted,
+        // whatever else is stacked above it. Checked across every matching line rather
+        // than only the last, so a stack cannot hide one.
+        if source.starts_with("/dev/") {
+            return false;
+        }
+        // And positive evidence rather than merely the absence of a device: the copy
+        // landed on a tmpfs. An NFS or 9p root reaches neither branch, and answers
+        // false by falling out of the loop.
+        if fstype == "tmpfs" {
+            saw_tmpfs = true;
+        }
+    }
+    saw_tmpfs
+}
+
 /// Why the installer's own medium must not be written.
 ///
 /// One spelling, because two rules reach it -- the mount table, and the volume-id scan
 /// that covers the case where the mount table cannot -- and the installer's page and
 /// the command line both match on part of this text.
 const LIVE_MEDIUM_REASON: &str = "this is the disk the installer itself booted from";
+
+/// What writing the released medium costs, for the one case where it is allowed.
+///
+/// Says the cost rather than the mechanism: that it is safe is this module's problem,
+/// and a reader choosing a disk needs to know what they lose, not why it works.
+const LIVE_MEDIUM_CAUTION: &str = concat!(
+    "this is the disk the installer booted from. It is running from memory, so ",
+    "writing this disk is safe -- but it overwrites the installer itself, and an ",
+    "install that fails part way leaves you with neither an installer nor a finished ",
+    "stick. With a second stick you could try again."
+);
 
 /// What the running system says is already committed.
 ///
@@ -69,6 +149,13 @@ pub struct InUse<'a> {
     /// was not attached at startup is not a disk this was booted from, and re-writing
     /// a spare installer stick is a thing someone may legitimately want to do.
     pub media: &'a [String],
+    /// Whether the medium those disks carry has been released -- copied into RAM and
+    /// unmounted -- so that writing it is safe. See [`medium_released`].
+    ///
+    /// Only ever consulted for a disk in `media`, and only when no other rule blocked
+    /// it: a mount, swap or holder naming the disk still blocks it outright, because
+    /// whatever that is has nothing to do with the medium being free.
+    pub medium_free: bool,
 }
 
 impl<'a> InUse<'a> {
@@ -78,6 +165,7 @@ impl<'a> InUse<'a> {
             mounts,
             swaps: "",
             media: &[],
+            medium_free: false,
         }
     }
 }
@@ -86,6 +174,8 @@ impl<'a> InUse<'a> {
 struct Verdict {
     /// Disk kernel name, and why it must not be written.
     disks: Vec<(String, String)>,
+    /// Disk kernel name, and what writing it costs, for a disk that may be written.
+    cautions: Vec<(String, String)>,
     /// A ZFS pool is imported.
     ///
     /// Tracked as a flag rather than as disk names because a pool's members cannot be
@@ -117,6 +207,18 @@ pub struct Disk {
     /// row saying "this is the disk you booted from" is far better than one that is
     /// simply absent and leaves the user hunting for their stick.
     pub blocked: Option<String>,
+    /// Set when this disk may be written but doing so costs something the user has to
+    /// be told about first.
+    ///
+    /// There is exactly one of these: the installer's own medium, after a `toram` boot
+    /// has copied it into RAM and unmounted it. Writing it is safe -- nothing is
+    /// reading the stick -- and it is what makes a one-stick install possible. What it
+    /// costs is the installer: an install that fails part way has already overwritten
+    /// it, and there is no second stick to try again from.
+    ///
+    /// Separate from `blocked` because the two need opposite treatment. A blocked disk
+    /// is not selectable; this one is, with the cost on screen beside it.
+    pub caution: Option<String>,
 }
 
 impl Disk {
@@ -174,6 +276,27 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
         let model = attr(&dir, "device/model").unwrap_or_default();
         let label = format!("{vendor} {model}").trim().to_string();
         let removable = attr(&dir, "removable").as_deref() == Some("1");
+        // A mount or a swap gives the better message, so `holders/` is only consulted
+        // when neither had anything to say about this disk, and the blanket ZFS rule
+        // only when nothing did.
+        let blocked = committed
+            .disks
+            .iter()
+            .find(|(disk, _)| *disk == name)
+            .map(|(_, why)| why.clone())
+            .or_else(|| held_by(sys, &name))
+            .or_else(|| {
+                // A pool's members cannot be identified, so the only safe answer is to
+                // offer no fixed disk while one is imported. The stick this tool exists
+                // to write is removable and is still offered.
+                (committed.zfs_imported && !removable).then(|| {
+                    "in use: a ZFS pool is imported on this machine, and a pool's \
+                     member disks cannot be told apart from /proc, so no fixed disk is \
+                     offered while one is. The command-line tool will write a disk you \
+                     name."
+                        .to_string()
+                })
+            });
         disks.push(Disk {
             path: format!("/dev/{name}"),
             bytes: sectors * SYSFS_SECTOR,
@@ -184,27 +307,21 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
             },
             removable,
             rotational: attr(&dir, "queue/rotational").as_deref() != Some("0"),
-            // A mount or a swap gives the better message, so `holders/` is only
-            // consulted when neither had anything to say about this disk, and the
-            // blanket ZFS rule only when nothing else did.
-            blocked: committed
-                .disks
-                .iter()
-                .find(|(disk, _)| *disk == name)
-                .map(|(_, why)| why.clone())
-                .or_else(|| held_by(sys, &name))
-                .or_else(|| {
-                    // A pool's members cannot be identified, so the only safe answer
-                    // is to offer no fixed disk while one is imported. The stick this
-                    // tool exists to write is removable and is still offered.
-                    (committed.zfs_imported && !removable).then(|| {
-                        "in use: a ZFS pool is imported on this machine, and a pool's \
-                         member disks cannot be told apart from /proc, so no fixed \
-                         disk is offered while one is. The command-line tool will \
-                         write a disk you name."
-                            .to_string()
-                    })
-                }),
+            blocked: blocked.clone(),
+            // Only where nothing blocks the disk. `blocked` is not settled until here
+            // -- `held_by` and the ZFS rule are consulted in it, after the verdict was
+            // assembled -- so a caution decided earlier could otherwise sit on a disk
+            // that some holder blocks, and the UI would offer it.
+            caution: blocked
+                .is_none()
+                .then(|| {
+                    committed
+                        .cautions
+                        .iter()
+                        .find(|(disk, _)| *disk == name)
+                        .map(|(_, cost)| cost.clone())
+                })
+                .flatten(),
             name,
         });
     }
@@ -284,9 +401,7 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Verdict {
         // The live medium gets the specific message, because that is the one a user
         // needs explained. live-boot mounts it at /run/live/medium; dracut's
         // dmsquash-live at /run/initramfs/live.
-        let why = if target.starts_with("/run/live/medium")
-            || target.starts_with("/run/initramfs/live")
-        {
+        let why = if MEDIUM_MOUNTPOINTS.iter().any(|m| target.starts_with(m)) {
             LIVE_MEDIUM_REASON.to_string()
         } else {
             format!("in use: something is mounted from it at {target}")
@@ -309,15 +424,26 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Verdict {
     // generic reason, because "this is the disk the installer itself booted from" is
     // the one a reader needs. Under `toram` nothing above says anything at all: see
     // `InUse::medium`.
+    let mut cautions: Vec<(String, String)> = Vec::new();
     for medium in in_use.media {
-        let why = LIVE_MEDIUM_REASON.to_string();
         match out.iter_mut().find(|(d, _)| d == medium) {
-            Some(existing) => existing.1 = why,
-            None => out.push((medium.clone(), why)),
+            // Something else already blocks this disk -- a mount, swap, a holder. That
+            // has nothing to do with the medium being free, so it stands, and the
+            // medium's own reason replaces the message because it is the one a reader
+            // needs.
+            Some(existing) => existing.1 = LIVE_MEDIUM_REASON.to_string(),
+            // Nothing else blocks it. Released means it is a legitimate target, with
+            // what it costs attached; still mounted means it is the one disk that must
+            // never be written.
+            None if in_use.medium_free => {
+                cautions.push((medium.clone(), LIVE_MEDIUM_CAUTION.to_string()));
+            }
+            None => out.push((medium.clone(), LIVE_MEDIUM_REASON.to_string())),
         }
     }
     Verdict {
         disks: out,
+        cautions,
         zfs_imported,
     }
 }
@@ -550,6 +676,24 @@ pub fn why_not(sys: &Path, in_use: InUse<'_>, device: &Path) -> Option<String> {
         .and_then(|d| d.blocked)
 }
 
+/// What writing `device` costs, when it is allowed but costs something.
+///
+/// The counterpart to [`why_not`]. That answers about blocks; this answers about the
+/// one disk that may be written and should not be written by accident -- the
+/// installer's own medium, after a `toram` boot has released it.
+///
+/// Kept separate rather than folded into `why_not` so that a caller which only asks
+/// "may I write this" cannot silently receive a yes for the disk it is running from. A
+/// caller has to ask this question to get that answer.
+pub fn what_it_costs(sys: &Path, in_use: InUse<'_>, device: &Path) -> Option<String> {
+    let given = device.file_name()?.to_string_lossy().into_owned();
+    let disk = parent_disk(sys, &given)?;
+    enumerate(sys, in_use)
+        .into_iter()
+        .find(|d| d.name == disk)
+        .and_then(|d| d.caution)
+}
+
 /// What the running system has committed, owned, ready to be borrowed as an [`InUse`].
 ///
 /// One function, so that the graphical installer and the command line answer the
@@ -572,6 +716,9 @@ impl Committed {
             mounts: &self.mounts,
             swaps: &self.swaps,
             media: &self.media,
+            // Derived from the mount table rather than stored, so it cannot be set by
+            // a caller who did not read one.
+            medium_free: medium_released(&self.mounts),
         }
     }
 }
@@ -906,6 +1053,7 @@ mod tests {
                 mounts: "",
                 swaps,
                 media: &[],
+                medium_free: false,
             },
         );
         let sda = disks.iter().find(|d| d.name == "sda").unwrap();
@@ -929,6 +1077,7 @@ mod tests {
                 mounts: "/dev/sda1 / ext4 rw 0 0\n",
                 swaps: "Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t2097148\t0\t-2\n",
                 media: &[],
+                medium_free: false,
             },
         );
         assert_eq!(
@@ -951,6 +1100,7 @@ mod tests {
                 mounts: "/dev/sda1 / ext4 rw 0 0\n",
                 swaps: "Filename\tType\n/dev/sda2 partition 1 0 -2\n",
                 media: &[],
+                medium_free: false,
             },
         );
         assert_eq!(
@@ -1285,6 +1435,198 @@ mod tests {
     }
 
     #[test]
+    fn a_medium_still_mounted_is_not_released() {
+        // The state that must never read as free: live-boot found the stick and mounted
+        // it, which is every boot that did not use the menu's toram entry.
+        assert!(!medium_released(
+            "/dev/sdb1 /run/live/medium iso9660 ro 0 0\n"
+        ));
+        assert!(!medium_released(
+            "/dev/sda1 /run/initramfs/live iso9660 ro 0 0\n"
+        ));
+        // And the case this whole function exists for: `toram` was asked for, the copy
+        // failed for want of memory, live-boot did not check and carried on. The
+        // command line says toram; the stick is still mounted.
+        assert!(!medium_released(
+            "tmpfs /run live ro 0 0\n/dev/sdb1 /run/live/medium iso9660 ro 0 0\n"
+        ));
+    }
+
+    #[test]
+    fn a_medium_copied_to_ram_is_released() {
+        // What a completed toram leaves: the tmpfs live-boot moved onto the mountpoint,
+        // and the partition mounted nowhere.
+        assert!(medium_released(
+            "tmpfs /run/live/medium tmpfs ro,size=2G 0 0\n"
+        ));
+        assert!(medium_released(
+            "/dev/loop0 / squashfs ro 0 0\ntmpfs /run/live/medium tmpfs ro 0 0\n"
+        ));
+    }
+
+    #[test]
+    fn nothing_ambiguous_reads_as_released() {
+        /* Every one of these must answer false. The cost of a wrong "false" is a
+         * one-stick install that is refused; the cost of a wrong "true" is the running
+         * installer erased part way through an install, on a machine with no second
+         * stick to recover from. So the asymmetry is deliberate and these are the cases
+         * worth writing down. */
+        for mounts in [
+            // No medium mount at all: an NFS root, a plain disk root, or live-boot
+            // never having found a medium.
+            "",
+            "/dev/sda1 / ext4 rw 0 0\n",
+            "server:/live /run/live/medium nfs ro 0 0\n",
+            // A mountpoint that merely begins with the real one. The reason string
+            // above matches these by prefix on purpose -- it is only choosing a message
+            // -- and doing the same here would answer "the stick is free" about a stick
+            // that is still mounted.
+            "tmpfs /run/live/medium-copy tmpfs ro 0 0\n",
+            "tmpfs /run/live/mediumisnothere tmpfs ro 0 0\n",
+            // A device still on the mountpoint with a tmpfs stacked above it. Answered
+            // from every matching line, not just the last, so the stack cannot hide it.
+            "tmpfs /run/live/medium tmpfs ro 0 0\n/dev/sdb1 /run/live/medium iso9660 ro 0 0\n",
+            "/dev/sdb1 /run/live/medium iso9660 ro 0 0\ntmpfs /run/live/medium tmpfs ro 0 0\n",
+            // An escaped path. /proc/mounts octal-escapes a space or a tab, so an
+            // exact comparison fails it rather than matching -- strict, which is right.
+            "tmpfs /run/live/medium\\040x tmpfs ro 0 0\n",
+            // Truncated or malformed lines.
+            "tmpfs /run/live/medium\n",
+            "tmpfs\n",
+            "\n\n\n",
+        ] {
+            assert!(!medium_released(mounts), "read as released: {mounts:?}");
+        }
+    }
+
+    #[test]
+    fn a_released_medium_is_offered_with_what_it_costs() {
+        /* The one-stick install. Under a completed toram nothing is mounted from the
+         * stick, so writing it is safe -- and it is the only way to provision a stick
+         * when you have exactly one. What the user has to be told is not that it works
+         * but what it costs: the installer goes with it. */
+        let f = Fixture::new("released");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.disk("sdc", 1 << 21, true, "Other");
+        let mounts = "tmpfs /run/live/medium tmpfs ro 0 0\n";
+        let media = vec!["sdb".to_string()];
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts,
+                swaps: "",
+                media: &media,
+                medium_free: true,
+            },
+        );
+        let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert!(
+            medium.usable(),
+            "a released medium must be selectable: {:?}",
+            medium.blocked
+        );
+        let cost = medium.caution.as_deref().unwrap_or_default();
+        assert!(cost.contains("overwrites the installer itself"), "{cost}");
+        assert!(cost.contains("running from memory"), "{cost}");
+        // And nothing else grows a caution from it.
+        assert_eq!(
+            disks.iter().find(|d| d.name == "sdc").unwrap().caution,
+            None
+        );
+    }
+
+    #[test]
+    fn a_medium_that_was_not_released_is_still_blocked_outright() {
+        // The same fixture with the stick still mounted. This is the common case and
+        // the behavior must not have changed.
+        let f = Fixture::new("not-released");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.partition("sdb", "sdb1");
+        let mounts = "/dev/sdb1 /run/live/medium iso9660 ro 0 0\n";
+        let media = vec!["sdb".to_string()];
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts,
+                swaps: "",
+                media: &media,
+                medium_free: medium_released(mounts),
+            },
+        );
+        let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert!(!medium.usable());
+        assert!(medium.blocked.as_deref().unwrap().contains("booted from"));
+        assert_eq!(medium.caution, None, "a blocked disk must carry no caution");
+    }
+
+    #[test]
+    fn something_else_holding_the_disk_beats_a_release() {
+        /* Released says the *medium* is free. It says nothing about anything else on
+         * that disk, and a disk can carry more than the medium: someone who mounted a
+         * partition of it to copy a file, a LUKS mapping left open, swap. Each of those
+         * blocks it, and the release must not override them.
+         *
+         * `blocked` is not settled until after the verdict is assembled -- `held_by`
+         * and the ZFS rule are consulted in `enumerate` -- so the caution is decided
+         * last, from whether anything blocked it. Written the other way round first,
+         * where a holder would have been masked. */
+        let f = Fixture::new("released-but-held");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.partition("sdb", "sdb1");
+        f.dm("dm-0", "stuff", &["sdb1"]);
+        f.holder("sdb1", "dm-0");
+        let media = vec!["sdb".to_string()];
+        let released = "tmpfs /run/live/medium tmpfs ro 0 0\n";
+        assert!(
+            medium_released(released),
+            "the fixture should read as released"
+        );
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts: released,
+                swaps: "",
+                media: &media,
+                medium_free: true,
+            },
+        );
+        let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert!(
+            !medium.usable(),
+            "a device-mapper holder must still block the disk: {medium:?}"
+        );
+        assert_eq!(medium.caution, None);
+
+        // The same for a mount from another of its partitions, and for swap.
+        for (mounts, swaps) in [
+            (
+                "tmpfs /run/live/medium tmpfs ro 0 0\n/dev/sdb1 /mnt ext4 rw 0 0\n",
+                "",
+            ),
+            (
+                "tmpfs /run/live/medium tmpfs ro 0 0\n",
+                "Filename\tType\n/dev/sdb1 partition 1 0 -2\n",
+            ),
+        ] {
+            let disks = enumerate(
+                &f.root,
+                InUse {
+                    mounts,
+                    swaps,
+                    media: &media,
+                    medium_free: true,
+                },
+            );
+            let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
+            assert!(
+                !medium.usable(),
+                "not blocked with mounts={mounts:?} swaps={swaps:?}"
+            );
+            assert_eq!(medium.caution, None);
+        }
+    }
+
+    #[test]
     fn the_medium_is_found_by_its_volume_id_when_no_mount_names_it() {
         /* Under `toram` the mount table stops naming the stick. live-boot copies the
          * medium into a tmpfs and then, in `copy_live_to`:
@@ -1331,6 +1673,7 @@ mod tests {
                 mounts,
                 swaps: "",
                 media: &media,
+                medium_free: false,
             },
         );
         let live = with.iter().find(|d| d.name == "sdb").unwrap();
@@ -1366,6 +1709,7 @@ mod tests {
                 mounts: "",
                 swaps: "",
                 media: &media,
+                medium_free: false,
             },
         ) {
             assert!(!d.usable(), "{} was offered", d.path);

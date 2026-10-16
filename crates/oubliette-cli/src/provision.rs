@@ -102,6 +102,18 @@ pub enum ProvisionError {
         /// Why it must not be written, as the disk enumerator puts it.
         why: String,
     },
+    /// The device is the disk the installer booted from, which is free but is still
+    /// the installer.
+    #[error(
+        "{path}: {cost}\n  \
+         Pass --overwrite-installer to do it anyway. Nothing was written."
+    )]
+    WouldOverwriteInstaller {
+        /// What was given.
+        path: String,
+        /// What writing it costs, as the disk enumerator puts it.
+        cost: String,
+    },
     /// The device given is a partition, not a whole disk.
     #[error(
         "{path} is a partition of {disk}, not a whole disk. Provisioning rewrites the \
@@ -256,6 +268,14 @@ pub struct Options<'a> {
     /// stick whose persistence entries cannot boot, which is what a missing helper
     /// would produce.
     pub unlock_helper: Option<PathBuf>,
+    /// Allow writing the disk the installer booted from, once it has been released.
+    ///
+    /// Only ever true because someone asked for it. The disk is a legitimate target
+    /// when the medium has been copied into RAM and unmounted -- that is what makes a
+    /// one-stick install possible -- but it costs the installer, so it is not something
+    /// to arrive at by accident. [`crate::disks::medium_released`] decides whether it is
+    /// even allowed to be considered; this decides whether the caller meant to.
+    pub overwrite_installer: bool,
 }
 
 /// Marks a progress line as machine-readable. See [`parse_progress`].
@@ -311,20 +331,34 @@ pub fn partition_path(device: &Path, number: u32) -> PathBuf {
 /// over a fixture rather than only on a machine that happens to have a live medium
 /// attached. The rule is [`crate::disks::why_not`]: one module, shared with the
 /// graphical installer, which greys the same disk out of the list it offers.
+///
+/// `allow_the_medium` is the one-stick case. When the installer's medium has been
+/// copied into RAM and unmounted it is a legitimate target -- nothing is reading it --
+/// but writing it destroys the installer, so it takes an explicit yes.
 fn refuse_a_disk_in_use(
     sysfs: &Path,
     in_use: crate::disks::InUse<'_>,
     device: &Path,
+    allow_the_medium: bool,
 ) -> Result<(), ProvisionError> {
-    match crate::disks::why_not(sysfs, in_use, device) {
-        Some(why) => Err(ProvisionError::DiskInUse {
+    if let Some(why) = crate::disks::why_not(sysfs, in_use, device) {
+        return Err(ProvisionError::DiskInUse {
             path: device.display().to_string(),
             // The reason is written for the list the interface shows, where "in use:
             // something is mounted from it at /" is a complete sentence on its own.
             // Here it follows "is in use by the running system:", which said it twice.
             why: why.strip_prefix("in use: ").unwrap_or(&why).to_string(),
+        });
+    }
+    // Not blocked, but it may still be the disk this is running from. `why_not` answers
+    // only about blocks -- a released medium is deliberately not one -- so the caution
+    // is asked for separately rather than inferred from silence.
+    match crate::disks::what_it_costs(sysfs, in_use, device) {
+        Some(cost) if !allow_the_medium => Err(ProvisionError::WouldOverwriteInstaller {
+            path: device.display().to_string(),
+            cost,
         }),
-        None => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -627,7 +661,12 @@ pub fn run<R: Runner>(
     // before it does.
     if sys.runner().is_live() {
         let committed = crate::disks::committed_here();
-        refuse_a_disk_in_use(Path::new("/sys"), committed.in_use(), &opts.device)?;
+        refuse_a_disk_in_use(
+            Path::new("/sys"),
+            committed.in_use(),
+            &opts.device,
+            opts.overwrite_installer,
+        )?;
     }
 
     // Refuse a partition. Everything below rewrites the partition table of whatever
@@ -1582,6 +1621,7 @@ mod tests {
             .expect("fake helper");
         let mut noise = |_: &str| {};
         let mut opts = Options {
+            overwrite_installer: false,
             device: PathBuf::from("/dev/sdx"),
             secrets: secrets(),
             keyslot_cost: KeyslotCost {
@@ -1699,6 +1739,83 @@ mod tests {
     }
 
     #[test]
+    fn the_released_medium_takes_an_explicit_yes() {
+        /* The one-stick install. After the menu's "copy to RAM first" entry, the stick
+         * the installer booted from is mounted nowhere and writing it is safe -- it is
+         * the only way to provision a stick when you have exactly one. What it costs is
+         * the installer, so `--yes` is not enough on its own: that one means "yes, erase
+         * the disk I named", and this is a different question. */
+        let root = std::env::temp_dir().join("oubliette-overwrite-installer");
+        let _ = std::fs::remove_dir_all(&root);
+        let disk = |name: &str| {
+            let d = root.join("block").join(name);
+            std::fs::create_dir_all(d.join("queue")).unwrap();
+            std::fs::write(d.join("size"), "2097152\n").unwrap();
+            std::fs::write(d.join("removable"), "1\n").unwrap();
+            std::fs::write(d.join("queue/rotational"), "0\n").unwrap();
+            std::fs::create_dir_all(root.join("class/block")).unwrap();
+            let _ = std::os::unix::fs::symlink(&d, root.join("class/block").join(name));
+        };
+        disk("sda");
+        disk("sdb");
+
+        // A completed toram: the tmpfs live-boot moved onto the medium's mountpoint,
+        // and sda -- which carries the image -- mounted nowhere.
+        let released = "tmpfs /run/live/medium tmpfs ro 0 0\n";
+        assert!(
+            crate::disks::medium_released(released),
+            "the fixture should read as released"
+        );
+        let media = vec!["sda".to_string()];
+        let in_use = || crate::disks::InUse {
+            mounts: released,
+            swaps: "",
+            media: &media,
+            medium_free: true,
+        };
+
+        // Without the flag: refused, and the refusal is the cost, not a bare "no".
+        let said = refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sda"), false)
+            .expect_err("the installer's own stick must take an explicit yes")
+            .to_string();
+        assert!(said.contains("overwrites the installer itself"), "{said}");
+        assert!(said.contains("--overwrite-installer"), "{said}");
+        assert!(said.contains("Nothing was written"), "{said}");
+
+        // With it: allowed.
+        refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sda"), true)
+            .expect("--overwrite-installer is what makes a one-stick install possible");
+
+        // The other disk needs no such thing either way.
+        for ack in [false, true] {
+            refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sdb"), ack)
+                .expect("an ordinary target is unaffected");
+        }
+
+        /* And the flag does not reach past its own question. A medium that was NOT
+         * released is still blocked outright -- it is mounted, something is reading it
+         * -- and no amount of asking makes that safe. This is the assertion that keeps
+         * the flag from becoming a general-purpose override. */
+        let mounted = "/dev/sda1 /run/live/medium iso9660 ro 0 0\n";
+        let part = root.join("block/sda/sda1");
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::write(part.join("partition"), "1\n").unwrap();
+        let _ = std::os::unix::fs::symlink(&part, root.join("class/block/sda1"));
+        let still = crate::disks::InUse {
+            mounts: mounted,
+            swaps: "",
+            media: &media,
+            medium_free: crate::disks::medium_released(mounted),
+        };
+        let said = refuse_a_disk_in_use(&root, still, Path::new("/dev/sda"), true)
+            .expect_err("a mounted medium must be refused whatever was passed")
+            .to_string();
+        assert!(said.contains("booted from"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_disk_the_installer_is_running_from_is_refused() {
         /* The graphical installer has always greyed that disk out of the list it
          * offers. This path had no such check at all, so `oubliette provision --device
@@ -1729,7 +1846,7 @@ mod tests {
         let mounts = "/dev/sda1 /run/live/medium iso9660 ro 0 0\n";
         let in_use = || crate::disks::InUse::mounted(mounts);
 
-        let refused = refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sda"))
+        let refused = refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sda"), false)
             .expect_err("the disk the installer booted from must be refused");
         let said = refused.to_string();
         assert!(said.contains("booted from"), "{said}");
@@ -1740,11 +1857,11 @@ mod tests {
 
         // The one they mean is not refused. A check that said no to everything would
         // pass the half above and be useless.
-        refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sdb"))
+        refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sdb"), false)
             .expect("the other stick must still be usable");
 
         // And an image file, which is how provisioning is tested and exercised.
-        refuse_a_disk_in_use(&root, in_use(), Path::new("/tmp/stick.img"))
+        refuse_a_disk_in_use(&root, in_use(), Path::new("/tmp/stick.img"), false)
             .expect("an image file is not a disk the system is using");
 
         // A mounted filesystem is the other way this fires, and its reason is written
@@ -1756,6 +1873,7 @@ mod tests {
             &root,
             crate::disks::InUse::mounted(&also_mounted),
             Path::new("/dev/sdb"),
+            false,
         )
         .expect_err("a disk with a mounted filesystem must be refused")
         .to_string();
@@ -2110,6 +2228,7 @@ mod tests {
             .expect("fake helper");
         let mut noise = |_: &str| {};
         let mut opts = Options {
+            overwrite_installer: false,
             device: PathBuf::from("/dev/sdx"),
             secrets: secrets(),
             keyslot_cost: KeyslotCost {
@@ -2195,6 +2314,7 @@ mod tests {
             crate::scratch::Scratch::unique_for_test("provision-no-helper").expect("scratch");
         let mut noise = |_: &str| {};
         let mut opts = Options {
+            overwrite_installer: false,
             device: PathBuf::from("/dev/sdx"),
             secrets: secrets(),
             keyslot_cost: KeyslotCost {
@@ -2234,6 +2354,7 @@ mod tests {
             .expect("write");
         let mut noise = |_: &str| {};
         let mut opts = Options {
+            overwrite_installer: false,
             device: PathBuf::from("/dev/sdx"),
             secrets: secrets(),
             keyslot_cost: KeyslotCost {
@@ -2375,6 +2496,7 @@ mod tests {
             .expect("fake helper");
         let mut noise = |_: &str| {};
         let mut opts = Options {
+            overwrite_installer: false,
             device: PathBuf::from("/dev/sdx"),
             secrets: secrets_with_duress(),
             keyslot_cost: KeyslotCost {
@@ -2462,6 +2584,7 @@ mod tests {
             .expect("fake helper");
         let mut noise = |_: &str| {};
         let mut opts = Options {
+            overwrite_installer: false,
             device: PathBuf::from("/dev/sdx"),
             secrets: secrets_with_duress(),
             keyslot_cost: KeyslotCost {
@@ -2645,6 +2768,7 @@ mod tests {
         {
             let mut capture = |s: &str| said.push(s.to_string());
             let mut opts = Options {
+                overwrite_installer: false,
                 device: PathBuf::from("/dev/sdx"),
                 secrets: secrets(),
                 keyslot_cost: KeyslotCost {
@@ -2676,6 +2800,7 @@ mod tests {
         let scratch = crate::scratch::Scratch::at(dir, false).expect("scratch");
         let mut noise = |_: &str| {};
         let mut opts = Options {
+            overwrite_installer: false,
             device: PathBuf::from("/dev/sdx"),
             secrets: vec![ContainerSecret {
                 name: "real".into(),

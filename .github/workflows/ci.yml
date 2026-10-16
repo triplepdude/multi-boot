@@ -214,6 +214,14 @@ jobs:
         # The dependency count has gone stale three times, each time found by a human
         # reading rather than by anything checking. A number in a document is a claim.
         run: python3 scripts/check-doc-facts.py
+      - name: no message carries a run of spaces mid-sentence
+        # Long messages are written across lines with a trailing backslash, which Rust
+        # joins by dropping the newline and the indentation after it. Splice such a
+        # literal through anything that treats backslash-newline as its own line
+        # continuation and the indentation survives: fourteen spaces in the middle of a
+        # sentence, compiling fine, passing every test, visible only to a user at the
+        # moment something has already gone wrong for them. Two were in the tree.
+        run: python3 scripts/check-messages.py
       - name: shell functions are defined before they are called
         # bash resolves function names at call time, so a helper defined below its
         # first call site is "command not found" when that line runs -- and invisible

@@ -184,6 +184,84 @@ test("two containers cannot be given the same passphrase", async () => {
     assert.equal(page.shown("#passphrase-error"), null);
 });
 
+test("the stick the installer booted from is offered once it is free, with the cost", async () => {
+    /* The one-stick install. Normally that disk is blocked outright -- the installer is
+     * reading its own filesystem off it. After the menu's "copy to RAM first" entry the
+     * medium is in RAM and the stick is mounted nowhere, so writing it is safe, and it
+     * is the only way to provision a stick when you have exactly one.
+     *
+     * The server decides whether it is free; the page's job is to show what it costs
+     * and to say, in the request, that it was shown. */
+    const FREED = disk({
+        path: "/dev/sda",
+        model: "Kingston DT",
+        caution:
+            "this is the disk the installer booted from. It is running from memory, so " +
+            "writing this disk is safe -- but it overwrites the installer itself, and an " +
+            "install that fails part way leaves you with neither an installer nor a " +
+            "finished stick. With a second stick you could try again.",
+    });
+    let posted = null;
+    const page = await open(
+        server([FREED], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/plan": plan({ device: "/dev/sda" }),
+            "/api/install": (_p, opts) => {
+                posted = JSON.parse(opts.body);
+                return {};
+            },
+        }),
+    );
+
+    const row = page.rows()[0];
+    assert.equal(row.blocked, false, "a freed medium must be selectable");
+    assert.ok(
+        row.whys.some((w) => w.includes("overwrites the installer itself")),
+        `the cost must be on the row: ${JSON.stringify(row.whys)}`,
+    );
+
+    row.node.fire("click");
+    await page.click('[data-panel="disk"] [data-next]');
+    page.q("#catalog .os").fire("click");
+    await page.click('[data-panel="systems"] [data-next]');
+    await page.click('[data-panel="encryption"] [data-next]');
+    await settle();
+    page.passphraseInputs().forEach((input) => {
+        input.value = "a passphrase for work ok";
+        input.fire("input", { target: input });
+    });
+    await page.click('[data-panel="passphrases"] [data-next]');
+    await settle();
+    page.type("#confirm-device", "/dev/sda");
+    await page.click("#go");
+
+    assert.ok(posted, "nothing was posted");
+    assert.equal(
+        posted.overwriteInstaller,
+        true,
+        "the request must say the cost was shown; the server refuses without it",
+    );
+});
+
+test("an ordinary target does not claim the installer is being overwritten", async () => {
+    // The acknowledgement is an answer to something the user was shown, so it must not
+    // ride along on every install.
+    let posted = null;
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/install": (_p, opts) => {
+                posted = JSON.parse(opts.body);
+                return {};
+            },
+        }),
+    );
+    await walkToReview(page);
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+    assert.equal(posted.overwriteInstaller, false);
+});
+
 test("a refusal before anything is written leaves a way back", async () => {
     /* The bug. src/job.rs ends several of its refusals with "Nothing was written.
      * Start again." -- the stick replugged, something mounted from it, an install

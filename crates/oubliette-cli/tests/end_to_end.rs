@@ -242,6 +242,7 @@ fn provision_stick(loop_dev: &LoopDevice, r: &Recipe, tag: &str) -> provision::P
     let out = {
         let mut say = |s: &str| log.push(s.to_string());
         let mut opts = provision::Options {
+            overwrite_installer: false,
             device: loop_dev.path().to_path_buf(),
             secrets: secrets(),
             // Keep the LUKS2 keyslot KDF cheap too, or three containers take minutes.

@@ -221,7 +221,13 @@ function renderDisks() {
         el("div", { class: "title", text: `${d.path} — ${d.model}` }),
         d.blocked
           ? el("div", { class: "why", text: d.blocked })
-          : el("div", { class: "sub", text: d.removable ? "removable" : "fixed disk" })),
+          : el("div", { class: "sub", text: d.removable ? "removable" : "fixed disk" }),
+        /* A disk that may be written and costs something to write. There is exactly
+         * one: the stick this installer booted from, after the menu's "copy to RAM
+         * first" entry released it. It is selectable -- that is what makes one stick
+         * enough -- and what it costs goes on the row rather than behind a dialog,
+         * because the choice is made here. */
+        d.caution ? el("div", { class: "why", text: d.caution }) : null),
       !d.blocked && d.removable ? el("span", { class: "tag", text: "USB" }) : null,
       el("div", { class: "size", text: bytes(d.bytes) }));
     list.append(row);
@@ -814,6 +820,12 @@ $("#go").addEventListener("click", async () => {
     ...planRequest(),
     passphrases: Object.fromEntries(state.passphrases),
     confirmDevice: $("#confirm-device").value.trim(),
+    /* Sent only when the chosen disk is one that carries a cost, so it is an answer to
+     * something the user was shown rather than a flag that travels with every install.
+     * The server re-reads the disk list and refuses if this is missing for a disk that
+     * needs it -- it can see that the disk is free, but not that anyone was told what
+     * writing it costs. */
+    overwriteInstaller: Boolean(state.disk && state.disk.caution),
   };
   go("install");
   renderPhases("downloading");

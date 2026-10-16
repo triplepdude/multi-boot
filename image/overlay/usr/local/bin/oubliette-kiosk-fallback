@@ -29,10 +29,14 @@ cat <<'MSG'
   disks, and root has no password, so a network login service would hand the machine
   to anyone who could reach it.
 
-  To provision a stick from here instead. This takes a SECOND stick: one to run
-  this installer from, one to install onto. Naming the one you booted from is
-  refused rather than obeyed -- but two identical sticks in two identical ports
+  To provision a stick from here instead. Normally that takes a SECOND stick: one
+  to run this installer from, one to install onto. Naming the one you booted from
+  is refused rather than obeyed -- and two identical sticks in two identical ports
   look alike, so read `lsblk` rather than guessing which /dev/sdX is which.
+
+  If you booted the menu's "copy to RAM first" entry, this stick is free and one
+  is enough: add --overwrite-installer. It erases this installer, and a failure
+  part way leaves you with neither an installer nor a finished stick.
 
       lsblk
       oubliette init --device-bytes $((64 * 1024 ** 3)) --name mine > mine.toml

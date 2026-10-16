@@ -165,6 +165,7 @@ export async function open(reply) {
             document.querySelectorAll("#disks .opt").map((row) => ({
                 title: row.querySelector(".title").textContent,
                 why: row.querySelector(".why")?.textContent ?? null,
+                whys: row.querySelectorAll(".why").map((w) => w.textContent),
                 chosen: row.getAttribute("aria-checked") === "true",
                 blocked: row.getAttribute("aria-disabled") === "true",
                 node: row,
@@ -267,6 +268,7 @@ export function disk(over = {}) {
         removable: true,
         rotational: false,
         blocked: null,
+        caution: null,
         ...over,
     };
 }
