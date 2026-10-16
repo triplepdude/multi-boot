@@ -587,7 +587,10 @@ fn split_duress_headers<R: Runner>(
     }))
 }
 
-/// The detached header a dry run seals, since no cryptsetup ran to make one.
+/// The detached header a dry run works from, since no cryptsetup ran to make one.
+///
+/// Written to the scratch file the real header would occupy, so a dry run splits,
+/// reads and seals it exactly as a real run does its own.
 ///
 /// Shaped like the real thing -- both LUKS2 signatures, at the offsets cryptsetup puts
 /// them at -- so that a dry run exercises sealing against something that would be
@@ -902,6 +905,28 @@ pub fn run<R: Runner>(
             opts.keyslot_cost.parallel,
         );
 
+        // A dry run ran no cryptsetup, so nothing created the header file. One of the
+        // right shape is written here, before anything reads it, so that everything
+        // below -- the duress keyslot, the header split, the seal -- takes the same
+        // path on a dry run as on a real one.
+        //
+        // The right *shape*, which this used to get wrong: it was filler of the right
+        // length and nothing else. A header with no LUKS2 signature in it made
+        // `the_finished_vault_never_contains_luks_magic` vacuous -- it searched a vault
+        // built from bytes that never held the magic, so the only way it could fail was
+        // the stream cipher producing those six bytes by accident. The one deniability
+        // property this project actually has was covered by a test that could not fail.
+        //
+        // And it used to be synthesized further down, at the point of sealing, which
+        // left `split_duress_headers` gated out of every dry run: its two
+        // `luksKillSlot` commands were missing from the list a dry run exists to print,
+        // and the test named after the split had no way to assert the half of it that
+        // the split performs.
+        if format_result.is_ok() && !sys.runner().is_live() {
+            std::fs::write(header_file.path(), dry_run_header())
+                .map_err(ProvisionError::Scratch)?;
+        }
+
         // The filesystem inside the container, while the bounded loop device and the
         // header are both still to hand. Done here rather than left to the user
         // because an unlocked container with no filesystem in it is not persistence:
@@ -983,7 +1008,7 @@ pub fn run<R: Runner>(
         // opposite slot in each copy, each copy reports exactly one keyslot,
         // authenticates only its own passphrase, and dumps a volume key identical to the
         // other's -- so both still open the same decoy data.
-        let split = if duress.is_some() && add_key_result.is_ok() && sys.runner().is_live() {
+        let split = if duress.is_some() && add_key_result.is_ok() {
             split_duress_headers(sys, spec, &loop_dev, &header_file, secret, duress, opts)
         } else {
             Ok(None)
@@ -997,21 +1022,7 @@ pub fn run<R: Runner>(
         let split = split?;
         detach?;
 
-        let header = if sys.runner().is_live() {
-            header_file.read().map_err(ProvisionError::Scratch)?
-        } else {
-            // Nothing created the file; synthesize something of the right shape so
-            // that a dry run still exercises sealing and the slot arithmetic.
-            //
-            // The right *shape*, which this used to get wrong: it was filler of the
-            // right length and nothing else. A header with no LUKS2 signature in it
-            // made `the_finished_vault_never_contains_luks_magic` vacuous -- it
-            // searched a vault built from bytes that never held the magic, so the only
-            // way it could fail was the stream cipher producing those six bytes by
-            // accident. The one deniability property this project actually has was
-            // covered by a test that could not fail.
-            dry_run_header()
-        };
+        let header = header_file.read().map_err(ProvisionError::Scratch)?;
 
         let extent = DataExtent::new(planned.extent.offset, planned.extent.length)?;
 
@@ -1044,8 +1055,10 @@ pub fn run<R: Runner>(
                 .find(|s| s.name == d.name)
                 .unwrap_or_else(|| unreachable!("checked above"));
             let d_unlocker = Unlocker::derive(&d_secret.passphrase, keying)?;
-            // In a dry run there is no second header to split out, so the synthesized
-            // one stands in for both; what is being exercised is the slot arithmetic.
+            // `duress_header` is set whenever the split ran, which is whenever a
+            // duress passphrase was added -- on a dry run too, against the synthesized
+            // header. The fallback is for the shape of the types rather than a case
+            // that happens.
             let header_for_duress = duress_header.unwrap_or(own_header);
             oubliette_vault::seal_slot(
                 &mut vault,
@@ -2646,6 +2659,53 @@ mod tests {
                 .any(|l| l.contains("luksAddKey") && l.contains("real.hdr")),
             "{lines:?}"
         );
+
+        // And the other half of this test's name, which it did not assert: each vault
+        // slot gets a copy of the header carrying only its own keyslot. Two
+        // `luksKillSlot` calls, each on its own copy of the decoy's header, each
+        // destroying the other's keyslot -- so an examiner who extracts either copy and
+        // runs `luksDump` on it sees an ordinary single-passphrase volume rather than
+        // evidence that a second passphrase exists.
+        //
+        // This was unassertable until now: `split_duress_headers` was gated on a live
+        // runner, so a dry run skipped it entirely and these two commands were also
+        // missing from the list a dry run exists to print.
+        let killed: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("luksKillSlot"))
+            .collect();
+        assert_eq!(killed.len(), 2, "{lines:?}");
+        //
+        // Each copy loses the other's slot, by the pinned number. The slot is a bare
+        // positional argument, hence the surrounding context in the match; a missing
+        // copy leaves an empty line, which fails the same assertion with the whole
+        // list in the message.
+        for (copy, lost) in [
+            ("cover.own.hdr", DURESS_KEYSLOT),
+            ("cover.duress.hdr", DECOY_KEYSLOT),
+        ] {
+            let line = killed
+                .iter()
+                .find(|l| l.contains(copy))
+                .map_or_else(String::new, |l| (*l).clone());
+            assert!(
+                line.contains(&format!(" {lost} --key-file")),
+                "{copy} must lose keyslot {lost}; the luksKillSlot calls were {killed:?}"
+            );
+        }
+        // Each is authorized by the passphrase it keeps -- on stdin, so neither
+        // passphrase is in an argument vector.
+        for l in &killed {
+            assert!(l.contains("--key-file -"), "{l}");
+            assert!(
+                !l.contains("cover-pass"),
+                "the decoy passphrase leaked: {l}"
+            );
+            assert!(
+                !l.contains("panic-pass"),
+                "the duress passphrase leaked: {l}"
+            );
+        }
     }
 
     #[test]
