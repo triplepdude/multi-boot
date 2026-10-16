@@ -669,6 +669,22 @@ pub fn run<R: Runner>(
         )?;
     }
 
+    /* And claim the device against another run of this tool, for the rest of this
+     * function. Nothing held a lock of any kind before, so two runs against one disk
+     * both proceeded: each rewriting the partition table and formatting over the
+     * other's work. The kernel stops that only once one of them has mounted something,
+     * which is after both have already repartitioned and formatted.
+     *
+     * Bound to a name rather than discarded: `let _ = claim(..)` would drop the guard
+     * immediately and release the lock on the spot, which is the whole value gone and
+     * nothing to show it. The leading underscore keeps the unused-variable lint quiet
+     * while the binding still lives to the end of the scope. */
+    let _device_claim = if sys.runner().is_live() {
+        Some(crate::device::claim(&opts.device)?)
+    } else {
+        None
+    };
+
     // Refuse a partition. Everything below rewrites the partition table of whatever
     // it is given, and given `/dev/sdb1` it would compose `/dev/sdb1p1` -- the trailing
     // digit also triggers the `p` -- and find out only once the table was gone.

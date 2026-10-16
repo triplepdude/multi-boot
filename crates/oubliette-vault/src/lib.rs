@@ -251,7 +251,7 @@ const _: () = assert!(
     "LUKS2 metadata size must be a power of two between 16 KiB and 4096 KiB"
 );
 const _: () = assert!(
-    LUKS2_KEYSLOTS_SIZE % 4096 == 0 && LUKS2_KEYSLOTS_SIZE <= 128 * 1024 * 1024,
+    LUKS2_KEYSLOTS_SIZE.is_multiple_of(4096) && LUKS2_KEYSLOTS_SIZE <= 128 * 1024 * 1024,
     "LUKS2 keyslots size must be a multiple of 4096 and at most 128 MiB"
 );
 const _: () = assert!(
@@ -633,7 +633,7 @@ pub fn create_vault(slot_count: usize) -> Result<Vec<u8>, VaultError> {
 
 /// Number of slots in a vault buffer.
 pub fn slot_count(vault: &[u8]) -> Result<usize, VaultError> {
-    if vault.is_empty() || vault.len() % SLOT_SIZE != 0 {
+    if vault.is_empty() || !vault.len().is_multiple_of(SLOT_SIZE) {
         return Err(VaultError::MisalignedVault(vault.len()));
     }
     Ok(vault.len() / SLOT_SIZE)

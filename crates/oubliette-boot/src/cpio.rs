@@ -179,7 +179,7 @@ fn push(out: &mut Vec<u8>, h: &Header, path: &str, data: &[u8]) {
 
 /// Pad to the next four-byte boundary.
 fn pad4(out: &mut Vec<u8>) {
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }

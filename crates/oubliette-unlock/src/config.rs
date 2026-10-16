@@ -54,7 +54,7 @@ impl std::fmt::Display for ConfigError {
 
 /// Decode lowercase hex. Hand-written to avoid a dependency for 32 bytes.
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let b = s.as_bytes();

@@ -19,6 +19,18 @@ pub enum DeviceError {
         /// Underlying error.
         source: std::io::Error,
     },
+    /// Another run of this tool is already working on the device.
+    #[error(
+        "another oubliette run already has {path} open. Two runs writing one disk \
+         interleave their partition tables and filesystems, so this one stops before \
+         writing anything.\n  \
+         If no other run is going, one may have been left behind: check with \
+         `fuser -v {path}` or `lsof {path}`."
+    )]
+    Busy {
+        /// The device another run holds.
+        path: String,
+    },
     /// A read or write failed.
     #[error("{op} at offset {offset} on {path}: {source}")]
     Io {
@@ -56,6 +68,63 @@ pub enum DeviceError {
 /// Size in bytes of a block device or regular file.
 ///
 /// `std::fs::metadata().len()` reports 0 for block devices, so seek to the end
+/// An exclusive claim on a device, held for as long as the value lives.
+///
+/// Nothing in this workspace took a lock of any kind before: no `flock`, no `O_EXCL`,
+/// nowhere. So two `oubliette provision` runs against the same disk, or a run from the
+/// console racing the graphical installer's own, both proceeded -- each writing a
+/// partition table and formatting over the other's work.
+///
+/// The kernel covers part of this already, and the part it covers is the later part:
+/// once either run has mounted something from the disk, an exclusive open and every
+/// `mkfs` against it return `EBUSY`, and `sgdisk` refuses to re-read the table.
+/// Measured on a mounted loop device: `O_EXCL` gives errno 16, and `mkfs.ext4` says
+/// "is mounted; will not make a filesystem here". What the kernel does not cover is
+/// the window before the first mount, which is exactly the window that rewrites the
+/// partition table and formats every partition.
+///
+/// So this is an advisory lock, taken with [`std::fs::File::try_lock`], which is
+/// `flock` underneath. Advisory is the right kind: it excludes other instances of this
+/// tool, which is the race worth closing, and it does not conflict with the `sgdisk`
+/// and `mkfs` children this same run goes on to spawn -- verified on a mounted device,
+/// where `flock` is granted while `O_EXCL` is refused. An exclusive open would lock out
+/// our own tooling.
+///
+/// The lock lives with the file descriptor, so it is released by this value being
+/// dropped and also by the process ending however it ends. A killed run leaves nothing
+/// behind to clean up, which a lock file would not have managed.
+#[derive(Debug)]
+pub struct DeviceClaim {
+    /// Dropping this releases the lock. Never read.
+    _file: File,
+}
+
+/// Claim `path` exclusively against other runs of this tool.
+///
+/// Opened read-write rather than read-only although the lock itself needs neither:
+/// provisioning is going to need write access, and finding out here is better than
+/// finding out after the partition table has been rewritten.
+pub fn claim(path: &Path) -> Result<DeviceClaim, DeviceError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|source| DeviceError::Open {
+            path: path.display().to_string(),
+            source,
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(DeviceClaim { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(DeviceError::Busy {
+            path: path.display().to_string(),
+        }),
+        Err(std::fs::TryLockError::Error(source)) => Err(DeviceError::Open {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
+}
+
 /// instead, which works for both.
 pub fn size_of(path: &Path) -> Result<u64, DeviceError> {
     let mut f = File::open(path).map_err(|source| DeviceError::Open {
@@ -271,6 +340,73 @@ pub fn random_fill(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_run_cannot_claim_a_device_the_first_holds() {
+        /* Nothing in this workspace took a lock of any kind, so two runs against one
+         * disk both went ahead: each rewriting the partition table and formatting over
+         * the other's work. The kernel only intervenes once one of them has mounted
+         * something, which is after both have already repartitioned and formatted. */
+        let dir = std::env::temp_dir().join("oubliette-device-claim");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("stick.img");
+        std::fs::write(&target, vec![0u8; 4096]).unwrap();
+
+        let first = claim(&target).expect("the first run claims it");
+        let why = claim(&target).expect_err("the second run must be refused");
+        assert!(matches!(why, DeviceError::Busy { .. }), "{why:?}");
+        // The message has to be actionable: someone looking at it needs to know how to
+        // find the other run, because the usual cause is one left behind.
+        let said = why.to_string();
+        assert!(said.contains("another oubliette run"), "{said}");
+        assert!(said.contains("stops before writing anything"), "{said}");
+        assert!(said.contains("fuser") || said.contains("lsof"), "{said}");
+
+        /* And the lock goes away with the guard. This is the half that makes it usable
+         * rather than a one-shot: a run that finishes, or one that is killed, must
+         * leave the disk claimable. A lock file would have needed cleaning up; this is
+         * a file descriptor, so the kernel does it however the process ends. */
+        drop(first);
+        let again = claim(&target).expect("dropping the claim must release it");
+        drop(again);
+
+        // A device that does not exist is a different error, not a busy one.
+        let why = claim(&dir.join("absent.img")).expect_err("no such device");
+        assert!(matches!(why, DeviceError::Open { .. }), "{why:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claim_does_not_stand_in_the_way_of_our_own_tooling() {
+        /* The lock is advisory on purpose. Provisioning spawns `sgdisk` and `mkfs` and
+         * mounts a partition, none of which take an advisory lock, so holding one must
+         * not block them -- an exclusive open would have.
+         *
+         * Checked here the only way it can be without a block device: that a second
+         * *reader* of the same path still works while the claim is held. The
+         * block-device half was measured on a mounted loop device, where `flock` is
+         * granted while `O_EXCL` returns EBUSY and `mkfs` refuses; see the comment on
+         * `DeviceClaim`. */
+        let dir = std::env::temp_dir().join("oubliette-claim-advisory");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("stick.img");
+        std::fs::write(&target, vec![7u8; 2048]).unwrap();
+
+        let held = claim(&target).expect("claimed");
+        let read_anyway = std::fs::read(&target).expect("a plain read must still work");
+        assert_eq!(read_anyway.len(), 2048);
+        assert_eq!(read_anyway[0], 7);
+        // And this crate's own raw access still works, which is what actually seals
+        // the vault later in the same run that holds the claim.
+        let buf = read_at(&target, 0, 16).expect("read_at must work under our own claim");
+        assert_eq!(buf, vec![7u8; 16]);
+        drop(held);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp(name: &str, size: u64) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("oubliette-device-{name}"));

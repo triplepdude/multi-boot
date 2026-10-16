@@ -84,6 +84,34 @@ fn have_device_mapper() -> bool {
             .is_ok()
 }
 
+/// Skip unless a loop device can be attached, without requiring device-mapper.
+///
+/// For the one test that refuses before anything is mapped. Gating it on
+/// `have_device_mapper` too would have been gating it on something it does not use,
+/// and the cost of that is not theoretical: it skipped on the machine it was written
+/// on, so the assertion inside it had never once run.
+fn skip_without_a_loop_device() -> bool {
+    let reason = if !is_root() {
+        Some("not root".to_string())
+    } else if !have("losetup") {
+        Some("losetup is not installed".to_string())
+    } else if !have("sgdisk") {
+        Some("sgdisk is not installed".to_string())
+    } else {
+        None
+    };
+    match reason {
+        None => false,
+        Some(r) => {
+            if std::env::var("OUBLIETTE_REQUIRE_E2E").as_deref() == Ok("1") {
+                panic!("OUBLIETTE_REQUIRE_E2E=1 but cannot run: {r}");
+            }
+            eprintln!("skipping: {r}");
+            true
+        }
+    }
+}
+
 fn skip() -> bool {
     let missing: Vec<&str> = [
         "cryptsetup",
@@ -269,6 +297,89 @@ fn provision_stick(loop_dev: &LoopDevice, r: &Recipe, tag: &str) -> provision::P
     drop(helper);
     loop_dev.rescan();
     out
+}
+
+#[test]
+fn a_run_refuses_a_device_another_run_already_holds() {
+    /* Provisioning takes an exclusive claim on the device and holds it for the whole
+     * run. Nothing in this workspace locked anything before, so two runs against one
+     * disk both proceeded -- each rewriting the partition table and formatting over
+     * the other's work. The kernel intervenes only once one of them has mounted
+     * something, which is after both have already repartitioned and formatted.
+     *
+     * This is the one test that covers the call site rather than the lock. The unit
+     * tests in device.rs prove `claim` excludes a second caller and releases on drop;
+     * dropping the guard immediately at the call site left every one of them passing,
+     * because none of them went through `run`. So this holds the claim first and
+     * asserts `run` refuses -- which can only be true if `run` takes one too, and
+     * takes it before it writes anything. Both of those were checked by breaking them:
+     * removing the claim, and moving it below `wipe_partition_table`, each fail here.
+     *
+     * What this does NOT establish is that `run` *holds* the claim for its duration
+     * rather than dropping it on the spot. Replacing the binding with
+     * `drop(claim(..)?)` leaves this test passing, because the claim is already held
+     * from out here and `run` is refused either way. Proving it would take a second
+     * run starting while a first is genuinely in flight -- minutes of provisioning and
+     * a thread -- and the property itself rests on one `let` binding plus Rust's drop
+     * order, with `a_second_run_cannot_claim_a_device_the_first_holds` covering the
+     * release semantics in isolation. Written down rather than papered over, because a
+     * mutation that survives and is not mentioned reads as one nobody tried.
+     */
+    // Not `skip()`: this refuses before anything is mapped, so device-mapper is not
+    // one of its requirements and gating on it only hid the test.
+    if skip_without_a_loop_device() {
+        return;
+    }
+    let r = recipe(1024 * MIB);
+    let loop_dev = LoopDevice::new("claimed", 1024 * MIB);
+
+    // What the first run holds for its whole duration.
+    let held = oubliette_cli::device::claim(loop_dev.path()).expect("claim the device");
+
+    // The first 4 MiB: the partition table and everything before the first partition,
+    // which is what a run touches first. Reading the whole gigabyte twice to say the
+    // same thing would be slower for no more certainty.
+    const HEAD: usize = 4 * 1024 * 1024;
+    let before = oubliette_cli::device::read_at(loop_dev.path(), 0, HEAD).expect("read before");
+
+    let scratch = scratch::Scratch::namespaced("e2e-claimed").expect("scratch");
+    let helper = scratch
+        .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+        .expect("fake helper");
+    let mut log = Vec::new();
+    let mut say = |s: &str| log.push(s.to_string());
+    let mut opts = provision::Options {
+        overwrite_installer: false,
+        device: loop_dev.path().to_path_buf(),
+        secrets: secrets(),
+        keyslot_cost: provision::KeyslotCost {
+            memory_kib: 32768,
+            iterations: 4,
+            parallel: 1,
+        },
+        scratch: &scratch,
+        progress: &mut say,
+        fill_persistence: false,
+        unlock_helper: Some(helper.path().to_path_buf()),
+    };
+    let mut sys = Sys::new(Live);
+    let why = provision::run(&mut sys, &r, &mut opts)
+        .expect_err("a device another run holds must be refused");
+    let said = why.to_string();
+    assert!(
+        said.contains("another oubliette run"),
+        "refused for the wrong reason: {said}"
+    );
+
+    // And refused before writing: the image is byte for byte what it was. This is the
+    // half that says the claim is taken early rather than somewhere after the
+    // partition table has gone.
+    let after = oubliette_cli::device::read_at(loop_dev.path(), 0, HEAD).expect("read after");
+    assert!(before == after, "a refused run wrote to the device anyway");
+
+    // Released with the guard, so the device is usable again afterwards.
+    drop(held);
+    oubliette_cli::device::claim(loop_dev.path()).expect("claimable once released");
 }
 
 #[test]

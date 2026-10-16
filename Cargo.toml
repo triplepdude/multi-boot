@@ -16,7 +16,11 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+# 1.89 for std::fs::File::try_lock, which crates/oubliette-cli/src/device.rs uses to
+# stop two provisioning runs from writing one disk at once. The alternatives were a
+# lock file that survives a kill -9 and blocks every later run, or libc and an unsafe
+# block in the one crate that declares #![forbid(unsafe_code)].
+rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/triplepdude/multi-boot"
 authors = ["the multi-boot contributors"]
