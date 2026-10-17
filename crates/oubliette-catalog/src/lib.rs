@@ -502,15 +502,15 @@ pub enum PlanError {
     NothingSelected,
     /// Two images would produce the same container name.
     #[error(
-        "{second:?} and the container already named {name:?} (from {first:?}) would \
-         both be called {name:?}: a container is named after its image with everything \
-         outside a-z, 0-9 and - folded to -, so names that differ only in punctuation \
-         collide. Rename one of the images."
+        "{second:?} and {first:?} would both be given a container called {name:?}: a \
+         container is named after its image with everything outside a-z, 0-9 and - \
+         folded to -, so names that differ only in punctuation collide. Rename one of \
+         the images."
     )]
     ContainerNameClash {
         /// The derived name they share.
         name: String,
-        /// The container that already has it.
+        /// The image whose container already has it.
         first: String,
         /// The image that would have taken it.
         second: String,
@@ -842,10 +842,27 @@ pub fn plan(
                 // duplicate container name 'shared'", which names no file and suggests
                 // nothing, from the planner whose stated contract is that every
                 // rejection carries a message a person can act on.
-                if let Some(other) = containers.iter().find(|c| c.name == cname) {
+                //
+                // `first` is the image that took the name, not the name itself. It was
+                // `other.name` -- which is `cname` -- so the message printed the
+                // derived name a third time and never named the other file. Knowing
+                // which file you collided with is the whole point: it is how a reader
+                // decides which of the two to rename, and a catalog can hold dozens.
+                //
+                // Resolved through `container_for`, which records the image behind
+                // every container this loop derives, and is written in the same
+                // iteration that pushes to `containers` -- so whenever the condition
+                // holds the lookup finds its image. The default is unreachable rather
+                // than a panic, and degrades to the old text instead of killing a
+                // planner over a message.
+                if containers.iter().any(|c| c.name == cname) {
+                    let first = container_for
+                        .iter()
+                        .find(|(_, c)| c.as_deref() == Some(cname.as_str()))
+                        .map_or_else(|| cname.clone(), |(image, _)| image.clone());
                     return Err(PlanError::ContainerNameClash {
                         name: cname,
-                        first: other.name.clone(),
+                        first,
                         second: name.clone(),
                     });
                 }
@@ -1276,7 +1293,13 @@ mod tests {
             matches!(err, PlanError::ContainerNameClash { .. }),
             "{err:?}"
         );
-        // The two files by name, and something to do about it.
+        // Both files by name, and something to do about it. Naming only one of them
+        // is no help: the reader has to know which other file they collided with to
+        // know what to rename, and `first` was set to the derived container name --
+        // the same string the message already prints twice -- so the message said
+        // "(from \"fedora-43\")" and named one file in a catalog that may hold
+        // dozens.
+        assert!(text.contains("fedora_43.iso"), "{text}");
         assert!(text.contains("fedora-43.iso"), "{text}");
         assert!(text.contains("Rename one of the images"), "{text}");
     }

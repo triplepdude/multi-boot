@@ -150,6 +150,36 @@ pub fn check_menu_generates(
     Ok(())
 }
 
+/// Build the `boot.conf` the shell hooks source and the unlock helper parses.
+///
+/// One function for both callers, and the device-mapper name taken from the menu
+/// generator's own default rather than spelled again. grub.cfg puts
+/// `rd.live.overlay=/dev/mapper/<name>` on the kernel line; boot.conf tells the helper
+/// what to call the container it opens. Two spellings of that one name is a persistence
+/// entry that unlocks the container under one name while the kernel waits for an
+/// overlay under the other: the unlock succeeds, the boot continues, and the overlay is
+/// silently not there -- on someone else's machine, with nothing on screen to say why.
+///
+/// It was spelled three times: a `"oubliette".to_string()` here, another in the
+/// pre-flight, and `MenuOptions`' own default. Nothing compared them.
+fn boot_conf(
+    manifest: &PublicManifest,
+    payload_uuid: &str,
+    persistence_partition: u32,
+) -> Result<String, BootInstallError> {
+    Ok(oubliette_unlock::config::Config {
+        payload_uuid: payload_uuid.to_string(),
+        persistence_partition,
+        vault_slots: manifest.vault_slots,
+        vault_salt: manifest
+            .salt_bytes()
+            .map_err(|e| BootInstallError::Config(e.to_string()))?,
+        kdf: manifest.kdf_params(),
+        mapper: MenuOptions::default().mapper_name,
+    }
+    .render())
+}
+
 /// Resolve the unlock helper and build the archive from it, before anything is written.
 ///
 /// Returns the resolved path so the caller can hand the same one to [`install`] rather
@@ -184,17 +214,7 @@ pub fn check_unlock_helper(
         what: helper.display().to_string(),
         source,
     })?;
-    let boot_conf = oubliette_unlock::config::Config {
-        payload_uuid: PREFLIGHT_UUID.to_string(),
-        persistence_partition,
-        vault_slots: manifest.vault_slots,
-        vault_salt: manifest
-            .salt_bytes()
-            .map_err(|e| BootInstallError::Config(e.to_string()))?,
-        kdf: manifest.kdf_params(),
-        mapper: "oubliette".to_string(),
-    }
-    .render();
+    let boot_conf = boot_conf(manifest, PREFLIGHT_UUID, persistence_partition)?;
     oubliette_boot::initramfs::archive(&helper_bytes, &boot_conf)
         .map_err(|e| BootInstallError::Archive(e.to_string()))?;
     Ok(helper)
@@ -281,17 +301,7 @@ pub fn install<R: Runner>(
     // boot.conf, for the initramfs hooks. The format has one definition, in
     // oubliette_unlock::config, because the helper parses it and the shell hooks source it.
     progress(&format!("installing {BOOT_CONF_PATH}"));
-    let boot_conf = oubliette_unlock::config::Config {
-        payload_uuid: payload_fs_uuid.to_string(),
-        persistence_partition,
-        vault_slots: manifest.vault_slots,
-        vault_salt: manifest
-            .salt_bytes()
-            .map_err(|e| BootInstallError::Config(e.to_string()))?,
-        kdf: manifest.kdf_params(),
-        mapper: "oubliette".to_string(),
-    }
-    .render();
+    let boot_conf = boot_conf(manifest, payload_fs_uuid, persistence_partition)?;
     let conf_file = scratch
         .put("boot.conf", boot_conf.as_bytes())
         .map_err(|source| BootInstallError::Io {
@@ -700,5 +710,33 @@ mod tests {
             "{cfg}"
         );
         assert!(cfg.contains("root=live:CDLABEL=FEDORA"), "{cfg}");
+    }
+
+    #[test]
+    fn the_name_boot_conf_opens_is_the_name_the_menu_waits_for() {
+        // grub.cfg puts `rd.live.overlay=/dev/mapper/<name>` on the kernel line of
+        // every persistence entry, and boot.conf tells the unlock helper what to call
+        // the container it opens. Those have to be the same string, and the name was
+        // written out three times -- twice as a literal in this file, once as
+        // `MenuOptions`' default -- with nothing comparing any pair of them. Renaming
+        // the mapper in the generator left a stick that asks for a passphrase, unlocks
+        // the container, boots, and has no overlay: the unlock reports success, so
+        // there is nothing on screen to point at.
+        //
+        // Read out of the two artifacts rather than compared against a constant, so
+        // what is checked is the agreement itself.
+        let (_, cfg) = run_dry();
+        let conf = boot_conf(&manifest(), "1A2B-3C4D", 3).expect("boot.conf");
+        let opens = conf
+            .lines()
+            .find_map(|l| l.strip_prefix("OUBLIETTE_MAPPER="))
+            .expect("boot.conf names a mapper");
+        let waits_for = cfg
+            .split("rd.live.overlay=/dev/mapper/")
+            .nth(1)
+            .and_then(|rest| rest.split(':').next())
+            .expect("a persistence entry waits for an overlay under a mapper name");
+        assert!(!opens.is_empty(), "{conf}");
+        assert_eq!(opens, waits_for, "boot.conf:\n{conf}\ngrub.cfg:\n{cfg}");
     }
 }

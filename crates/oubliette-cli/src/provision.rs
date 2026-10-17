@@ -511,25 +511,28 @@ pub struct Provisioned {
     pub grub_cfg: String,
 }
 
-/// Which LUKS2 keyslot each passphrase of a decoy-with-duress container occupies.
+/// Which LUKS2 keyslot each passphrase of a container with a second one occupies.
 ///
 /// Pinned rather than discovered. `luksFormat` takes the first free slot of a fresh
 /// header, which is 0, and `luksAddKey` is told explicitly to use 1 -- so the numbers
 /// are the same on every machine and `luksKillSlot` below can be given a number rather
 /// than having to parse `luksDump`.
-const DECOY_KEYSLOT: u32 = 0;
-const DURESS_KEYSLOT: u32 = 1;
+///
+/// Two is also the limit, and the reason `Recipe::validate` allows a container at most
+/// one `duress` or `read-only` entry naming it.
+const OWN_KEYSLOT: u32 = 0;
+const SECOND_KEYSLOT: u32 = 1;
 
 /// The two single-keyslot copies of a container's detached header.
 ///
 /// Named fields rather than a tuple because sealing the wrong one into the wrong vault
-/// slot would give the duress passphrase the decoy's keyslot and vice versa -- and
+/// slot would give the second passphrase the volume's own keyslot and vice versa -- and
 /// nothing would complain until somebody typed a passphrase at a boot prompt.
 struct SplitHeaders {
     /// Carries only the container's own keyslot.
     own: Vec<u8>,
-    /// Carries only the duress keyslot.
-    duress: Vec<u8>,
+    /// Carries only the second passphrase's keyslot.
+    second: Vec<u8>,
 }
 
 /// Split a two-keyslot header into one copy per passphrase.
@@ -544,16 +547,16 @@ struct SplitHeaders {
     clippy::too_many_arguments,
     reason = "splitting a header needs the device, both passphrases and the scratch"
 )]
-fn split_duress_headers<R: Runner>(
+fn split_second_header<R: Runner>(
     sys: &mut Sys<R>,
     spec: &ContainerSpec,
     loop_dev: &Path,
     header_file: &crate::scratch::TransientFile,
     secret: &ContainerSecret,
-    duress: Option<&ContainerSpec>,
+    second: Option<&ContainerSpec>,
     opts: &Options<'_>,
 ) -> Result<Option<SplitHeaders>, ProvisionError> {
-    let Some(d) = duress else {
+    let Some(d) = second else {
         return Ok(None);
     };
     let d_secret = opts
@@ -567,27 +570,30 @@ fn split_duress_headers<R: Runner>(
         .scratch
         .put(&format!("{}.own.hdr", spec.name), &both)
         .map_err(ProvisionError::Scratch)?;
-    let for_duress = opts
+    let for_second = opts
         .scratch
-        .put(&format!("{}.duress.hdr", spec.name), &both)
+        .put(&format!("{}.second.hdr", spec.name), &both)
         .map_err(ProvisionError::Scratch)?;
 
     // Each copy loses the other's keyslot, authorized by the passphrase it keeps.
-    sys.luks_kill_slot(own.path(), loop_dev, &secret.passphrase, DURESS_KEYSLOT)?;
+    sys.luks_kill_slot(own.path(), loop_dev, &secret.passphrase, SECOND_KEYSLOT)?;
     sys.luks_kill_slot(
-        for_duress.path(),
+        for_second.path(),
         loop_dev,
         &d_secret.passphrase,
-        DECOY_KEYSLOT,
+        OWN_KEYSLOT,
     )?;
 
     Ok(Some(SplitHeaders {
         own: own.read().map_err(ProvisionError::Scratch)?,
-        duress: for_duress.read().map_err(ProvisionError::Scratch)?,
+        second: for_second.read().map_err(ProvisionError::Scratch)?,
     }))
 }
 
-/// The detached header a dry run seals, since no cryptsetup ran to make one.
+/// The detached header a dry run works from, since no cryptsetup ran to make one.
+///
+/// Written to the scratch file the real header would occupy, so a dry run splits,
+/// reads and seals it exactly as a real run does its own.
 ///
 /// Shaped like the real thing -- both LUKS2 signatures, at the offsets cryptsetup puts
 /// them at -- so that a dry run exercises sealing against something that would be
@@ -853,14 +859,18 @@ pub fn run<R: Runner>(
     // Build the vault in memory, then write it once.
     let mut vault = oubliette_vault::create_vault(recipe.vault_slots)?;
 
-    // Which container, if any, each duress passphrase opens.
+    // The second passphrase, if any, for each container's volume: a `duress` entry for
+    // a decoy, or a `read-only` entry for any volume. Validation guarantees at most one
+    // per target, since a detached header here carries two keyslots.
     //
-    // A duress entry has no volume of its own, so it is not iterated below; it is dealt
+    // Such an entry has no volume of its own, so it is not iterated below; it is dealt
     // with inside its target's turn, where the bounded loop device is still attached and
     // both passphrases are in scope. See `ContainerSpec::opens` for why it works this
     // way: a duress passphrase that opened a volume of its own opened one nobody had
-    // prepared, and the duress unlock destroyed the decoy that had been.
-    let duress_for: std::collections::BTreeMap<&str, &ContainerSpec> = recipe
+    // prepared, and the duress unlock destroyed the decoy that had been -- and a
+    // read-only passphrase that opened a volume of its own opened an empty container,
+    // read-only, rather than the real volume every document says it opens.
+    let second_for: std::collections::BTreeMap<&str, &ContainerSpec> = recipe
         .containers
         .iter()
         .filter_map(|c| c.opens.as_deref().map(|target| (target, c)))
@@ -902,6 +912,28 @@ pub fn run<R: Runner>(
             opts.keyslot_cost.parallel,
         );
 
+        // A dry run ran no cryptsetup, so nothing created the header file. One of the
+        // right shape is written here, before anything reads it, so that everything
+        // below -- the duress keyslot, the header split, the seal -- takes the same
+        // path on a dry run as on a real one.
+        //
+        // The right *shape*, which this used to get wrong: it was filler of the right
+        // length and nothing else. A header with no LUKS2 signature in it made
+        // `the_finished_vault_never_contains_luks_magic` vacuous -- it searched a vault
+        // built from bytes that never held the magic, so the only way it could fail was
+        // the stream cipher producing those six bytes by accident. The one deniability
+        // property this project actually has was covered by a test that could not fail.
+        //
+        // And it used to be synthesized further down, at the point of sealing, which
+        // left `split_second_header` gated out of every dry run: its two
+        // `luksKillSlot` commands were missing from the list a dry run exists to print,
+        // and the test named after the split had no way to assert the half of it that
+        // the split performs.
+        if format_result.is_ok() && !sys.runner().is_live() {
+            std::fs::write(header_file.path(), dry_run_header())
+                .map_err(ProvisionError::Scratch)?;
+        }
+
         // The filesystem inside the container, while the bounded loop device and the
         // header are both still to hand. Done here rather than left to the user
         // because an unlocked container with no filesystem in it is not persistence:
@@ -925,15 +957,17 @@ pub fn run<R: Runner>(
             Ok(())
         };
 
-        // A duress passphrase for this container, if one is declared, added while the
+        // A second passphrase for this container, if one is declared, added while the
         // bounded loop device is still attached.
         //
         // Both keyslots wrap the same volume key, so both passphrases open this same
-        // volume and read the same data. That is the entire point: what opens under
-        // coercion has to be the plausible content the user put here.
-        let duress = duress_for.get(spec.name.as_str()).copied();
+        // volume and read the same data. That is the entire point in both directions:
+        // what opens under coercion has to be the plausible content the user put here,
+        // and a read-only unlock has to be the real volume rather than an empty
+        // container of its own.
+        let second = second_for.get(spec.name.as_str()).copied();
         let add_key_result = if format_result.is_ok() && furnish_result.is_ok() {
-            match duress {
+            match second {
                 Some(d) => {
                     let d_secret = opts
                         .secrets
@@ -941,8 +975,9 @@ pub fn run<R: Runner>(
                         .find(|s| s.name == d.name)
                         .unwrap_or_else(|| unreachable!("checked above"));
                     (opts.progress)(&format!(
-                        "  adding the '{}' duress passphrase to this container",
-                        d.name
+                        "  adding '{}' to this container as {}",
+                        d.name,
+                        role_name(d.role)
                     ));
                     // cryptsetup takes the existing passphrase on stdin and the new one
                     // only from a file, so the new one goes to the same RAM-backed
@@ -950,7 +985,7 @@ pub fn run<R: Runner>(
                     // unlinked on drop like everything else there.
                     let new_key = opts
                         .scratch
-                        .put(&format!("{}.duresskey", spec.name), &d_secret.passphrase)
+                        .put(&format!("{}.secondkey", spec.name), &d_secret.passphrase)
                         .map_err(ProvisionError::Scratch)?;
                     let r = sys.luks_add_key(
                         header_file.path(),
@@ -983,8 +1018,8 @@ pub fn run<R: Runner>(
         // opposite slot in each copy, each copy reports exactly one keyslot,
         // authenticates only its own passphrase, and dumps a volume key identical to the
         // other's -- so both still open the same decoy data.
-        let split = if duress.is_some() && add_key_result.is_ok() && sys.runner().is_live() {
-            split_duress_headers(sys, spec, &loop_dev, &header_file, secret, duress, opts)
+        let split = if second.is_some() && add_key_result.is_ok() {
+            split_second_header(sys, spec, &loop_dev, &header_file, secret, second, opts)
         } else {
             Ok(None)
         };
@@ -997,28 +1032,14 @@ pub fn run<R: Runner>(
         let split = split?;
         detach?;
 
-        let header = if sys.runner().is_live() {
-            header_file.read().map_err(ProvisionError::Scratch)?
-        } else {
-            // Nothing created the file; synthesize something of the right shape so
-            // that a dry run still exercises sealing and the slot arithmetic.
-            //
-            // The right *shape*, which this used to get wrong: it was filler of the
-            // right length and nothing else. A header with no LUKS2 signature in it
-            // made `the_finished_vault_never_contains_luks_magic` vacuous -- it
-            // searched a vault built from bytes that never held the magic, so the only
-            // way it could fail was the stream cipher producing those six bytes by
-            // accident. The one deniability property this project actually has was
-            // covered by a test that could not fail.
-            dry_run_header()
-        };
+        let header = header_file.read().map_err(ProvisionError::Scratch)?;
 
         let extent = DataExtent::new(planned.extent.offset, planned.extent.length)?;
 
         // This container's own slot. `split` holds the single-keyslot copies when a
-        // duress passphrase was added; without one, the header is sealed as it is.
-        let (own_header, duress_header) = match &split {
-            Some(s) => (s.own.as_slice(), Some(s.duress.as_slice())),
+        // second passphrase was added; without one, the header is sealed as it is.
+        let (own_header, second_header) = match &split {
+            Some(s) => (s.own.as_slice(), Some(s.second.as_slice())),
             None => (header.as_slice(), None),
         };
 
@@ -1032,32 +1053,43 @@ pub fn run<R: Runner>(
             role_name(spec.role)
         ));
 
-        // And the duress passphrase's slot, sealing **this container's** extent. That
+        // And the second passphrase's slot, sealing **this container's** extent. That
         // is the fix: the duress slot used to carry an extent of its own, so the duress
         // passphrase opened a volume nobody had put anything in, while the duress
         // unlock scrubbed every other slot -- including this one, destroying the decoy
-        // the user had prepared.
-        if let Some(d) = duress {
+        // the user had prepared. A `read-only` entry had the same shape of defect with
+        // a different consequence: its own extent, its own empty filesystem, and a
+        // passphrase that opened that rather than the real volume read-only.
+        //
+        // The role is the entry's own, so what the vault records is what the entry
+        // asked for: `Role::Duress`, which `plan_action` answers with a scrub of every
+        // other slot, or `Role::ReadOnly`, which it answers with a read-only mapping and
+        // no scrub.
+        if let Some(d) = second {
             let d_secret = opts
                 .secrets
                 .iter()
                 .find(|s| s.name == d.name)
                 .unwrap_or_else(|| unreachable!("checked above"));
             let d_unlocker = Unlocker::derive(&d_secret.passphrase, keying)?;
-            // In a dry run there is no second header to split out, so the synthesized
-            // one stands in for both; what is being exercised is the slot arithmetic.
-            let header_for_duress = duress_header.unwrap_or(own_header);
+            // `second_header` is set whenever the split ran, which is whenever a second
+            // passphrase was added -- on a dry run too, against the synthesized header.
+            // The fallback is for the shape of the types rather than a case that
+            // happens.
+            let header_for_second = second_header.unwrap_or(own_header);
             oubliette_vault::seal_slot(
                 &mut vault,
                 d.slot,
                 &d_unlocker,
-                Role::Duress,
-                header_for_duress,
+                d.role.into(),
+                header_for_second,
                 extent,
             )?;
             (opts.progress)(&format!(
-                "  sealed into vault slot {} as duress, opening '{}'",
-                d.slot, spec.name
+                "  sealed into vault slot {} as {}, opening '{}'",
+                d.slot,
+                role_name(d.role),
+                spec.name
             ));
         }
     }
@@ -2495,6 +2527,99 @@ mod tests {
         s
     }
 
+    /// A recipe whose read-only passphrase opens the real volume, as the docs describe.
+    fn recipe_with_read_only() -> Recipe {
+        let mut r = recipe();
+        r.containers.push(ContainerSpec {
+            name: "view".into(),
+            bytes: 0,
+            slot: 6,
+            role: RoleSpec::ReadOnly,
+            opens: Some("real".into()),
+        });
+        r
+    }
+
+    fn secrets_with_read_only() -> Vec<ContainerSecret> {
+        let mut s = secrets();
+        s.push(ContainerSecret {
+            name: "view".into(),
+            passphrase: Zeroizing::new(b"view-pass".to_vec()),
+        });
+        s
+    }
+
+    #[test]
+    fn a_read_only_passphrase_opens_the_volume_it_names() {
+        // What four places promise: "`read-only` -- opens the real volume, mapped
+        // read-only -- a machine you do not trust to write". What happened: nothing
+        // gave any container a second read-only passphrase, so a `read-only` entry was
+        // provisioned as an ordinary container of its own -- an extent of its own, a
+        // LUKS2 header of its own, an empty filesystem of its own. The passphrase
+        // opened a volume with nothing in it, read-only, on a stick that had quietly
+        // spent the space. The role byte, the helper's read-only mapping and
+        // `plan_action` were all in place; the provisioner was not.
+        let r = recipe_with_read_only();
+        let scratch = crate::scratch::Scratch::unique_for_test("read-only").expect("scratch");
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
+        let mut noise = |_: &str| {};
+        let mut opts = Options {
+            overwrite_installer: false,
+            device: PathBuf::from("/dev/sdx"),
+            secrets: secrets_with_read_only(),
+            keyslot_cost: KeyslotCost {
+                memory_kib: 32768,
+                iterations: 4,
+                parallel: 1,
+            },
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: false,
+            unlock_helper: Some(helper.path().to_path_buf()),
+        };
+        let mut sys = Sys::new(DryRun::default());
+        let out = run(&mut sys, &r, &mut opts).expect("dry run should succeed");
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
+
+        let real = out.layout.container("real").expect("real").extent;
+        let salt = oubliette_manifest::parse_vault_salt(SALT).expect("salt");
+        let keying = Keying::new(&salt, r.kdf.into()).expect("keying");
+        let opened = |pass: &[u8]| {
+            oubliette_vault::probe(&out.vault, &Unlocker::derive(pass, keying).expect("derive"))
+                .expect("probe")
+        };
+
+        let view = opened(b"view-pass").expect("the read-only passphrase must open a slot");
+        assert_eq!(view.role, Role::ReadOnly, "it must be sealed as read-only");
+        assert_eq!(view.slot, 6, "it must be in the slot the recipe gave it");
+        assert_eq!(
+            (view.extent.offset, view.extent.length),
+            (real.offset, real.length),
+            "the read-only passphrase must open the real volume, not one of its own"
+        );
+
+        // The read-write passphrase still opens the same bytes: one volume, two
+        // passphrases, and only one of them able to write.
+        let rw = opened(b"real-pass").expect("the real passphrase must still open");
+        assert_eq!(rw.role, Role::Normal);
+        assert_eq!(
+            (rw.extent.offset, rw.extent.length),
+            (view.extent.offset, view.extent.length)
+        );
+
+        // And it costs nothing on the stick: the layout knows no container by that
+        // name, because the entry has no volume of its own.
+        assert!(out.layout.container("view").is_none());
+        assert_eq!(
+            out.layout.container("real").map(|c| c.extent.length),
+            recipe().containers.first().map(|c| c.bytes),
+            "a read-only entry must not take space from the volume it opens"
+        );
+    }
+
     #[test]
     fn the_duress_slot_seals_the_decoy_extent_and_not_one_of_its_own() {
         // The property the whole duress feature rests on, and the one it did not have.
@@ -2646,6 +2771,53 @@ mod tests {
                 .any(|l| l.contains("luksAddKey") && l.contains("real.hdr")),
             "{lines:?}"
         );
+
+        // And the other half of this test's name, which it did not assert: each vault
+        // slot gets a copy of the header carrying only its own keyslot. Two
+        // `luksKillSlot` calls, each on its own copy of the decoy's header, each
+        // destroying the other's keyslot -- so an examiner who extracts either copy and
+        // runs `luksDump` on it sees an ordinary single-passphrase volume rather than
+        // evidence that a second passphrase exists.
+        //
+        // This was unassertable until now: `split_second_header` was gated on a live
+        // runner, so a dry run skipped it entirely and these two commands were also
+        // missing from the list a dry run exists to print.
+        let killed: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("luksKillSlot"))
+            .collect();
+        assert_eq!(killed.len(), 2, "{lines:?}");
+        //
+        // Each copy loses the other's slot, by the pinned number. The slot is a bare
+        // positional argument, hence the surrounding context in the match; a missing
+        // copy leaves an empty line, which fails the same assertion with the whole
+        // list in the message.
+        for (copy, lost) in [
+            ("cover.own.hdr", SECOND_KEYSLOT),
+            ("cover.second.hdr", OWN_KEYSLOT),
+        ] {
+            let line = killed
+                .iter()
+                .find(|l| l.contains(copy))
+                .map_or_else(String::new, |l| (*l).clone());
+            assert!(
+                line.contains(&format!(" {lost} --key-file")),
+                "{copy} must lose keyslot {lost}; the luksKillSlot calls were {killed:?}"
+            );
+        }
+        // Each is authorized by the passphrase it keeps -- on stdin, so neither
+        // passphrase is in an argument vector.
+        for l in &killed {
+            assert!(l.contains("--key-file -"), "{l}");
+            assert!(
+                !l.contains("cover-pass"),
+                "the decoy passphrase leaked: {l}"
+            );
+            assert!(
+                !l.contains("panic-pass"),
+                "the duress passphrase leaked: {l}"
+            );
+        }
     }
 
     #[test]

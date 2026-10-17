@@ -145,23 +145,33 @@ pub struct ContainerSpec {
     pub slot: usize,
     /// What the passphrase for this container is for.
     pub role: RoleSpec,
-    /// For a duress entry: the container whose volume this passphrase opens.
+    /// For a `duress` or `read-only` entry: the container whose volume this passphrase
+    /// opens.
     ///
-    /// A duress passphrase is not a volume of its own. It opens the decoy -- that is
-    /// what makes compliance under coercion look like ordinary use, and it is what
-    /// `docs/DURESS.md`, `oubliette_cli::unlock`'s module documentation and the
-    /// installer's own description of the role all say it does.
+    /// Neither of those is a volume of its own. A duress passphrase opens the decoy --
+    /// that is what makes compliance under coercion look like ordinary use -- and a
+    /// read-only passphrase opens the real volume with the mapping read-only, which is
+    /// what `docs/DURESS.md`, the README, `oubliette_cli::unlock`'s module
+    /// documentation and the installer's own description of the roles all say the two
+    /// of them do.
     ///
-    /// It did not. A duress entry used to be an ordinary container with its own extent,
-    /// its own LUKS2 header and its own filesystem, so the duress passphrase opened a
-    /// volume nobody had put anything in -- and the duress unlock, which scrubs every
-    /// slot but the one that opened, destroyed the decoy the user had prepared. The
-    /// coercion visibly failed and the plausible volume was gone.
+    /// They did not. A duress entry used to be an ordinary container with its own
+    /// extent, its own LUKS2 header and its own filesystem, so the duress passphrase
+    /// opened a volume nobody had put anything in -- and the duress unlock, which
+    /// scrubs every slot but the one that opened, destroyed the decoy the user had
+    /// prepared. The coercion visibly failed and the plausible volume was gone.
     ///
-    /// So a duress entry names the container it opens, and has no volume of its own:
-    /// it contributes no bytes to the layout and gets no extent. Provisioning gives the
+    /// A `read-only` entry had the same defect and kept it longer, because this field
+    /// was refused for every role but duress: there was no way to write one that named
+    /// a volume, so every one ever written got an extent, an empty filesystem, and a
+    /// passphrase that opened that rather than the user's data -- read-only, as
+    /// promised, and of nothing.
+    ///
+    /// So such an entry names the container it opens and has no volume of its own: it
+    /// contributes no bytes to the layout and gets no extent. Provisioning gives the
     /// named container's header a second keyslot for this passphrase and seals a copy
-    /// of that header, carrying only this keyslot, into this entry's vault slot.
+    /// of that header, carrying only this keyslot, into this entry's vault slot. A
+    /// container can have at most one, because the header carries two keyslots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opens: Option<String>,
 }
@@ -347,6 +357,27 @@ pub struct PublicManifest {
     pub isos: Vec<IsoEntry>,
 }
 
+impl IsoEntry {
+    /// Render this entry on its own, as a `[[iso]]` table ready to append to a recipe.
+    ///
+    /// For adding an image to a recipe without serializing the whole document.
+    /// `Recipe::to_toml` loses every comment in the file, and the recipe `init` writes
+    /// is mostly comments -- what each role does, what the duress passphrase destroys,
+    /// and the line at the top saying the file must stay off the stick.
+    ///
+    /// The table header is the same `iso` the `Recipe` field is renamed to, so the
+    /// result parses back as part of the same document. Pinned by a test that appends
+    /// one to a recipe and reads the recipe back.
+    pub fn to_toml_table(&self) -> Result<String, ManifestError> {
+        #[derive(Serialize)]
+        struct OneIso<'a> {
+            iso: [&'a IsoEntry; 1],
+        }
+        toml::to_string_pretty(&OneIso { iso: [self] })
+            .map_err(|e| ManifestError::Serialize(e.to_string()))
+    }
+}
+
 /// Why a recipe or manifest was rejected.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ManifestError {
@@ -449,21 +480,35 @@ pub enum ManifestError {
         /// The target's actual role, as the recipe spells it.
         role: &'static str,
     },
-    /// Two duress containers named the same volume.
+    /// Two entries named the same volume as the one they open.
     #[error(
-        "containers '{a}' and '{b}' are both duress entries for '{target}'. Only one \
-         duress passphrase per container is provisioned, so the other would be asked \
-         for, typed, and then never sealed into any vault slot -- a passphrase that \
-         opens nothing and fails visibly under coercion. Give each decoy at most one \
-         duress entry."
+        "containers '{a}' and '{b}' both open '{target}'. A detached LUKS2 header here \
+         carries two keyslots -- the volume's own passphrase and one second passphrase \
+         -- so only one of these is provisioned, and the other would be asked for, \
+         typed, and then never sealed into any vault slot: a passphrase that opens \
+         nothing. Give each volume at most one duress or read-only entry."
     )]
-    TwoDuressForOneTarget {
-        /// The first duress entry.
+    TwoEntriesForOneVolume {
+        /// The first entry.
         a: String,
         /// The second.
         b: String,
         /// The volume they both name.
         target: String,
+    },
+    /// An entry named another entry that has no volume of its own.
+    #[error(
+        "container '{name}' opens '{target}', which is itself a {role} entry for some \
+         other container's volume and so has no volume of its own. Name the container \
+         that has the volume."
+    )]
+    OpensAnEntryWithNoVolume {
+        /// The entry.
+        name: String,
+        /// What it claimed to open.
+        target: String,
+        /// The target's role, as the recipe spells it.
+        role: &'static str,
     },
     /// A top-level key the recipe format does not have.
     #[error(
@@ -479,12 +524,12 @@ pub enum ManifestError {
         /// The closest key that is, when one is close enough to suggest.
         nearest: Option<&'static str>,
     },
-    /// A non-duress container used `opens`.
+    /// A container whose role cannot open another used `opens`.
     #[error(
-        "container '{0}' names a container to open but is not a duress entry; only a \
-         duress passphrase opens another container's volume"
+        "container '{0}' names a container to open, but only a duress or a read-only \
+         entry is a second passphrase for a volume another container owns"
     )]
-    OpensWithoutDuressRole(String),
+    RoleCannotOpenAnother(String),
     /// A duress container did not say what it opens.
     #[error(
         "container '{0}' has the duress role but does not say which container it opens. \
@@ -492,6 +537,15 @@ pub enum ManifestError {
          something nobody prepared, and destroys the decoy when it runs."
     )]
     DuressWithoutTarget(String),
+    /// A read-only container did not say what it opens.
+    #[error(
+        "container '{0}' has the read-only role but does not say which container it \
+         opens. A read-only passphrase is a second passphrase for a volume another \
+         entry owns, mapped read-only -- that is what `docs/DURESS.md`, the README and \
+         the installer all describe it as. One with a volume of its own opens an empty \
+         container nobody prepared, read-only, having spent the space to make it."
+    )]
+    ReadOnlyWithoutTarget(String),
     /// An ISO's SHA-256 was malformed.
     #[error(
         "ISO '{path}' has a malformed sha256: expected 64 lowercase hex characters, \
@@ -755,52 +809,75 @@ impl Recipe {
         }
 
         // And `opens` has to mean what it says, in every direction. The broken
-        // arrangement this field was added to remove -- a duress entry with a volume of
-        // its own -- must not be expressible, or it comes back the first time somebody
-        // writes a recipe by hand. Three of those arrangements were expressible: the
-        // comment claimed otherwise and only checked two of them.
-        let volumes: std::collections::BTreeMap<&str, RoleSpec> = self
+        // arrangement this field was added to remove -- an entry that is meant to be a
+        // second passphrase for someone else's volume, given a volume of its own --
+        // must not be expressible, or it comes back the first time somebody writes a
+        // recipe by hand. Three of those arrangements were expressible: the comment
+        // claimed otherwise and only checked two of them. The `read-only` role was a
+        // fourth, and worse, because it was not expressible the other way round: it had
+        // no way to name a volume at all, so every `read-only` entry ever written got a
+        // volume of its own.
+        //
+        // Every container by name, entries without volumes included: one of those named
+        // as a target has to be refused for what it is rather than reported as unknown.
+        let by_name: std::collections::BTreeMap<&str, &ContainerSpec> = self
             .containers
             .iter()
-            .filter(|c| c.opens.is_none())
-            .map(|c| (c.name.as_str(), c.role))
+            .map(|c| (c.name.as_str(), c))
             .collect();
-        // Which duress entry already claimed each target, so a second one is named
-        // rather than silently dropped at provision time.
+        // Which entry already claimed each target, so a second one is named rather than
+        // silently dropped at provision time.
         let mut claimed: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
         for c in &self.containers {
             match (&c.opens, c.role) {
-                (Some(target), RoleSpec::Duress) => {
+                // The two roles that are a second passphrase for a volume another
+                // container owns: `duress` for the decoy, and `read-only` for any
+                // volume. Both get a keyslot on that container's header and a copy of
+                // it, carrying only their own keyslot, in their own vault slot.
+                (Some(target), RoleSpec::Duress | RoleSpec::ReadOnly) => {
                     if target == &c.name {
                         return Err(ManifestError::OpensItself(c.name.clone()));
                     }
-                    let Some(role) = volumes.get(target.as_str()) else {
+                    let Some(t) = by_name.get(target.as_str()) else {
                         return Err(ManifestError::OpensUnknownContainer {
                             name: c.name.clone(),
                             target: target.clone(),
                         });
                     };
-                    // The target has to be the decoy. Nothing checked this, so a
-                    // hand-written `opens = "work"` validated, planned, and provisioned
-                    // -- putting the duress passphrase on the real volume's LUKS header
-                    // and sealing the real volume's extent into the duress slot. The
-                    // passphrase surrendered under coercion then opened the real volume
-                    // read-write, and the scrub destroyed the decoy's slot and the real
-                    // passphrase's. Every doc and the comment above say this is the one
-                    // thing that cannot happen.
-                    if *role != RoleSpec::Decoy {
+                    // The target has to be something with a volume. An entry that opens
+                    // another entry is a chain with nothing at the end of it.
+                    if t.opens.is_some() {
+                        return Err(ManifestError::OpensAnEntryWithNoVolume {
+                            name: c.name.clone(),
+                            target: target.clone(),
+                            role: t.role.as_str(),
+                        });
+                    }
+                    // And for a duress entry it has to be the decoy. Nothing checked
+                    // this, so a hand-written `opens = "work"` validated, planned, and
+                    // provisioned -- putting the duress passphrase on the real volume's
+                    // LUKS header and sealing the real volume's extent into the duress
+                    // slot. The passphrase surrendered under coercion then opened the
+                    // real volume read-write, and the scrub destroyed the decoy's slot
+                    // and the real passphrase's. Every doc and the comment above say
+                    // this is the one thing that cannot happen.
+                    //
+                    // A read-only entry is the opposite case and may name any volume:
+                    // pointing it at the real one is the documented use for it.
+                    if c.role == RoleSpec::Duress && t.role != RoleSpec::Decoy {
                         return Err(ManifestError::OpensNonDecoy {
                             name: c.name.clone(),
                             target: target.clone(),
-                            role: role.as_str(),
+                            role: t.role.as_str(),
                         });
                     }
-                    // One duress entry per target. `provision::run` collects these into
-                    // a map keyed by the target, so a second entry for the same decoy
-                    // replaced the first: its passphrase was demanded and consumed and
-                    // then sealed into nothing, leaving a passphrase that opens no slot.
+                    // One second passphrase per target. A detached header here carries
+                    // two keyslots, and `provision::run` collects these into a map keyed
+                    // by the target, so a second entry for the same volume replaced the
+                    // first: its passphrase was demanded and consumed and then sealed
+                    // into nothing, leaving a passphrase that opens no slot.
                     if let Some(first) = claimed.insert(target.as_str(), c.name.as_str()) {
-                        return Err(ManifestError::TwoDuressForOneTarget {
+                        return Err(ManifestError::TwoEntriesForOneVolume {
                             a: first.to_string(),
                             b: c.name.clone(),
                             target: target.clone(),
@@ -816,9 +893,12 @@ impl Recipe {
                         });
                     }
                 }
-                (Some(_), _) => return Err(ManifestError::OpensWithoutDuressRole(c.name.clone())),
+                (Some(_), _) => return Err(ManifestError::RoleCannotOpenAnother(c.name.clone())),
                 (None, RoleSpec::Duress) => {
                     return Err(ManifestError::DuressWithoutTarget(c.name.clone()))
+                }
+                (None, RoleSpec::ReadOnly) => {
+                    return Err(ManifestError::ReadOnlyWithoutTarget(c.name.clone()))
                 }
                 (None, _) => {}
             }
@@ -1348,15 +1428,26 @@ mod tests {
             }
         );
 
-        // Any non-decoy, not just the normal one.
-        r.containers[0].role = RoleSpec::ReadOnly;
+        // And a target that has no volume of its own is refused for what it is rather
+        // than reported as unknown. This case used to be written as a duress entry for
+        // a `read-only` *volume*; there is no such thing any more, because a read-only
+        // entry is now a second passphrase for someone else's volume, which is what
+        // every document describing the role already said it was.
+        r.containers.push(ContainerSpec {
+            name: "view".into(),
+            bytes: 0,
+            slot: 3,
+            role: RoleSpec::ReadOnly,
+            opens: Some("real".into()),
+        });
+        r.containers[2].opens = Some("view".into());
         let why = r
             .validate()
-            .expect_err("a duress entry for a read-only volume too");
+            .expect_err("a duress entry for an entry with no volume");
         assert!(
             matches!(
                 why,
-                ManifestError::OpensNonDecoy {
+                ManifestError::OpensAnEntryWithNoVolume {
                     role: "read-only",
                     ..
                 }
@@ -1364,11 +1455,147 @@ mod tests {
             "{why:?}"
         );
 
-        // And the decoy is still allowed, which is the half that makes this usable.
-        r.containers[0].role = RoleSpec::Normal;
+        // And the decoy is still allowed, which is the half that makes this usable --
+        // alongside the read-only entry for the real volume, which is allowed to name
+        // exactly the container a duress entry may not.
         r.containers[2].opens = Some("decoy".into());
         r.validate()
             .expect("pointing at the decoy is the whole point");
+    }
+
+    #[test]
+    fn an_iso_table_appends_to_a_recipe_without_rewriting_it() {
+        // `catalog-add` used to serialize the whole recipe and write it back, which
+        // deleted every comment in it: a starter recipe from `init` carries 23, among
+        // them the line at the top saying the file is private and the paragraph saying
+        // what the duress passphrase destroys. One `catalog-add` left none. So an entry
+        // has to be renderable on its own, and the result has to parse as part of the
+        // document it is appended to.
+        let entry = IsoEntry {
+            path: "fedora.iso".into(),
+            bytes: 2 * GIB,
+            sha256: "d".repeat(64),
+            recipe: BootRecipe::Dracut,
+            volume_id: Some("FEDORA".into()),
+            has_loopback_cfg: false,
+            label: Some("Fedora 42".into()),
+            extra_cmdline: None,
+        };
+        let table = entry.to_toml_table().expect("render");
+        assert!(table.starts_with("[[iso]]"), "{table}");
+
+        let original = three_role_recipe().to_toml().expect("toml");
+        let commented = format!("# a comment the user wrote\n{original}");
+        let appended = format!("{commented}\n{table}");
+        let back = Recipe::from_toml(&appended).expect("the result must parse");
+        assert_eq!(back.isos.len(), three_role_recipe().isos.len() + 1);
+        assert_eq!(
+            back.isos.last().map(|i| i.path.as_str()),
+            Some("fedora.iso")
+        );
+        assert_eq!(
+            back.isos.last(),
+            Some(&entry),
+            "a field was lost or changed"
+        );
+        // And the text above it is untouched, comment and all.
+        assert!(
+            appended.starts_with("# a comment the user wrote\n"),
+            "{appended}"
+        );
+    }
+
+    #[test]
+    fn a_read_only_entry_must_name_the_volume_it_opens() {
+        // Four places say what this role is: "`read-only` -- opens the real volume,
+        // mapped read-only" in DURESS.md, the same in the README, "Your real data,
+        // mounted read-only" in the installer, and "a read-only unlock" in the
+        // provisioner's own progress output. None of it was true. A `read-only` entry
+        // could not name a volume -- `opens` was refused for every role but duress --
+        // so it was an ordinary container: an extent of its own, a LUKS2 header of its
+        // own, an empty filesystem of its own. The passphrase opened that, read-only,
+        // and the space was spent.
+        //
+        // It is now a second passphrase for a volume another entry owns, like a duress
+        // entry, so one that names nothing is refused rather than quietly given a
+        // volume.
+        let mut r = three_role_recipe();
+        r.containers.push(ContainerSpec {
+            name: "view".into(),
+            bytes: 8 * GIB,
+            slot: 3,
+            role: RoleSpec::ReadOnly,
+            opens: None,
+        });
+        assert_eq!(
+            r.validate()
+                .expect_err("a read-only entry with no target must be refused"),
+            ManifestError::ReadOnlyWithoutTarget("view".into())
+        );
+        // Naming the volume is what the documents describe, and it must validate.
+        r.containers[3].bytes = 0;
+        r.containers[3].opens = Some("real".into());
+        r.validate()
+            .expect("a read-only passphrase for the real volume is the documented use");
+        // And it is the one target a duress entry may not have, so the two rules are
+        // genuinely different and not one rule applied twice.
+        r.containers[2].opens = Some("real".into());
+        assert!(
+            matches!(
+                r.validate()
+                    .expect_err("a duress entry for the real volume"),
+                ManifestError::OpensNonDecoy { .. }
+            ),
+            "a duress entry must still be refused where a read-only one is allowed"
+        );
+    }
+
+    #[test]
+    fn a_read_only_entry_asks_the_layout_for_nothing() {
+        // The half that makes it free: an entry with no volume contributes no bytes, so
+        // adding a read-only passphrase to a stick does not shrink the volume it opens.
+        let plain = three_role_recipe();
+        let mut with_view = plain.clone();
+        with_view.containers.push(ContainerSpec {
+            name: "view".into(),
+            bytes: 0,
+            slot: 3,
+            role: RoleSpec::ReadOnly,
+            opens: Some("real".into()),
+        });
+        with_view.validate().expect("valid");
+        assert_eq!(
+            plain.layout_request().containers,
+            with_view.layout_request().containers
+        );
+    }
+
+    #[test]
+    fn one_volume_cannot_carry_two_second_passphrases() {
+        // A detached header here has two keyslots: the volume's own passphrase and one
+        // second passphrase. `provision::run` keys these by target, so a second entry
+        // for the same volume replaced the first -- its passphrase demanded at the
+        // prompt, consumed, and then sealed into nothing.
+        let mut r = three_role_recipe();
+        r.containers.push(ContainerSpec {
+            name: "view".into(),
+            bytes: 0,
+            slot: 3,
+            role: RoleSpec::ReadOnly,
+            opens: Some("decoy".into()),
+        });
+        assert_eq!(
+            r.validate()
+                .expect_err("a decoy cannot have both a duress and a read-only entry"),
+            ManifestError::TwoEntriesForOneVolume {
+                a: "duress".into(),
+                b: "view".into(),
+                target: "decoy".into(),
+            }
+        );
+        // Each on its own volume is fine.
+        r.containers[3].opens = Some("real".into());
+        r.validate().expect("one second passphrase each is fine");
     }
 
     #[test]
@@ -1390,7 +1617,7 @@ mod tests {
         assert_eq!(
             r.validate()
                 .expect_err("two duress entries for one decoy must be refused"),
-            ManifestError::TwoDuressForOneTarget {
+            ManifestError::TwoEntriesForOneVolume {
                 a: "duress".into(),
                 b: "duress2".into(),
                 target: "decoy".into(),

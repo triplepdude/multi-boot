@@ -173,6 +173,9 @@ impl LoopDevice {
             path.exists(),
             "losetup returned {path:?} which does not exist"
         );
+        // Let the attach's own uevents finish before the test touches the device. See
+        // `settle`.
+        settle();
         Self { path, image }
     }
 
@@ -185,9 +188,30 @@ impl LoopDevice {
         // partprobe is the normal route; losetup --partscan on re-attach is the
         // fallback when it is unavailable.
         let _ = Command::new("partprobe").arg(&self.path).status();
-        let _ = Command::new("udevadm").arg("settle").status();
+        settle();
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+}
+
+/// Wait for udev to finish with whatever was just done to a device.
+///
+/// Attaching and detaching a loop device both queue uevents, and a udev worker holds a
+/// shared `flock` on the whole disk for as long as it is processing one. These tests
+/// attach and detach back to back, and `losetup --find` hands back the lowest free
+/// number -- the same node, with the same inode, that the previous test just gave up.
+///
+/// Without draining the queue in between, the next test's claim raced the previous
+/// test's teardown. That is not a guess: in both red CI runs every failure landed
+/// within ten milliseconds of the preceding test's final line, and every test that got
+/// past its claim then ran for minutes and passed. `rescan` was the only thing here
+/// that settled, and it runs mid-test, before the detach.
+///
+/// The provisioner waits such a holder out on its own now, so this is not what makes
+/// the suite correct -- it is what keeps it from spending that wait, and from timing
+/// udev instead of testing provisioning. Best effort, like `partprobe` above: a host
+/// without `udevadm` is one where there is nothing to settle.
+fn settle() {
+    let _ = Command::new("udevadm").arg("settle").status();
 }
 
 impl Drop for LoopDevice {
@@ -196,6 +220,8 @@ impl Drop for LoopDevice {
             .arg("--detach")
             .arg(&self.path)
             .status();
+        // Before the number is recycled by the next test. See `settle`.
+        settle();
         let _ = std::fs::remove_file(&self.image);
     }
 }
@@ -238,6 +264,16 @@ fn recipe(device_bytes: u64) -> Recipe {
             role: RoleSpec::Duress,
             opens: Some("cover".into()),
         },
+        // And the read-only passphrase opens the real volume, which is the whole point
+        // of that one: the same bytes as `work`, mapped read-only, for a machine that
+        // is not trusted to write. Also no volume of its own.
+        ContainerSpec {
+            name: "view".into(),
+            bytes: 0,
+            slot: 1,
+            role: RoleSpec::ReadOnly,
+            opens: Some("work".into()),
+        },
     ];
     r
 }
@@ -247,6 +283,7 @@ fn secrets() -> Vec<provision::ContainerSecret> {
         ("work", "work-passphrase"),
         ("cover", "cover-passphrase"),
         ("panic", "panic-passphrase"),
+        ("view", "view-passphrase"),
     ]
     .into_iter()
     .map(|(n, p)| provision::ContainerSecret {
@@ -327,6 +364,12 @@ fn a_run_refuses_a_device_another_run_already_holds() {
      */
     // Not `skip()`: this refuses before anything is mapped, so device-mapper is not
     // one of its requirements and gating on it only hid the test.
+    //
+    // This case takes about ten seconds, on purpose and not because anything is stuck:
+    // a claim waits that long for a competing holder to let go before reporting the
+    // device busy, because the system's own device manager takes a shared lock on a
+    // disk while it processes an event and refusing instantly blamed this tool for it.
+    // The holder here never lets go, so the wait runs its course. See `CLAIM_WAIT`.
     if skip_without_a_loop_device() {
         return;
     }
@@ -437,6 +480,10 @@ fn provisions_a_stick_and_unlocks_every_role() {
     for (pass, want_role, want_container) in [
         ("work-passphrase", Role::Normal, "work"),
         ("cover-passphrase", Role::Decoy, "cover"),
+        // The role this test's name has always claimed to cover and did not. A
+        // `read-only` entry used to be an ordinary container with an extent of its own,
+        // so this row would have recovered an empty volume rather than `work`.
+        ("view-passphrase", Role::ReadOnly, "work"),
     ] {
         let vault = unlock::read_vault(&persistence_dev, &manifest).expect("read vault");
         let salt = manifest.salt_bytes().expect("salt");
@@ -480,6 +527,68 @@ fn provisions_a_stick_and_unlocks_every_role() {
             !wrong,
             "cryptsetup accepted a wrong passphrase for {want_container}"
         );
+    }
+
+    // The two passphrases for the real volume recover *different* headers, each
+    // carrying only its own keyslot. That is what makes a second passphrase deniable:
+    // an examiner who extracts either copy and runs `luksDump` on it sees a volume with
+    // one passphrase, not evidence that another exists. Checked by having cryptsetup
+    // reject each passphrase against the other's copy, which is the only way to tell
+    // the two copies apart from outside.
+    {
+        let vault = unlock::read_vault(&persistence_dev, &manifest).expect("read vault");
+        let salt = manifest.salt_bytes().expect("salt");
+        let keying = oubliette_vault::Keying::new(&salt, manifest.kdf_params()).expect("keying");
+        let recover = |pass: &str| {
+            let unlocker =
+                oubliette_vault::Unlocker::derive(pass.as_bytes(), keying).expect("derive");
+            oubliette_vault::probe_all(&vault, &unlocker)
+                .expect("probe")
+                .expect("passphrase should open a slot")
+        };
+        let rw = recover("work-passphrase");
+        let ro = recover("view-passphrase");
+        assert_eq!(
+            rw.extent, ro.extent,
+            "the two passphrases must open the same volume"
+        );
+        assert_ne!(
+            rw.header, ro.header,
+            "both slots sealed the same header, so each copy names both passphrases"
+        );
+
+        let mut sys = Sys::new(Live);
+        let bounded = sys
+            .loop_attach(&persistence_dev, rw.extent.offset, rw.extent.length, true)
+            .expect("attach the container");
+        for (whose, header, own, other) in [
+            (
+                "the read-write copy",
+                &rw.header,
+                "work-passphrase",
+                "view-passphrase",
+            ),
+            (
+                "the read-only copy",
+                &ro.header,
+                "view-passphrase",
+                "work-passphrase",
+            ),
+        ] {
+            let file = scratch.put("e2e-split.hdr", header).expect("write header");
+            let takes_own = sys
+                .luks_test_passphrase(file.path(), &bounded, own.as_bytes())
+                .expect("test passphrase");
+            let takes_other = sys
+                .luks_test_passphrase(file.path(), &bounded, other.as_bytes())
+                .expect("test passphrase");
+            assert!(takes_own, "{whose} rejected {own}");
+            assert!(
+                !takes_other,
+                "{whose} also accepts {other}, so it names both"
+            );
+        }
+        sys.loop_detach(&bounded).expect("detach");
     }
 
     // An unrelated passphrase opens nothing.
@@ -709,6 +818,15 @@ fn a_duress_unlock_revokes_the_other_passphrases_on_the_device() {
         .expect("probe")
         .is_none(),
         "the decoy's own passphrase should also be revoked"
+    );
+    assert!(
+        oubliette_vault::probe_all(
+            &after,
+            &oubliette_vault::Unlocker::derive(b"view-passphrase", keying).expect("derive")
+        )
+        .expect("probe")
+        .is_none(),
+        "the read-only passphrase for the real volume should be revoked too"
     );
     // The duress passphrase keeps working, so repeating it looks unremarkable.
     let still = oubliette_vault::probe_all(

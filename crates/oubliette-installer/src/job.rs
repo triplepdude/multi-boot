@@ -662,7 +662,10 @@ fn copy_images(
     images: &[(PathBuf, String)],
     public_manifest: &str,
 ) -> Result<(), String> {
-    let iso_dir = mount.join("isos");
+    // The shared constant, not a third spelling of "isos". The boot menu is generated
+    // against `provision::DEFAULT_ISO_DIR`, so a directory named again here is a stick
+    // that provisions cleanly and asks the kernel for images that are somewhere else.
+    let iso_dir = mount.join(oubliette_cli::payload::ISO_DIR);
     std::fs::create_dir_all(&iso_dir)
         .map_err(|e| format!("could not make {}: {e}", iso_dir.display()))?;
 
@@ -682,6 +685,31 @@ fn copy_images(
             oubliette_manifest::PUBLIC_MANIFEST_NAME
         )
     })?;
+
+    // The list the boot menu's own verification entry reads. The menu this installer
+    // writes offers "Check the N image(s) on this stick"; without this file that entry
+    // has nothing to check against and says so -- on every stick the GUI ever made,
+    // at the one moment a reader wanted an answer. `copy-images` writes it on the
+    // command-line path; this is the same list, from the same generator, so the two
+    // paths produce the same stick.
+    //
+    // Parsed back from the bytes just written rather than from a struct, so what is
+    // hashed into the list is what the stick actually carries: if the manifest on the
+    // payload cannot be read, `status` and the menu would fail later, and failing here
+    // names the reason while the mount is still open.
+    let public = oubliette_manifest::PublicManifest::from_toml(public_manifest).map_err(|e| {
+        format!(
+            "could not read back the {} just written: {e}",
+            oubliette_manifest::PUBLIC_MANIFEST_NAME
+        )
+    })?;
+    let sums = iso_dir.join(oubliette_boot::SHA256SUMS_NAME);
+    std::fs::write(&sums, oubliette_boot::sha256sums(&public))
+        .map_err(|e| format!("could not write {}: {e}", sums.display()))?;
+    job.say(format!(
+        "wrote {} for the boot menu's verification entry",
+        oubliette_boot::SHA256SUMS_NAME
+    ));
     Ok(())
 }
 
@@ -1033,5 +1061,73 @@ mod tests {
             assert!(why.contains("not the disk that was confirmed"), "{why}");
             assert!(why.contains("Nothing was written"), "{why}");
         }
+    }
+
+    /// A public manifest naming some images, the way `provision::run` hands one on.
+    fn public_manifest(names: &[&str]) -> (oubliette_manifest::PublicManifest, String) {
+        let public = oubliette_manifest::PublicManifest {
+            format_version: oubliette_manifest::FORMAT_VERSION,
+            name: "test".into(),
+            layout: oubliette_manifest::LayoutSpec::for_device(32 * 1024 * 1024 * 1024),
+            vault_slots: 8,
+            kdf: oubliette_manifest::KdfSpec::default(),
+            vault_salt: "ab".repeat(oubliette_vault::VAULT_SALT_LEN),
+            isos: names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| oubliette_manifest::IsoEntry {
+                    path: (*name).into(),
+                    bytes: 1024,
+                    sha256: format!("{i:02x}").repeat(32),
+                    recipe: oubliette_manifest::BootRecipe::Casper,
+                    volume_id: None,
+                    has_loopback_cfg: false,
+                    label: None,
+                    extra_cmdline: None,
+                })
+                .collect(),
+        };
+        let toml = public.to_toml().expect("serialize");
+        (public, toml)
+    }
+
+    #[test]
+    fn copying_writes_the_checksum_list_the_boot_menu_checks() {
+        // The boot menu this installer writes offers "Check the N image(s) on this
+        // stick", and that entry reads `sha256sums` next to the images. The
+        // command-line path writes the list in `copy-images`; the GUI path mounted the
+        // payload, copied the images and the manifest, and wrote no list at all -- so
+        // on every stick made by the installer the verification entry had nothing to
+        // check against, and said so at the one moment a reader wanted an answer.
+        let dir = std::env::temp_dir().join("oubliette-copy-images-sums");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let source = dir.join("source.iso");
+        std::fs::write(&source, b"not really an iso").expect("write");
+
+        let (public, toml) = public_manifest(&["alpine.iso", "fedora.iso"]);
+        let images = vec![
+            (source.clone(), "alpine.iso".to_string()),
+            (source.clone(), "fedora.iso".to_string()),
+        ];
+        let job = Job::new();
+        copy_images(&job, &dir, &images, &toml).expect("copy");
+
+        // Named through the same constant the menu generator is given, so the list
+        // cannot end up in a directory the menu does not look in.
+        let iso_dir = dir.join(oubliette_cli::payload::ISO_DIR);
+        let sums = iso_dir.join(oubliette_boot::SHA256SUMS_NAME);
+        let got =
+            std::fs::read_to_string(&sums).unwrap_or_else(|e| panic!("{}: {e}", sums.display()));
+        assert_eq!(got, oubliette_boot::sha256sums(&public), "{got}");
+
+        // And it is not empty, which is the one case GRUB's `hashsum --check` passes
+        // while verifying nothing.
+        assert!(!got.is_empty());
+        for (_, name) in &images {
+            assert!(iso_dir.join(name).exists(), "{name} was not copied");
+            assert!(got.contains(name), "{name} is not in the list: {got}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

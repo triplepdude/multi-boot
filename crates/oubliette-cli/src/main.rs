@@ -454,9 +454,17 @@ fn cmd_catalog_add(
 
     let mut found = found;
     found.entry.extra_cmdline = cmdline_extra;
+    let added = found.entry.clone();
     catalog::add(&mut recipe, found, force)?;
-    let toml = recipe.to_toml()?;
-    std::fs::write(recipe_path, &toml).map_err(|source| CliError::Read {
+    // The file's own text with one table appended, not the whole recipe serialized
+    // again: see `recipe_with_iso_appended` for what that cost. Re-read here rather
+    // than kept from `load_recipe`, so an edit made in between is not reverted.
+    let existing = std::fs::read_to_string(recipe_path).map_err(|source| CliError::Read {
+        path: recipe_path.display().to_string(),
+        source,
+    })?;
+    let updated = recipe_with_iso_appended(&existing, &added)?;
+    replace_file(recipe_path, &updated).map_err(|source| CliError::Write {
         path: recipe_path.display().to_string(),
         source,
     })?;
@@ -827,6 +835,22 @@ bytes = 0
 slot = 7
 role = "duress"
 opens = "cover"
+
+# The fourth role, commented out because it means a fourth passphrase to choose.
+# A read-only passphrase for the volume named by `opens`: the same bytes, mapped
+# read-only, for a machine you do not trust to write. Like the duress entry it is
+# a second passphrase rather than a volume, so it takes no space.
+#
+# The mapping is enforced by the kernel, not by cryptography: both passphrases
+# unwrap the same volume key, so it stops software that would write without being
+# asked, not somebody holding the passphrase who runs cryptsetup themselves.
+#
+# [[container]]
+# name = "view"
+# bytes = 0
+# slot = 5
+# role = "read-only"
+# opens = "work"
 "#,
         gib = gib,
         name = name,
@@ -866,76 +890,246 @@ fn human(bytes: u64) -> String {
     }
 }
 
-fn cmd_plan(recipe_path: &PathBuf, device_bytes: Option<u64>) -> Result<(), CliError> {
-    let recipe = load_recipe(recipe_path, device_bytes)?;
-    let layout = oubliette_layout::plan(&recipe.layout_request())?;
+/// Replace `path`'s contents atomically, without widening its permissions.
+///
+/// `std::fs::write` truncates the file and then writes into it, so an interruption --
+/// a crash, a full filesystem, a lid closed on a laptop -- leaves it truncated or
+/// empty. Both callers here rewrite the private recipe, which is the one document the
+/// user is told to keep: it records which vault slot holds which container and, once
+/// provisioning has minted one, the vault salt the stick cannot be unlocked without.
+/// A half-written recipe can cost the stick.
+///
+/// The temporary file is made in the same directory, so the rename stays on one
+/// filesystem and is therefore atomic: a reader sees the old file or the new one and
+/// never a partial one. It is created with the original's mode rather than the
+/// process umask's, because a recipe someone chmod'ed to 0600 must not come back 0644
+/// for having been rewritten -- which is what a naive temp-and-rename does, and which
+/// `fs::write` avoided by accident, by writing into the existing file. 0600 is the
+/// fallback if the mode cannot be read, since being stricter than the default is the
+/// safe direction for this file.
+///
+/// The directory is flushed afterwards, best effort, so the rename survives a power
+/// cut rather than only a crash.
+fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
 
-    println!("stick: {}", recipe.name);
-    println!("device: {}", human(recipe.layout.device_bytes));
-    println!();
-    println!("partitions");
-    println!(
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "recipe".to_string());
+    // Hidden and suffixed, so a failure that leaves it behind is recognizable and
+    // cannot be mistaken for a recipe.
+    let tmp = dir.join(format!(".{name}.oubliette-new"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600);
+        opts.mode(mode);
+    }
+    let written = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Append one `[[iso]]` table to a recipe's text, keeping everything already in it.
+///
+/// `catalog-add` used to call `Recipe::to_toml()` and write the result over the file.
+/// That serializes the document from the parsed structure, which loses every comment
+/// in it -- and the recipe `init` writes is mostly comments: what each role does, what
+/// the duress passphrase destroys, and the first line, which says the file is private
+/// and must stay off the stick. A starter recipe carries 23 of them and one
+/// `catalog-add` left none, taking the file from 1841 bytes to 705. The salt write in
+/// `cmd_provision` prepends a single line for exactly this reason, and says so; this
+/// is the other half of the same argument, applied to the other writer.
+///
+/// `catalog::add` only ever pushes an entry -- it refuses a duplicate rather than
+/// replacing one -- so appending is the whole of what it does to the document.
+///
+/// The result is parsed back before it goes anywhere near the file. An append that did
+/// not produce a valid recipe must not reach the user's only copy of it.
+fn recipe_with_iso_appended(
+    existing: &str,
+    entry: &oubliette_manifest::IsoEntry,
+) -> Result<String, CliError> {
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&entry.to_toml_table()?);
+
+    let back = Recipe::from_toml(&out)?;
+    if !back.isos.iter().any(|i| i == entry) {
+        return Err(CliError::Manifest(
+            oubliette_manifest::ManifestError::Serialize(format!(
+                "appending {} to the recipe produced a document that does not contain it",
+                entry.path
+            )),
+        ));
+    }
+    Ok(out)
+}
+
+/// The report `plan` prints.
+///
+/// Built as a string rather than printed as it goes, so that what a reader is told can
+/// be asserted. Nothing tested this output, and it was leaving two things out.
+fn plan_report(recipe: &Recipe, layout: &oubliette_layout::Layout) -> Result<String, CliError> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+
+    writeln!(out, "stick: {}", recipe.name).ok();
+    writeln!(out, "device: {}", human(recipe.layout.device_bytes)).ok();
+    out.push('\n');
+    writeln!(out, "partitions").ok();
+    writeln!(
+        out,
         "  {:<4} {:<13} {:<12} {:<12} filesystem",
         "#", "name", "start", "size"
-    );
+    )
+    .ok();
     for p in &layout.partitions {
-        println!(
-            "  {:<4} {:<13} {:<12} {:<12} {:?}",
+        // `as_str`, not `{:?}`: this column said "Fat32" and "ExFat", which are Rust
+        // type names and not what either filesystem is called.
+        writeln!(
+            out,
+            "  {:<4} {:<13} {:<12} {:<12} {}",
             p.number,
             p.name,
             human(p.start),
             human(p.bytes),
-            p.filesystem
-        );
+            p.filesystem.as_str()
+        )
+        .ok();
     }
 
-    println!();
-    println!(
+    out.push('\n');
+    writeln!(
+        out,
         "vault: {} slots, {} at the front of the persistence partition",
         layout.vault_slots,
         human(layout.vault_bytes)
-    );
-    if layout.containers.is_empty() {
-        println!("  (no containers declared)");
+    )
+    .ok();
+    if recipe.containers.is_empty() {
+        writeln!(out, "  (no containers declared)").ok();
     } else {
-        println!(
+        writeln!(
+            out,
             "  {:<13} {:<12} {:<12} {:<12} role",
             "container", "slot", "offset", "size"
-        );
+        )
+        .ok();
         for c in &layout.containers {
             let spec = recipe
                 .containers
                 .iter()
                 .find(|s| s.name == c.name)
                 .ok_or(oubliette_layout::LayoutError::EmptyContainerName)?;
-            println!(
-                "  {:<13} {:<12} {:<12} {:<12} {:?}",
+            writeln!(
+                out,
+                "  {:<13} {:<12} {:<12} {:<12} {}",
                 c.name,
                 spec.slot,
                 human(c.extent.offset),
                 human(c.extent.length),
-                spec.role
-            );
+                // `as_str`, not `{:?}`: the recipe spells these `read-only`, not
+                // `ReadOnly`, and this table is read next to the recipe that wrote it.
+                spec.role.as_str()
+            )
+            .ok();
+        }
+        // The entries with no volume of their own: a `duress` or `read-only` passphrase
+        // for a volume above. They are not in `layout.containers` -- correctly, they ask
+        // the layout for nothing -- and so appeared nowhere in this report, which is the
+        // one place a reader checks a recipe before committing to it. A duress entry
+        // they had just added showed up neither as a row nor as a passphrase they would
+        // be asked for, and a recipe whose duress entry had been silently dropped
+        // produced an identical report.
+        for spec in recipe.containers.iter().filter(|c| c.opens.is_some()) {
+            let opens = spec.opens.as_deref().unwrap_or_default();
+            writeln!(
+                out,
+                "  {:<13} {:<12} {:<12} {:<12} {}, opens '{}'",
+                spec.name,
+                spec.slot,
+                "--",
+                "no volume",
+                spec.role.as_str(),
+                opens
+            )
+            .ok();
         }
     }
-    println!(
+    writeln!(
+        out,
         "  slack: {} (filled with random bytes, not usable space)",
         human(layout.persistence_slack)
-    );
+    )
+    .ok();
 
-    println!();
-    println!(
+    // What the next command will ask for. One passphrase per entry, including the ones
+    // with no volume, in recipe order -- which is what `provision` prompts for and what
+    // `--passphrase-file` has to contain, line for line.
+    if !recipe.containers.is_empty() {
+        out.push('\n');
+        let n = recipe.containers.len();
+        writeln!(
+            out,
+            "provisioning will ask for {n} passphrase{}, one per entry above, in that \
+             order.",
+            if n == 1 { "" } else { "s" }
+        )
+        .ok();
+    }
+
+    out.push('\n');
+    writeln!(
+        out,
         "provisioning will overwrite {} with random bytes.",
         human(layout.random_fill_bytes())
-    );
+    )
+    .ok();
     for (label, rate) in [
         ("USB 2 (~30 MB/s)", 30_000_000u64),
         ("USB 3 (~300 MB/s)", 300_000_000),
     ] {
         if let Some(secs) = layout.fill_estimate(rate) {
-            println!("  {label}: about {} min", secs.div_ceil(60));
+            writeln!(out, "  {label}: about {} min", secs.div_ceil(60)).ok();
         }
     }
+    Ok(out)
+}
+
+fn cmd_plan(recipe_path: &PathBuf, device_bytes: Option<u64>) -> Result<(), CliError> {
+    let recipe = load_recipe(recipe_path, device_bytes)?;
+    let layout = oubliette_layout::plan(&recipe.layout_request())?;
+    print!("{}", plan_report(&recipe, &layout)?);
     Ok(())
 }
 
@@ -1005,7 +1199,7 @@ fn cmd_provision(
         // provision because a recipe file is read-only would be worse than saying so.
         match std::fs::read_to_string(recipe_path)
             .and_then(|existing| {
-                std::fs::write(recipe_path, format!("vault_salt = \"{hex}\"\n{existing}"))
+                replace_file(recipe_path, &format!("vault_salt = \"{hex}\"\n{existing}"))
             })
             .map_err(|source| CliError::Write {
                 path: recipe_path.display().to_string(),
@@ -1061,7 +1255,13 @@ fn cmd_provision(
         for c in &recipe.containers {
             let p: Zeroizing<Vec<u8>> = passphrase::read_confirmed(
                 &source,
-                &format!("Passphrase for container '{}' ({:?}): ", c.name, c.role),
+                // `as_str`, not `{:?}`: the prompt said "(ReadOnly)" for a role the
+                // recipe spells `read-only`, which is the spelling the reader typed.
+                &format!(
+                    "Passphrase for container '{}' ({}): ",
+                    c.name,
+                    c.role.as_str()
+                ),
             )?;
             secrets.push(provision::ContainerSecret {
                 name: c.name.clone(),
@@ -1412,6 +1612,222 @@ mod tests {
         assert_eq!(human(64 * 1024 * 1024 * 1024), "64.0 GiB");
     }
 
+    /// A directory of this test's own, removed on the way out.
+    fn test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oubliette-{label}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn an_iso() -> oubliette_manifest::IsoEntry {
+        oubliette_manifest::IsoEntry {
+            path: "fedora.iso".into(),
+            bytes: 2 * 1024 * 1024 * 1024,
+            sha256: "d".repeat(64),
+            recipe: oubliette_manifest::BootRecipe::Dracut,
+            volume_id: Some("FEDORA".into()),
+            has_loopback_cfg: false,
+            label: Some("Fedora 42".into()),
+            extra_cmdline: None,
+        }
+    }
+
+    #[test]
+    fn the_plan_names_every_entry_the_recipe_declares() {
+        // Nothing tested this report, and it left two things out.
+        //
+        // It listed `layout.containers`, which is every entry with a volume of its own.
+        // A `duress` or `read-only` entry has none -- that is the point of them, and why
+        // they take no space -- so neither appeared anywhere in the one report a reader
+        // consults before committing to a recipe. Someone who had just added a duress
+        // passphrase saw no sign of it, and a recipe whose duress entry had been
+        // silently dropped produced an identical report. `provision` then asked for a
+        // passphrase for an entry the preview never mentioned.
+        let mut recipe = Recipe::new("preview", 64 * 1024 * 1024 * 1024);
+        recipe.vault_slots = 8;
+        recipe.containers = vec![
+            oubliette_manifest::ContainerSpec {
+                name: "work".into(),
+                bytes: 8 * 1024 * 1024 * 1024,
+                slot: 3,
+                role: oubliette_manifest::RoleSpec::Normal,
+                opens: None,
+            },
+            oubliette_manifest::ContainerSpec {
+                name: "cover".into(),
+                bytes: 2 * 1024 * 1024 * 1024,
+                slot: 0,
+                role: oubliette_manifest::RoleSpec::Decoy,
+                opens: None,
+            },
+            oubliette_manifest::ContainerSpec {
+                name: "panic".into(),
+                bytes: 0,
+                slot: 7,
+                role: oubliette_manifest::RoleSpec::Duress,
+                opens: Some("cover".into()),
+            },
+            oubliette_manifest::ContainerSpec {
+                name: "view".into(),
+                bytes: 0,
+                slot: 5,
+                role: oubliette_manifest::RoleSpec::ReadOnly,
+                opens: Some("work".into()),
+            },
+        ];
+        recipe
+            .validate()
+            .expect("the fixture must be a valid recipe");
+        let layout = oubliette_layout::plan(&recipe.layout_request()).expect("layout");
+        let report = plan_report(&recipe, &layout).expect("report");
+
+        // Every declared entry is named, with its slot.
+        for (name, slot) in [("work", "3"), ("cover", "0"), ("panic", "7"), ("view", "5")] {
+            let line = report
+                .lines()
+                .find(|l| l.split_whitespace().next() == Some(name))
+                .unwrap_or_default();
+            assert!(!line.is_empty(), "{name} is missing from:\n{report}");
+            assert_eq!(
+                line.split_whitespace().nth(1),
+                Some(slot),
+                "{name} is in the wrong slot: {line}"
+            );
+        }
+        // And the two with no volume say what they open, so a reader can see the
+        // passphrase is wired to the volume they meant.
+        assert!(report.contains("duress, opens 'cover'"), "{report}");
+        assert!(report.contains("read-only, opens 'work'"), "{report}");
+
+        // One passphrase per entry, which is what `provision` prompts for and what
+        // `--passphrase-file` must contain line for line.
+        assert!(
+            report.contains("will ask for 4 passphrases, one per entry above"),
+            "{report}"
+        );
+
+        // In the recipe's vocabulary, not Rust's. These columns printed `{:?}`.
+        for leaked in ["ReadOnly", "Fat32", "ExFat", "Normal", "Decoy", "Duress"] {
+            assert!(
+                !report.contains(leaked),
+                "{leaked} is a Rust name, not something a recipe or a filesystem is \
+                 called:\n{report}"
+            );
+        }
+        assert!(
+            report.contains("FAT32") && report.contains("exFAT"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn adding_an_image_keeps_the_recipe_the_user_was_given() {
+        // `catalog-add` called `Recipe::to_toml()` and wrote the result over the file,
+        // which serializes from the parsed structure and therefore loses every comment
+        // in it. Measured on a real run: a starter recipe from `init` went from 1841
+        // bytes and 23 comments to 705 bytes and none -- including the first line,
+        // which says the file is private and must stay off the stick, and the paragraph
+        // saying what the duress passphrase destroys. That is the one document a user is
+        // told to keep.
+        //
+        // The salt write in `cmd_provision` already had a test for this exact property
+        // and prepends one line to avoid it. The other writer of the same file did not.
+        let original = starter_recipe(64 * 1024 * 1024 * 1024, "keepme");
+        let comments = original.lines().filter(|l| l.starts_with('#')).count();
+        assert!(comments > 10, "the starter recipe is mostly comments");
+
+        let entry = an_iso();
+        let updated = recipe_with_iso_appended(&original, &entry).expect("append");
+        assert_eq!(
+            updated.lines().filter(|l| l.starts_with('#')).count(),
+            comments,
+            "adding an image must not strip the recipe's comments"
+        );
+        assert!(
+            updated.starts_with(original.trim_end()),
+            "the text above the new entry must be untouched:\n{updated}"
+        );
+        let back = Recipe::from_toml(&updated).expect("the result must parse");
+        assert_eq!(back.isos, vec![entry.clone()]);
+
+        // And a second image appends rather than replacing the first.
+        let mut second = an_iso();
+        second.path = "alpine.iso".into();
+        second.sha256 = "e".repeat(64);
+        let twice = recipe_with_iso_appended(&updated, &second).expect("append again");
+        let back = Recipe::from_toml(&twice).expect("parse");
+        assert_eq!(back.isos, vec![entry, second]);
+        assert_eq!(
+            twice.lines().filter(|l| l.starts_with('#')).count(),
+            comments
+        );
+    }
+
+    #[test]
+    fn rewriting_a_recipe_keeps_its_permissions_and_leaves_nothing_behind() {
+        // A recipe is private, and someone who chmod'ed theirs to 0600 must not have it
+        // come back 0644 because a tool rewrote it. `fs::write` kept the mode by
+        // accident, by writing into the existing file; a temp-and-rename has to be told
+        // to, and the rename is what makes the write atomic -- `fs::write` truncates
+        // first, so an interrupted one leaves the recipe empty.
+        let dir = test_dir("replace-file");
+        let path = dir.join("recipe.toml");
+        std::fs::write(&path, "format_version = 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        replace_file(&path, "format_version = 1\nname = \"after\"\n").expect("replace");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "format_version = 1\nname = \"after\"\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the rewrite widened the recipe's permissions");
+        }
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "recipe.toml")
+            .collect();
+        assert!(
+            left.is_empty(),
+            "a temporary file was left behind: {left:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_rewrite_that_cannot_finish_leaves_no_temporary_file() {
+        // The rename is the last step and can fail -- a path that is a directory, a
+        // filesystem gone read-only. What must not happen is a half-written file left
+        // next to the recipe looking like one.
+        let dir = test_dir("replace-fail");
+        let target = dir.join("not-a-file");
+        std::fs::create_dir(&target).unwrap();
+
+        replace_file(&target, "x").expect_err("renaming onto a directory must fail");
+        assert!(target.is_dir(), "the target was replaced anyway");
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "not-a-file")
+            .collect();
+        assert!(
+            left.is_empty(),
+            "a temporary file was left behind: {left:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn provision_saves_the_salt_it_mints_so_boot_install_can_use_it() {
         // The sequence a user actually runs, and the one `tests/qemu_boot.sh` runs:
@@ -1578,6 +1994,50 @@ mod tests {
                 .find(|c| c.name == target)
                 .expect("it must open a container that exists");
             assert_eq!(decoy.role, oubliette_manifest::RoleSpec::Decoy);
+
+            // And the read-only entry it offers commented out has to work when someone
+            // uncomments it, which is the only way anyone will use it. Its slot has to
+            // be free, its target has to exist, and the whole thing has to validate --
+            // a commented-out example nobody checks is a trap with a delay on it.
+            // Uncommented the way a person would: from the commented `[[container]]`
+            // header to the end of the file, leaving the prose above it alone.
+            let mut uncommented = String::new();
+            let mut inside = false;
+            for line in toml.lines() {
+                if line.starts_with("# [[container]]") {
+                    inside = true;
+                }
+                if inside {
+                    uncommented.push_str(line.strip_prefix("# ").unwrap_or(line));
+                } else {
+                    uncommented.push_str(line);
+                }
+                uncommented.push('\n');
+            }
+            let r = Recipe::from_toml(&uncommented).unwrap_or_else(|e| {
+                panic!(
+                    "the starter recipe for {gib} GiB does not validate once its \
+                        read-only entry is uncommented: {e}"
+                )
+            });
+            let ro = r
+                .containers
+                .iter()
+                .find(|c| c.role == oubliette_manifest::RoleSpec::ReadOnly)
+                .expect("uncommenting must produce a read-only entry");
+            assert_eq!(ro.bytes, 0, "a read-only entry has no volume of its own");
+            let target = ro.opens.as_deref().expect("it must say what it opens");
+            let volume = r
+                .containers
+                .iter()
+                .find(|c| c.name == target)
+                .expect("it must open a container that exists");
+            assert!(
+                volume.opens.is_none(),
+                "it must open a container with a volume"
+            );
+            oubliette_layout::plan(&r.layout_request())
+                .unwrap_or_else(|e| panic!("and the result must still plan: {e}"));
         }
     }
 

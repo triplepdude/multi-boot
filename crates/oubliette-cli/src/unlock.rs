@@ -486,21 +486,109 @@ mod tests {
         assert_eq!(a.scrub, vec![0, 2, 3]);
     }
 
+    /// A vault on disk with one `Normal` and one `Duress` slot, and the manifest that
+    /// describes it, so `unlock` can be called for real against a file.
+    ///
+    /// Argon2 at 32 KiB and one pass: enough to be the real derivation, cheap enough to
+    /// run twice in a unit test.
+    fn a_stick_with_a_real_vault(dir: &Path) -> (PathBuf, PublicManifest) {
+        let kdf = oubliette_vault::KdfParams {
+            m_cost_kib: 32,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let salt = oubliette_vault::generate_vault_salt();
+        let keying = Keying::new(&salt, kdf).expect("keying");
+        let u = |p: &[u8]| Unlocker::derive(p, keying).expect("derive");
+        let mut vault = oubliette_vault::create_vault(2).expect("vault");
+        let header = vec![0x11u8; 4096];
+        let extent = DataExtent::new(16 * 1024 * 1024, 1024).expect("extent");
+        oubliette_vault::seal_slot(&mut vault, 0, &u(b"real"), Role::Normal, &header, extent)
+            .expect("seal real");
+        oubliette_vault::seal_slot(&mut vault, 1, &u(b"duress"), Role::Duress, &header, extent)
+            .expect("seal duress");
+
+        let device = dir.join("persistence.img");
+        std::fs::write(&device, &vault).expect("write the vault");
+        let manifest = PublicManifest {
+            format_version: 1,
+            name: "t".into(),
+            layout: oubliette_manifest::LayoutSpec::for_device(64 * 1024 * 1024 * 1024),
+            vault_slots: 2,
+            kdf: oubliette_manifest::KdfSpec {
+                m_cost_kib: kdf.m_cost_kib,
+                t_cost: kdf.t_cost,
+                p_cost: kdf.p_cost,
+            },
+            vault_salt: salt.iter().map(|b| format!("{b:02x}")).collect(),
+            isos: vec![],
+        };
+        (device, manifest)
+    }
+
     #[test]
     fn a_normal_unlock_records_no_scrub_outcome() {
-        // scrub_durable must stay None when nothing was scrubbed, so that "a scrub was
-        // attempted" is distinguishable from "it failed" to a caller, while the CLI
-        // prints neither.
-        let o = Outcome {
-            slot: 1,
-            role: Role::Normal,
-            mapper: None,
-            read_only: false,
-            scrubbed: vec![],
-            scrub_durable: None,
+        // `scrub_durable` must stay None when nothing was scrubbed, so a caller can
+        // tell "a scrub was attempted and failed" from "there was nothing to scrub"
+        // while the CLI prints neither.
+        //
+        // This test used to build an `Outcome` literal with `scrubbed: vec![]` and
+        // `scrub_durable: None` and then assert that those two fields held what the
+        // test itself had just written into them. It never called `unlock` or even
+        // `plan_action`, so every line of the code it names could have been deleted
+        // with the test still green. It now runs the real thing: a real Argon2
+        // derivation against a real sealed vault in a file, through `unlock` itself.
+        let scratch = crate::scratch::Scratch::unique_for_test("unlock-normal").expect("scratch");
+        let (device, manifest) = a_stick_with_a_real_vault(scratch.dir());
+
+        let mut log = Vec::new();
+        let mut progress = |s: &str| log.push(s.to_string());
+        let mut opts = Options {
+            mapper_name: "oubliette-test".into(),
+            force_read_only: false,
+            scratch: &scratch,
+            progress: &mut progress,
         };
-        assert!(o.scrubbed.is_empty());
+        let mut sys = Sys::new(oubliette_sys::DryRun::default());
+        let o = unlock(
+            &mut sys,
+            &manifest,
+            &Zeroizing::new(b"real".to_vec()),
+            &device,
+            &mut opts,
+        )
+        .expect("the real passphrase should open its slot");
+
+        assert_eq!(o.slot, 0);
+        assert_eq!(o.role, Role::Normal);
+        assert!(!o.read_only);
+        assert!(o.scrubbed.is_empty(), "{:?}", o.scrubbed);
         assert_eq!(o.scrub_durable, None);
+
+        // And the distinction is a real one: the duress passphrase on the same vault
+        // fills both fields. Without this, a `scrub_durable` hard-wired to None would
+        // satisfy everything above.
+        let mut progress = |s: &str| log.push(s.to_string());
+        let mut opts = Options {
+            mapper_name: "oubliette-test".into(),
+            force_read_only: false,
+            scratch: &scratch,
+            progress: &mut progress,
+        };
+        let d = unlock(
+            &mut sys,
+            &manifest,
+            &Zeroizing::new(b"duress".to_vec()),
+            &device,
+            &mut opts,
+        )
+        .expect("the duress passphrase should open its slot");
+        assert_eq!(d.slot, 1);
+        assert_eq!(d.role, Role::Duress);
+        assert_eq!(d.scrubbed, vec![0]);
+        assert_eq!(d.scrub_durable, Some(false), "a dry run writes nothing");
+
+        std::fs::remove_dir_all(scratch.dir()).ok();
     }
 
     #[test]

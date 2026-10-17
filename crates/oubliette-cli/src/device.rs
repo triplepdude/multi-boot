@@ -7,6 +7,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Something went wrong touching the device.
 #[derive(Debug, thiserror::Error)]
@@ -19,17 +20,21 @@ pub enum DeviceError {
         /// Underlying error.
         source: std::io::Error,
     },
-    /// Another run of this tool is already working on the device.
+    /// Something else holds a lock on the device and did not let go.
     #[error(
-        "another oubliette run already has {path} open. Two runs writing one disk \
-         interleave their partition tables and filesystems, so this one stops before \
-         writing anything.\n  \
-         If no other run is going, one may have been left behind: check with \
+        "{path} is locked by another process, which still had it after {waited:.0}s. \
+         Usually that is another oubliette run: two runs writing one disk interleave \
+         their partition tables and filesystems, so this one stops before writing \
+         anything.\n  \
+         A disk tool or the system's own device manager can hold it for a moment, and \
+         that much is waited out. This lasted longer. Find the holder with \
          `fuser -v {path}` or `lsof {path}`."
     )]
     Busy {
-        /// The device another run holds.
+        /// The device that is locked.
         path: String,
+        /// How many seconds were spent waiting for it.
+        waited: f32,
     },
     /// A read or write failed.
     #[error("{op} at offset {offset} on {path}: {source}")]
@@ -65,9 +70,6 @@ pub enum DeviceError {
     },
 }
 
-/// Size in bytes of a block device or regular file.
-///
-/// `std::fs::metadata().len()` reports 0 for block devices, so seek to the end
 /// An exclusive claim on a device, held for as long as the value lives.
 ///
 /// Nothing in this workspace took a lock of any kind before: no `flock`, no `O_EXCL`,
@@ -90,6 +92,18 @@ pub enum DeviceError {
 /// where `flock` is granted while `O_EXCL` is refused. An exclusive open would lock out
 /// our own tooling.
 ///
+/// That it does not conflict with those children is a fact about which children they
+/// are, and it is worth writing down because it is not a general property. util-linux's
+/// *writers* -- `sfdisk`, `wipefs`, `mkswap`, `fdisk` -- take their own exclusive
+/// `flock` on the whole disk to cooperate with udev, and a child's lock conflicts with
+/// its parent's just as a stranger's would, because they are separate open file
+/// descriptions. None of them is used here: the partition table is `sgdisk`'s (gdisk),
+/// the filesystems are dosfstools', exfatprogs' and e2fsprogs', and the one util-linux
+/// tool in the pipeline is `blkid`, which is a reader and has no `--lock` option at
+/// all. The end-to-end suite provisions a real device with this claim held, so the
+/// combination is exercised rather than assumed. Reaching for `sfdisk` or `wipefs`
+/// later would stall provisioning on its own lock, and this is where to find out why.
+///
 /// The lock lives with the file descriptor, so it is released by this value being
 /// dropped and also by the process ending however it ends. A killed run leaves nothing
 /// behind to clean up, which a lock file would not have managed.
@@ -99,12 +113,79 @@ pub struct DeviceClaim {
     _file: File,
 }
 
+/// How long [`claim`] waits for a competing lock holder before giving up.
+///
+/// Not zero, which is what it was, because this tool is not the only thing that locks a
+/// block device. On any systemd machine `systemd-udevd` takes a **shared** `flock` on a
+/// whole disk while it processes a uevent -- and attaching a loop device, or merely
+/// closing a descriptor that was opened for writing, emits one. A shared lock is enough
+/// to refuse our exclusive one, so a claim taken in that window failed instantly and
+/// reported that another run of this tool held the disk, which was not true and which
+/// named the wrong thing to go looking for.
+///
+/// It is not hypothetical: it is why the end-to-end suite failed on CI and passed in a
+/// container with no udev running. Reproduced directly, with no udev involved, by having
+/// another process hold a shared lock on a loop device: `flock(LOCK_EX|LOCK_NB)` is
+/// refused with `EWOULDBLOCK` for exactly as long as the shared holder keeps it, and is
+/// granted the moment it lets go.
+///
+/// Ten seconds, which is the whole of the trade-off: long enough to outlast a uevent
+/// being processed on a loaded machine by a wide margin, and the price of being wrong
+/// in the other direction is that somebody with two runs genuinely going waits ten
+/// seconds to be told so. Waiting forever would be the other defensible answer and is
+/// worse here -- a provision run that hangs with nothing on screen is indistinguishable
+/// from a wedged one.
+///
+/// The lock is worth holding for the whole run for a second reason, found on the way
+/// in: while we hold it exclusively, udev cannot take its shared lock either, so it
+/// will not probe a disk in the middle of our rewriting its partition table. That is
+/// what the locking protocol is for, and this side of it comes free.
+///
+/// # What a bounded wait does not fix
+///
+/// `flock` does not queue fairly: *overlapping* shared holders can starve an exclusive
+/// acquirer indefinitely, because there is never a moment when the lock is free for it
+/// to take. Measured: three staggered 120 ms `LOCK_SH` holders on one loop device
+/// starved both a 50 ms poll like this one and a plain blocking `flock(LOCK_EX)` for a
+/// full ten seconds. udev fans a synthesized change out to the whole disk *and* every
+/// partition of it, and locks the parent disk even for partition events, so the widest
+/// overlap is right after a multi-partition table is written -- which is to say, on the
+/// second provisioning run against a stick the first one just finished.
+///
+/// Waiting is still the right answer for the case that actually happens, a single event
+/// being processed, and this is why the message it eventually fails with names a
+/// process rather than accusing another run of this tool. If starvation is ever
+/// observed rather than reasoned about, the two moves that address it are settling the
+/// udev queue before asking for the lock (`udevadm settle`, with its own short timeout,
+/// since it waits two minutes by default) and reading `/proc/locks` to name the holder
+/// in the error. Neither is here because neither has been needed; this is the note that
+/// saves the next person the measurement.
+const CLAIM_WAIT: Duration = Duration::from_secs(10);
+
+/// How often the wait retries. Short enough that the common case -- a uevent being
+/// processed -- costs milliseconds rather than a visible pause.
+const CLAIM_POLL: Duration = Duration::from_millis(50);
+
 /// Claim `path` exclusively against other runs of this tool.
 ///
 /// Opened read-write rather than read-only although the lock itself needs neither:
 /// provisioning is going to need write access, and finding out here is better than
 /// finding out after the partition table has been rewritten.
+///
+/// Waits a few seconds for a competing holder to let go before reporting the device
+/// busy: on any systemd machine the system's own device manager takes a shared lock on
+/// a disk while it processes an event, and a shared lock is enough to refuse this one.
+/// See `CLAIM_WAIT`, which is where that is written up.
 pub fn claim(path: &Path) -> Result<DeviceClaim, DeviceError> {
+    claim_within(path, CLAIM_WAIT)
+}
+
+/// [`claim`], with the waiting window as an argument.
+///
+/// Separate only so the tests can use a window measured in milliseconds: a test that
+/// proves the refusal still happens should not spend [`CLAIM_WAIT`] proving it.
+/// Everything else goes through `claim`.
+fn claim_within(path: &Path, wait: Duration) -> Result<DeviceClaim, DeviceError> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -113,19 +194,34 @@ pub fn claim(path: &Path) -> Result<DeviceClaim, DeviceError> {
             path: path.display().to_string(),
             source,
         })?;
-    match file.try_lock() {
-        Ok(()) => Ok(DeviceClaim { _file: file }),
-        Err(std::fs::TryLockError::WouldBlock) => Err(DeviceError::Busy {
-            path: path.display().to_string(),
-        }),
-        Err(std::fs::TryLockError::Error(source)) => Err(DeviceError::Open {
-            path: path.display().to_string(),
-            source,
-        }),
+    // Retried on the same descriptor, so what is being waited for is the other holder
+    // letting go and nothing about this process changes in between.
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(DeviceClaim { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(source)) => {
+                return Err(DeviceError::Open {
+                    path: path.display().to_string(),
+                    source,
+                })
+            }
+        }
+        if start.elapsed() >= wait {
+            return Err(DeviceError::Busy {
+                path: path.display().to_string(),
+                waited: wait.as_secs_f32(),
+            });
+        }
+        std::thread::sleep(CLAIM_POLL);
     }
 }
 
-/// instead, which works for both.
+/// Size in bytes of a block device or regular file.
+///
+/// `std::fs::metadata().len()` reports 0 for block devices, so seek to the end instead,
+/// which works for both.
 pub fn size_of(path: &Path) -> Result<u64, DeviceError> {
     let mut f = File::open(path).map_err(|source| DeviceError::Open {
         path: path.display().to_string(),
@@ -354,7 +450,13 @@ mod tests {
         std::fs::write(&target, vec![0u8; 4096]).unwrap();
 
         let first = claim(&target).expect("the first run claims it");
-        let why = claim(&target).expect_err("the second run must be refused");
+        // Through `claim_within` with a short window rather than `claim`: the refusal
+        // is the same one, and spending the whole of `CLAIM_WAIT` to see it would put
+        // five seconds into the suite for nothing. That the window `claim` itself uses
+        // is long enough to outlast a uevent is what
+        // `a_claim_waits_out_a_holder_that_is_about_to_let_go` covers.
+        let why = claim_within(&target, Duration::from_millis(50))
+            .expect_err("the second run must be refused");
         assert!(matches!(why, DeviceError::Busy { .. }), "{why:?}");
         // The message has to be actionable: someone looking at it needs to know how to
         // find the other run, because the usual cause is one left behind.
@@ -374,6 +476,94 @@ mod tests {
         // A device that does not exist is a different error, not a busy one.
         let why = claim(&dir.join("absent.img")).expect_err("no such device");
         assert!(matches!(why, DeviceError::Open { .. }), "{why:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claim_waits_out_a_holder_that_is_about_to_let_go() {
+        /* The claim used to be a single `try_lock`, refused the instant anything else
+         * held the file, and said "another oubliette run already has it open". That is
+         * wrong about a block device on any systemd machine: `systemd-udevd` takes a
+         * SHARED flock on a whole disk while it processes a uevent, and attaching a
+         * loop device or closing a descriptor opened for writing emits one. A shared
+         * holder is enough to refuse an exclusive lock.
+         *
+         * It cost two end-to-end tests on CI, where udev runs, while the container they
+         * were written in has none and passed. Reproduced here with no udev at all: a
+         * second open file description holding LOCK_SH refuses our LOCK_EX in exactly
+         * the same way, whether or not it belongs to this process.
+         */
+        let dir =
+            std::env::temp_dir().join(format!("oubliette-claim-transient-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("stick.img");
+        std::fs::write(&target, vec![0u8; 4096]).unwrap();
+
+        // What udev does, in miniature: a shared lock, held for a moment and released.
+        let other = File::open(&target).expect("open");
+        other.lock_shared().expect("take a shared lock");
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(other);
+        });
+
+        let start = Instant::now();
+        let held = claim(&target).expect("a holder that lets go must be waited out");
+        let waited = start.elapsed();
+        holder.join().expect("holder thread");
+        drop(held);
+
+        assert!(
+            waited >= Duration::from_millis(250),
+            "the claim returned in {waited:?}, so it cannot have waited for the holder"
+        );
+        assert!(
+            waited < CLAIM_WAIT,
+            "the claim waited {waited:?}, which is the whole window rather than until \
+             the holder let go"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_claim_still_refuses_a_holder_that_will_not_let_go() {
+        /* The other half. Waiting must not become waiting forever, and it must not
+         * become success: the whole point of the claim is that a second run writing the
+         * same disk is refused, and a lock that is genuinely held is exactly that case.
+         */
+        let dir =
+            std::env::temp_dir().join(format!("oubliette-claim-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("stick.img");
+        std::fs::write(&target, vec![0u8; 4096]).unwrap();
+
+        let other = File::open(&target).expect("open");
+        other.lock_shared().expect("take a shared lock");
+
+        let window = Duration::from_millis(200);
+        let start = Instant::now();
+        let why = claim_within(&target, window).expect_err("a lock that is held must refuse");
+        let waited = start.elapsed();
+        assert!(matches!(why, DeviceError::Busy { .. }), "{why:?}");
+        assert!(
+            waited >= window,
+            "refused after {waited:?}, which is less than the window it was given"
+        );
+
+        // And it still says what to do about it, including that the holder may not be
+        // one of ours -- which is what the old message got wrong.
+        let said = why.to_string();
+        assert!(said.contains("another oubliette run"), "{said}");
+        assert!(said.contains("stops before writing anything"), "{said}");
+        assert!(said.contains("fuser") || said.contains("lsof"), "{said}");
+        assert!(said.contains("waited out"), "{said}");
+
+        drop(other);
+        claim(&target).expect("and it is claimable once the holder lets go");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

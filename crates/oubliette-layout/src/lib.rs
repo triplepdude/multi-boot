@@ -202,6 +202,22 @@ pub enum Filesystem {
     None,
 }
 
+impl Filesystem {
+    /// The name a person would recognize, for anything a user reads.
+    ///
+    /// `{:?}` was being printed in `oubliette plan`'s partition table, which put
+    /// "Fat32" and "ExFat" -- Rust type names, spelled the way no filesystem is -- in
+    /// front of the reader. Exhaustive, so a new variant has to be named here too.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fat32 => "FAT32",
+            Self::ExFat => "exFAT",
+            Self::Ext4 => "ext4",
+            Self::None => "none",
+        }
+    }
+}
+
 /// A planned partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
