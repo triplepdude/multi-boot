@@ -140,6 +140,26 @@ pub struct DeviceClaim {
 /// in: while we hold it exclusively, udev cannot take its shared lock either, so it
 /// will not probe a disk in the middle of our rewriting its partition table. That is
 /// what the locking protocol is for, and this side of it comes free.
+///
+/// # What a bounded wait does not fix
+///
+/// `flock` does not queue fairly: *overlapping* shared holders can starve an exclusive
+/// acquirer indefinitely, because there is never a moment when the lock is free for it
+/// to take. Measured: three staggered 120 ms `LOCK_SH` holders on one loop device
+/// starved both a 50 ms poll like this one and a plain blocking `flock(LOCK_EX)` for a
+/// full ten seconds. udev fans a synthesized change out to the whole disk *and* every
+/// partition of it, and locks the parent disk even for partition events, so the widest
+/// overlap is right after a multi-partition table is written -- which is to say, on the
+/// second provisioning run against a stick the first one just finished.
+///
+/// Waiting is still the right answer for the case that actually happens, a single event
+/// being processed, and this is why the message it eventually fails with names a
+/// process rather than accusing another run of this tool. If starvation is ever
+/// observed rather than reasoned about, the two moves that address it are settling the
+/// udev queue before asking for the lock (`udevadm settle`, with its own short timeout,
+/// since it waits two minutes by default) and reading `/proc/locks` to name the holder
+/// in the error. Neither is here because neither has been needed; this is the note that
+/// saves the next person the measurement.
 const CLAIM_WAIT: Duration = Duration::from_secs(10);
 
 /// How often the wait retries. Short enough that the common case -- a uevent being
