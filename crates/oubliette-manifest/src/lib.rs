@@ -357,6 +357,27 @@ pub struct PublicManifest {
     pub isos: Vec<IsoEntry>,
 }
 
+impl IsoEntry {
+    /// Render this entry on its own, as a `[[iso]]` table ready to append to a recipe.
+    ///
+    /// For adding an image to a recipe without serializing the whole document.
+    /// `Recipe::to_toml` loses every comment in the file, and the recipe `init` writes
+    /// is mostly comments -- what each role does, what the duress passphrase destroys,
+    /// and the line at the top saying the file must stay off the stick.
+    ///
+    /// The table header is the same `iso` the `Recipe` field is renamed to, so the
+    /// result parses back as part of the same document. Pinned by a test that appends
+    /// one to a recipe and reads the recipe back.
+    pub fn to_toml_table(&self) -> Result<String, ManifestError> {
+        #[derive(Serialize)]
+        struct OneIso<'a> {
+            iso: [&'a IsoEntry; 1],
+        }
+        toml::to_string_pretty(&OneIso { iso: [self] })
+            .map_err(|e| ManifestError::Serialize(e.to_string()))
+    }
+}
+
 /// Why a recipe or manifest was rejected.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ManifestError {
@@ -1440,6 +1461,48 @@ mod tests {
         r.containers[2].opens = Some("decoy".into());
         r.validate()
             .expect("pointing at the decoy is the whole point");
+    }
+
+    #[test]
+    fn an_iso_table_appends_to_a_recipe_without_rewriting_it() {
+        // `catalog-add` used to serialize the whole recipe and write it back, which
+        // deleted every comment in it: a starter recipe from `init` carries 23, among
+        // them the line at the top saying the file is private and the paragraph saying
+        // what the duress passphrase destroys. One `catalog-add` left none. So an entry
+        // has to be renderable on its own, and the result has to parse as part of the
+        // document it is appended to.
+        let entry = IsoEntry {
+            path: "fedora.iso".into(),
+            bytes: 2 * GIB,
+            sha256: "d".repeat(64),
+            recipe: BootRecipe::Dracut,
+            volume_id: Some("FEDORA".into()),
+            has_loopback_cfg: false,
+            label: Some("Fedora 42".into()),
+            extra_cmdline: None,
+        };
+        let table = entry.to_toml_table().expect("render");
+        assert!(table.starts_with("[[iso]]"), "{table}");
+
+        let original = three_role_recipe().to_toml().expect("toml");
+        let commented = format!("# a comment the user wrote\n{original}");
+        let appended = format!("{commented}\n{table}");
+        let back = Recipe::from_toml(&appended).expect("the result must parse");
+        assert_eq!(back.isos.len(), three_role_recipe().isos.len() + 1);
+        assert_eq!(
+            back.isos.last().map(|i| i.path.as_str()),
+            Some("fedora.iso")
+        );
+        assert_eq!(
+            back.isos.last(),
+            Some(&entry),
+            "a field was lost or changed"
+        );
+        // And the text above it is untouched, comment and all.
+        assert!(
+            appended.starts_with("# a comment the user wrote\n"),
+            "{appended}"
+        );
     }
 
     #[test]
