@@ -19,8 +19,10 @@
 # not told it is being staged -- it enumerates, sorts and renders exactly as it would
 # with those devices really attached.
 #
-# Also staged: the passphrases typed in, which are nonsense, and the three systems
-# picked, which are chosen to span three initramfs families.
+# Also staged: the passphrases typed in, which are nonsense; the three systems picked,
+# which are chosen to span three initramfs families; and the clock, which the disk list
+# stamps onto the page it renders -- without pinning it no two runs of this script could
+# ever produce the same image, which is the whole claim above.
 #
 # # What it needs
 #

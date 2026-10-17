@@ -27,6 +27,15 @@ const shot = async (name) => {
   console.log('wrote', name);
 };
 
+// The disk list stamps the wall-clock time it was read -- "checked at 14:07:22 -- 3
+// disks attached" -- so every capture of that page would otherwise differ from the last
+// one by a few pixels, and the images could never be regenerated to match what is
+// committed. The clock is pinned here, in the driver, rather than given the page a
+// switch for it: what is photographed has to be the real UI.
+await page.addInitScript(() => {
+  Date.prototype.toTimeString = () => '09:41:00 GMT+0000 (Coordinated Universal Time)';
+});
+
 await page.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: 'networkidle' });
 
 // 1. Disk. Three staged devices: two removable, one fixed, sorted removable-first and
