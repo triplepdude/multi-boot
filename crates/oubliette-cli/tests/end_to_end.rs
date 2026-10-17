@@ -338,6 +338,12 @@ fn a_run_refuses_a_device_another_run_already_holds() {
      */
     // Not `skip()`: this refuses before anything is mapped, so device-mapper is not
     // one of its requirements and gating on it only hid the test.
+    //
+    // This case takes about ten seconds, on purpose and not because anything is stuck:
+    // a claim waits that long for a competing holder to let go before reporting the
+    // device busy, because the system's own device manager takes a shared lock on a
+    // disk while it processes an event and refusing instantly blamed this tool for it.
+    // The holder here never lets go, so the wait runs its course. See `CLAIM_WAIT`.
     if skip_without_a_loop_device() {
         return;
     }
