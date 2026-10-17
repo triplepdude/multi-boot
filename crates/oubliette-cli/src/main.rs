@@ -1061,7 +1061,13 @@ fn cmd_provision(
         for c in &recipe.containers {
             let p: Zeroizing<Vec<u8>> = passphrase::read_confirmed(
                 &source,
-                &format!("Passphrase for container '{}' ({:?}): ", c.name, c.role),
+                // `as_str`, not `{:?}`: the prompt said "(ReadOnly)" for a role the
+                // recipe spells `read-only`, which is the spelling the reader typed.
+                &format!(
+                    "Passphrase for container '{}' ({}): ",
+                    c.name,
+                    c.role.as_str()
+                ),
             )?;
             secrets.push(provision::ContainerSecret {
                 name: c.name.clone(),

@@ -82,12 +82,15 @@ def claims(third: int, total: int, systems: int) -> list[tuple[str, re.Pattern[s
 
 
 def duress_entries_say_what_they_open() -> list[str]:
-    """Every `[[container]]` example with the duress role must carry `opens`.
+    """Every `[[container]]` example with the duress or read-only role must carry `opens`.
 
-    A duress entry has no volume of its own: it is a second passphrase for the container
-    named by `opens`. One with its own size and extent opens a volume nobody prepared,
-    and the duress unlock then destroys the decoy that was prepared -- which is what the
-    code used to do, in contradiction of four separate documents.
+    Neither has a volume of its own: each is a second passphrase for the container named
+    by `opens`. A duress entry with its own size and extent opens a volume nobody
+    prepared, and the duress unlock then destroys the decoy that was prepared -- which is
+    what the code used to do, in contradiction of four separate documents. A `read-only`
+    entry with one opens an empty container read-only instead of the real volume it is
+    documented to open -- which is also what the code used to do, in contradiction of
+    four more.
 
     The code refuses it now, and the shape is pinned by unit tests. This is here for the
     copies the compiler cannot see: recipe examples in the documentation, and the recipes
@@ -114,17 +117,22 @@ def duress_entries_say_what_they_open() -> list[str]:
                     break
                 entry.append(stripped)
             body = "\n".join(entry)
-            if 'role = "duress"' not in body:
+            role = next(
+                (r for r in ("duress", "read-only") if f'role = "{r}"' in body),
+                None,
+            )
+            if role is None:
                 continue
             name = next(
                 (l.split("=", 1)[1].strip() for l in entry if l.startswith("name =")),
                 "<unnamed>",
             )
             rel = path.relative_to(REPO)
+            names = "the decoy" if role == "duress" else "the volume it opens"
             if "opens =" not in body:
                 problems.append(
-                    f"{rel}: duress container {name} does not say what it opens "
-                    "(add `opens = \"<the decoy>\"`)"
+                    f"{rel}: {role} container {name} does not say what it opens "
+                    f'(add `opens = "<{names}>"`)'
                 )
             size = next(
                 (l.split("=", 1)[1].strip() for l in entry if l.startswith("bytes =")),
@@ -132,7 +140,7 @@ def duress_entries_say_what_they_open() -> list[str]:
             )
             if size is not None and size != "0":
                 problems.append(
-                    f"{rel}: duress container {name} asks for {size} bytes; a duress "
+                    f"{rel}: {role} container {name} asks for {size} bytes; a {role} "
                     "entry has no volume of its own and must be `bytes = 0`"
                 )
     return problems
@@ -213,7 +221,7 @@ def main() -> int:
         )
         return 1
     print(f"checked {len(claims(third, total, systems))} counted claims")
-    print("checked every duress container example")
+    print("checked every duress and read-only container example")
     print("checked that every boot hook is installed with the files it sources")
     print("the documentation agrees with the repository")
     return 0

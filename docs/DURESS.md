@@ -12,7 +12,7 @@ badly. There are really two different situations, and they want different answer
 | role | what happens | when you would use it |
 |---|---|---|
 | `normal` | opens the real volume, read-write | ordinary use |
-| `read-only` | opens the real volume, mapped read-only | a machine you do not trust to write |
+| `read-only` | opens the real volume, mapped read-only. A second passphrase for it, not a volume of its own. | a machine you do not trust to write |
 | `decoy` | opens a plausible, unimportant volume. **Destroys nothing.** | you want to comply and keep your data |
 | `duress` | opens the decoy **and** scrubs every other vault slot | you want the real volume's key gone |
 
@@ -106,7 +106,8 @@ no host-side code can fix.
 
 A duress passphrase is not a volume. It is a second passphrase for the decoy, and that
 is what makes it work: what opens under coercion has to be the plausible content you put
-there, not a region nobody prepared.
+there, not a region nobody prepared. A `read-only` passphrase works the same way, for
+whichever volume it names — see below.
 
 So a duress entry in the recipe has no size and names the container it opens:
 
@@ -133,6 +134,42 @@ ordinary single-passphrase volume.
 Measured against cryptsetup 2.7.0 with this project's header geometry: after killing the
 opposite keyslot in each copy, each copy reports exactly one keyslot, authenticates only
 its own passphrase, and dumps a volume key identical to the other's.
+
+### The read-only passphrase
+
+`read-only` is the same mechanism pointed the other way: a second passphrase for a
+volume you *do* care about, which maps it read-only. Declared the same way, and like a
+duress entry it has no size and costs nothing on the stick:
+
+```toml
+[[container]]
+name = "view"
+bytes = 0
+slot = 2
+role = "read-only"
+opens = "work"
+```
+
+The vault slot records the role, so the helper and `oubliette unlock` map the container
+read-only without being asked to — the same byte, read at the same moment, as the one
+that makes a duress passphrase scrub. The header is split exactly as above, so the
+read-only copy names only the read-only passphrase and the read-write copy only the
+read-write one.
+
+**What this does and does not protect.** The read-only mapping is enforced by the
+kernel: nothing that goes through it can write, so a machine that would mount the
+filesystem and quietly replay a journal, run a repair, or update access times cannot. It
+is not a cryptographic restriction. Both keyslots unwrap the same volume key, so
+somebody holding the read-only passphrase who runs `cryptsetup` themselves can map the
+same volume read-write. It protects your data from software you do not trust to behave,
+not from a person you do not trust at all. If that is the threat, do not put the volume
+in front of them.
+
+This role used to be documented in four places and implemented in none of them: a
+`read-only` entry could not name a volume, so it was provisioned as an ordinary
+container with an extent of its own, an empty filesystem, and a passphrase that opened
+that rather than your data. Validation now refuses a `read-only` entry that does not say
+what it opens.
 
 ### What survives a duress unlock
 
@@ -266,13 +303,24 @@ bytes = 0
 slot = 7
 role = "duress"
 opens = "cover"
+
+[[container]]
+name = "view"
+bytes = 0
+slot = 2
+role = "read-only"
+opens = "work"
 ```
 
-Validation refuses a `duress` role with no `decoy` declared, a `duress` entry that does
-not say what it opens, one that names a container which does not exist, and one that
-asks for a size of its own. A duress passphrase that
-opens nothing fails *visibly*, which tells the person applying the coercion that they
-have found something — worse than having no duress passphrase at all.
+Validation refuses a `duress` role with no `decoy` declared; a `duress` or `read-only`
+entry that does not say what it opens; one that names a container which does not exist,
+or one that is itself a second passphrase rather than a volume; one that asks for a size
+of its own; a `duress` entry pointed at anything but a decoy; and two entries pointed at
+the same volume, because a detached header here carries two keyslots and only one second
+passphrase per volume is provisioned. A duress passphrase that opens nothing fails
+*visibly*, which tells the person applying the coercion that they have found something —
+worse than having no duress passphrase at all. A second passphrase that was asked for at
+the prompt and sealed into nothing is the same failure arrived at from the other side.
 
 ## Never test the duress passphrase on a stick you care about
 

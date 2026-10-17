@@ -148,7 +148,9 @@ about where the container lives.
 Four roles, and which one a passphrase has is sealed with it:
 
 - `normal` — the real volume, read-write.
-- `read-only` — the real volume, mapped read-only, for a machine you do not trust.
+- `read-only` — the real volume, mapped read-only, for a machine you do not trust to
+  write. A second passphrase for that volume, so it costs no space; the mapping is
+  enforced by the kernel, not by cryptography. See [docs/DURESS.md](docs/DURESS.md).
 - `decoy` — a volume with plausible, unimportant content. **Hand this passphrase over
   if you want to comply without destroying anything.**
 - `duress` — opens the decoy *and* scrubs every other vault slot, which revokes the real
