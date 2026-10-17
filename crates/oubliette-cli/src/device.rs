@@ -92,6 +92,18 @@ pub enum DeviceError {
 /// where `flock` is granted while `O_EXCL` is refused. An exclusive open would lock out
 /// our own tooling.
 ///
+/// That it does not conflict with those children is a fact about which children they
+/// are, and it is worth writing down because it is not a general property. util-linux's
+/// *writers* -- `sfdisk`, `wipefs`, `mkswap`, `fdisk` -- take their own exclusive
+/// `flock` on the whole disk to cooperate with udev, and a child's lock conflicts with
+/// its parent's just as a stranger's would, because they are separate open file
+/// descriptions. None of them is used here: the partition table is `sgdisk`'s (gdisk),
+/// the filesystems are dosfstools', exfatprogs' and e2fsprogs', and the one util-linux
+/// tool in the pipeline is `blkid`, which is a reader and has no `--lock` option at
+/// all. The end-to-end suite provisions a real device with this claim held, so the
+/// combination is exercised rather than assumed. Reaching for `sfdisk` or `wipefs`
+/// later would stall provisioning on its own lock, and this is where to find out why.
+///
 /// The lock lives with the file descriptor, so it is released by this value being
 /// dropped and also by the process ending however it ends. A killed run leaves nothing
 /// behind to clean up, which a lock file would not have managed.
