@@ -173,6 +173,9 @@ impl LoopDevice {
             path.exists(),
             "losetup returned {path:?} which does not exist"
         );
+        // Let the attach's own uevents finish before the test touches the device. See
+        // `settle`.
+        settle();
         Self { path, image }
     }
 
@@ -185,9 +188,30 @@ impl LoopDevice {
         // partprobe is the normal route; losetup --partscan on re-attach is the
         // fallback when it is unavailable.
         let _ = Command::new("partprobe").arg(&self.path).status();
-        let _ = Command::new("udevadm").arg("settle").status();
+        settle();
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+}
+
+/// Wait for udev to finish with whatever was just done to a device.
+///
+/// Attaching and detaching a loop device both queue uevents, and a udev worker holds a
+/// shared `flock` on the whole disk for as long as it is processing one. These tests
+/// attach and detach back to back, and `losetup --find` hands back the lowest free
+/// number -- the same node, with the same inode, that the previous test just gave up.
+///
+/// Without draining the queue in between, the next test's claim raced the previous
+/// test's teardown. That is not a guess: in both red CI runs every failure landed
+/// within ten milliseconds of the preceding test's final line, and every test that got
+/// past its claim then ran for minutes and passed. `rescan` was the only thing here
+/// that settled, and it runs mid-test, before the detach.
+///
+/// The provisioner waits such a holder out on its own now, so this is not what makes
+/// the suite correct -- it is what keeps it from spending that wait, and from timing
+/// udev instead of testing provisioning. Best effort, like `partprobe` above: a host
+/// without `udevadm` is one where there is nothing to settle.
+fn settle() {
+    let _ = Command::new("udevadm").arg("settle").status();
 }
 
 impl Drop for LoopDevice {
@@ -196,6 +220,8 @@ impl Drop for LoopDevice {
             .arg("--detach")
             .arg(&self.path)
             .status();
+        // Before the number is recycled by the next test. See `settle`.
+        settle();
         let _ = std::fs::remove_file(&self.image);
     }
 }
