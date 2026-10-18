@@ -789,7 +789,17 @@ pub fn plan(
         {
             return Err(PlanError::UnusableName(name));
         }
-        if isos.iter().any(|i| i.path == name) {
+        // Compared without case, because the filesystem this name is being reserved on
+        // is exFAT -- case-preserving and case-insensitive. An exact compare let
+        // `Fedora-43.iso` and `fedora-43.iso` both through, which is two files a user
+        // can easily pick on the "use an image you already have" step, from two
+        // directories. Both were then copied into `isos/` with `std::fs::copy`, so the
+        // second overwrote the first: one stick, one file, two boot entries and two
+        // sha256sums lines. The surviving image fails the "Check the images" entry with
+        // a SHA-256 mismatch, which this project's own wording presents as corruption
+        // or tampering, and the other entry loop-mounts the wrong distribution with the
+        // wrong volume id and kernel arguments.
+        if isos.iter().any(|i| i.path.eq_ignore_ascii_case(&name)) {
             return Err(PlanError::DuplicateName(name));
         }
         image_bytes = image_bytes.saturating_add(bytes);
@@ -1466,6 +1476,44 @@ mod tests {
         )
         .expect_err("should refuse");
         assert_eq!(err, PlanError::DuplicateName("fedora-43.iso".into()));
+    }
+
+    #[test]
+    fn two_filenames_differing_only_in_case_are_refused() {
+        /* They are one file on the stick. The payload partition is exFAT, which is
+         * case-preserving and case-insensitive, and the names come straight from
+         * `Path::file_name` on whatever the user picked -- so two directories holding
+         * `Fedora-43.iso` and `fedora-43.iso` is an ordinary thing to select on the
+         * "use an image you already have" step. An exact compare let the second one
+         * through, `payload::copy_images` copied both into `isos/`, and the second
+         * overwrote the first: one file, two boot entries, two sha256sums lines. The
+         * image that survived then fails the "Check the images" entry with a SHA-256
+         * mismatch -- which this project's wording presents as corruption or tampering
+         * -- and the other entry loop-mounts the wrong distribution.
+         */
+        let upper = Selection {
+            source: ImageSource::Local {
+                name: "Fedora-43.iso".into(),
+                bytes: GIB,
+                sha256: "b".repeat(64),
+                recipe: BootRecipe::Dracut,
+                volume_id: None,
+                has_loopback_cfg: false,
+                extra_cmdline: None,
+            },
+            encryption: Encryption::None,
+            persistence_bytes: 0,
+        };
+        let err = plan(
+            &catalog(),
+            &[pick("fedora-43", Encryption::None, 0), upper],
+            &opts(64),
+        )
+        .expect_err("two names that are one file on exFAT must be refused");
+        assert!(
+            matches!(err, PlanError::DuplicateName(_)),
+            "a case-only difference was accepted: {err:?}"
+        );
     }
 
     #[test]

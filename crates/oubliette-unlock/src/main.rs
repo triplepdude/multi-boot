@@ -356,6 +356,26 @@ mod tests {
             runnable.contains("$_oubliette_helper"),
             "prompt.sh no longer invokes the helper at all"
         );
+        /* And it does not throw the helper's stderr away, which it used to. On a
+         * Fedora-family initrd -- a supported target, shipping no `cryptsetup` -- the
+         * correct passphrase produced `NoCryptsetup`, whose message says in so many
+         * words that probing works and mapping does not. `2>&1` sent it to /dev/null,
+         * the loop re-prompted twice more at full Argon2id cost, and all anybody saw
+         * was "persistence not unlocked". The same erasure covered a stick that is not
+         * plugged in, a missing persistence partition, an unreadable boot.conf, a bad
+         * vault salt, and cryptsetup's own stderr -- which `device.rs` captures
+         * specifically so that "the error below reports it ... in an initramfs, where
+         * that message is all anybody gets". */
+        assert!(
+            !runnable.contains("--mapper \"$_oubliette_mapper\" > /dev/null 2>&1"),
+            "prompt.sh discards the helper's stderr again, so every boot failure looks \
+             like a wrong passphrase"
+        );
+        assert!(
+            runnable.contains("--mapper \"$_oubliette_mapper\" > /dev/null"),
+            "prompt.sh no longer discards the helper's stdout, which is the \
+             /dev/mapper line nothing there needs"
+        );
 
         // 3. The document does not claim otherwise. Matched on the shape of the claim
         //    rather than its exact wording, so a rephrase that still says it does not

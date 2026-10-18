@@ -672,7 +672,11 @@ fn validate_isos(isos: &[IsoEntry]) -> Result<(), ManifestError> {
                 problem,
             });
         }
-        if !seen.insert(iso.path.as_str()) {
+        // Keyed without case: these names become files on the payload partition, which
+        // is exFAT and so case-insensitive, and two entries differing only in case are
+        // one file on the finished stick. `oubliette_catalog::plan` reserves them the
+        // same way; this is the half that covers a recipe written by hand.
+        if !seen.insert(iso.path.to_ascii_lowercase()) {
             return Err(ManifestError::DuplicateIsoPath(iso.path.clone()));
         }
     }
@@ -1006,6 +1010,33 @@ impl PublicManifest {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_iso_paths_differing_only_in_case_are_refused() {
+        // One file on the payload partition, which is exFAT. `oubliette_catalog::plan`
+        // reserves these names the same way; this is the half that covers a recipe
+        // someone wrote by hand.
+        let entry = |path: &str, digest: char| IsoEntry {
+            path: path.into(),
+            bytes: 1024,
+            sha256: std::iter::repeat(digest).take(64).collect(),
+            recipe: BootRecipe::Dracut,
+            volume_id: None,
+            has_loopback_cfg: false,
+            extra_cmdline: None,
+            label: None,
+        };
+        let mut r = Recipe::new("stick", 64 * 1024 * 1024 * 1024);
+        r.isos.push(entry("Fedora-43.iso", 'a'));
+        r.isos.push(entry("fedora-43.iso", 'b'));
+        let err = r
+            .validate()
+            .expect_err("two names that are one file must be refused");
+        assert!(
+            matches!(err, ManifestError::DuplicateIsoPath(_)),
+            "a case-only difference was accepted: {err:?}"
+        );
+    }
 
     #[test]
     fn every_recipe_is_in_all_and_names_itself_the_way_serde_does() {

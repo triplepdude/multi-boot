@@ -71,9 +71,30 @@ oubliette_unlock_loop() {
     _oubliette_try=1
 
     while [ "$_oubliette_try" -le 3 ]; do
+        # stdout is discarded because the helper prints `/dev/mapper/<name>` on
+        # success and nothing here needs it. stderr is not, which it used to be, and
+        # that threw away the only message anybody gets. On a Fedora-family initrd --
+        # a supported target, which ships no `cryptsetup` -- the correct passphrase
+        # produced `NoCryptsetup`, whose message says in so many words that probing
+        # works and mapping does not; `2>&1` sent it to /dev/null, the loop re-prompted
+        # twice more at full Argon2id cost, and all the user saw was "persistence not
+        # unlocked". The same erasure covered a stick that is not plugged in, a missing
+        # persistence partition, an unreadable boot.conf, a bad vault salt and
+        # cryptsetup's own stderr. Two comments elsewhere assert the opposite -- the
+        # helper captures cryptsetup's stderr "because the error below reports it ... in
+        # an initramfs, where that message is all anybody gets", and docs/DURESS.md says
+        # the helper "then reports plainly that it cannot map the container".
+        #
+        # Safe for deniability, which is why it was worth checking rather than assuming:
+        # on the `--open` path nothing behaves differently for a duress passphrase. The
+        # scrub is the helper's and it is silent, and `execute_duress` cannot fail once
+        # `probe_all` has succeeded on the same buffer, so there is no message that
+        # appears only for a duress passphrase. The askpass's separate
+        # `--execute-duress` call keeps its own redirect, because that one really does
+        # run only for duress.
         if oubliette_prompt "Passphrase for encrypted persistence: " |
             "$_oubliette_helper" --config "$_oubliette_conf" --open \
-                --mapper "$_oubliette_mapper" > /dev/null 2>&1; then
+                --mapper "$_oubliette_mapper" > /dev/null; then
             unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try
             return 0
         fi
