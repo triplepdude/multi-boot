@@ -170,7 +170,7 @@ impl Job {
 /// Nothing compared the planned total against the staging filesystem, although
 /// `planned_downloads` carries the exact figure. On the live image the scratch
 /// directory is RAM-backed, so a 6 GB image on a 4 GB machine died with ENOSPC
-/// reported only as "could not download <name>" -- no hint that memory was the limit.
+/// reported only as `could not download <name>` -- no hint that memory was the limit.
 /// The more insidious case is two images that just fit: the downloads succeed,
 /// provisioning starts, and the machine runs the long random fill under severe memory
 /// pressure, where an OOM kill leaves a half-provisioned disk.

@@ -53,8 +53,13 @@ jobs:
       # intra-doc link is a reader sent to a page that is not there. rustdoc also eats
       # an unbracketed `<out>` as an HTML tag, which silently deletes the placeholder a
       # sentence is about. Eight such warnings had accumulated with nothing looking.
+      #
+      # --document-private-items because in this codebase that is where the explanations
+      # are: the longest comments here are on private constants and private functions,
+      # and without the flag rustdoc never reads them. Two broken links were sitting in
+      # them, in a tree that was otherwise warning-free.
       - name: the docs build with no broken links
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 
   integration:
     name: integration against real cryptsetup

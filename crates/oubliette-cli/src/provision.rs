@@ -1227,7 +1227,7 @@ const DM_CONTROL: &str = "/dev/mapper/control";
 /// `mkfs.ext4`, `mount` and `umount` are reached only at the very end, after the fill,
 /// which is why this list exists rather than just the device-mapper check.
 ///
-/// [`tests::the_pre_flight_covers_every_program_provisioning_runs`] checks this against
+/// `tests::the_pre_flight_covers_every_program_provisioning_runs` checks this against
 /// the plan a dry run actually produces, in both directions.
 const REQUIRED_TOOLS: &[&str] = &[
     "sgdisk",

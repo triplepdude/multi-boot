@@ -193,7 +193,7 @@ shellcheck_everything() {
 }
 
 rustdoc_builds() {
-    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 }
 
 build_the_image() {
