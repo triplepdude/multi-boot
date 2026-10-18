@@ -1019,7 +1019,7 @@ mod tests {
         let entry = |path: &str, digest: char| IsoEntry {
             path: path.into(),
             bytes: 1024,
-            sha256: std::iter::repeat(digest).take(64).collect(),
+            sha256: digest.to_string().repeat(64),
             recipe: BootRecipe::Dracut,
             volume_id: None,
             has_loopback_cfg: false,
