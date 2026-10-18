@@ -253,6 +253,25 @@ pub fn open_container(
         .find(|d| d.is_dir())
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let header_path = dir.join(format!(".oubliette-{mapper}.hdr"));
+
+    // Scrub and remove the header file whatever happens next.
+    //
+    // Defined before the file can exist, because it used to be defined after: `open`
+    // creates the file, and a `write_all` or `sync_all` that then failed returned with
+    // a partial -- or, for a failing flush, a complete -- recovered LUKS2 header lying
+    // in /run, with nothing in existence to remove it. In dracut the initramfs /run is
+    // carried into the booted system, so it was still there afterwards: a file on the
+    // running machine, mode 0600, with `LUKS` magic in it, proving a hidden container
+    // exists. That artifact is the one thing the whole vault design is for keeping off
+    // the medium.
+    let cleanup = |path: &Path, len: usize| {
+        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+            let _ = f.write_all(&vec![0u8; len]);
+            let _ = f.sync_all();
+        }
+        let _ = std::fs::remove_file(path);
+    };
+
     {
         let mut opts = OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -265,24 +284,21 @@ pub fn open_container(
             what: format!("creating {}", header_path.display()),
             source,
         })?;
-        f.write_all(header).map_err(|source| DeviceError::Io {
-            what: "writing the recovered header".into(),
-            source,
-        })?;
-        f.sync_all().map_err(|source| DeviceError::Io {
-            what: "flushing the recovered header".into(),
-            source,
-        })?;
-    }
-
-    // Scrub and remove the header file whatever happens next.
-    let cleanup = |path: &Path, len: usize| {
-        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
-            let _ = f.write_all(&vec![0u8; len]);
-            let _ = f.sync_all();
+        if let Err(source) = f.write_all(header) {
+            cleanup(&header_path, header.len());
+            return Err(DeviceError::Io {
+                what: "writing the recovered header".into(),
+                source,
+            });
         }
-        let _ = std::fs::remove_file(path);
-    };
+        if let Err(source) = f.sync_all() {
+            cleanup(&header_path, header.len());
+            return Err(DeviceError::Io {
+                what: "flushing the recovered header".into(),
+                source,
+            });
+        }
+    }
 
     let mut loop_cmd = std::process::Command::new(&losetup);
     loop_cmd
@@ -309,6 +325,22 @@ pub fn open_container(
     }
     let loop_dev = String::from_utf8_lossy(&loop_out.stdout).trim().to_string();
 
+    // From here on there are two things to give back, and every exit gives back both.
+    // The two `?` below used to give back neither: if the fork or exec of cryptsetup
+    // failed -- ENOMEM or EAGAIN on a small machine, or a `cryptsetup` that `which`
+    // accepted because it only tests `is_file()` and never the execute bit -- this
+    // function returned leaving the recovered header in /run and a loop device bound to
+    // the persistence partition at the container's exact offset. `oubliette_unlock_loop`
+    // retries three times, so both accumulated, and the boot carried on into the live
+    // session with them in place.
+    let teardown = |dev: &str| {
+        cleanup(&header_path, header.len());
+        let _ = std::process::Command::new(&losetup)
+            .arg("--detach")
+            .arg(dev)
+            .status();
+    };
+
     let mut cs = std::process::Command::new(&cryptsetup);
     cs.args(cryptsetup_open_args(
         &header_path,
@@ -324,31 +356,42 @@ pub fn open_container(
     // is all anybody gets.
     .stderr(std::process::Stdio::piped());
 
-    let mut child = cs.spawn().map_err(|source| DeviceError::Io {
-        what: "running cryptsetup".into(),
-        source,
-    })?;
+    let mut child = match cs.spawn() {
+        Ok(child) => child,
+        Err(source) => {
+            teardown(&loop_dev);
+            return Err(DeviceError::Io {
+                what: "running cryptsetup".into(),
+                source,
+            });
+        }
+    };
     if let Some(stdin) = child.stdin.as_mut() {
         // On stdin, never argv.
         let _ = stdin.write_all(passphrase);
     }
-    let out = child.wait_with_output().map_err(|source| DeviceError::Io {
-        what: "waiting for cryptsetup".into(),
-        source,
-    })?;
-
-    cleanup(&header_path, header.len());
+    let out = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(source) => {
+            teardown(&loop_dev);
+            return Err(DeviceError::Io {
+                what: "waiting for cryptsetup".into(),
+                source,
+            });
+        }
+    };
 
     if !out.status.success() {
-        let _ = std::process::Command::new(&losetup)
-            .arg("--detach")
-            .arg(&loop_dev)
-            .status();
+        teardown(&loop_dev);
         return Err(DeviceError::Command {
             program: "cryptsetup".into(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         });
     }
+
+    // Opened, so the mapper holds the volume and cryptsetup has no further use for the
+    // header file. The loop device stays: it is what the mapping is built on.
+    cleanup(&header_path, header.len());
     Ok(())
 }
 
@@ -361,6 +404,62 @@ pub fn open_container(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_exit_after_the_loop_device_gives_both_things_back() {
+        /* `open_container` writes a recovered LUKS2 header to /run and then attaches a
+         * loop device bounded to the container's extent, and from that point there are
+         * two things to hand back. Two of the exits handed back neither: the `?` on
+         * `spawn` and the `?` on `wait_with_output`. Reached when the fork or exec of
+         * cryptsetup fails -- ENOMEM or EAGAIN on a small machine, or a `cryptsetup`
+         * that `which` accepted because it tests `is_file()` and never the execute bit
+         * -- and what is left behind is a mode-0600 file in /run with `LUKS` magic in
+         * it, plus a loop device on the persistence partition at the container's exact
+         * offset. In dracut that /run is carried into the booted system, so the file is
+         * still there afterwards: a file on the running machine proving a hidden
+         * container exists, which is the one artifact the vault design is for keeping
+         * off the medium. The unlock loop retries three times, so they accumulated.
+         *
+         * There is nothing to ask but the source. Reproducing it needs a real
+         * `losetup` attach, which needs root, and then a cryptsetup that fails to exec.
+         * The test module is cut off first, or this comment satisfies the search.
+         */
+        let me = include_str!("device.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let region = code
+            .split_once("let teardown = |dev: &str| {")
+            .map(|(_, rest)| rest)
+            .expect("open_container defines one teardown for both things");
+        let region = region
+            .split_once("\n    Ok(())")
+            .map(|(body, _)| body)
+            .expect("open_container ends with Ok(())");
+
+        let exits = region.matches("return Err(").count();
+        let torn_down = region.matches("teardown(&loop_dev)").count();
+        assert!(
+            exits >= 2,
+            "expected the error exits to still be here, found {exits}"
+        );
+        assert_eq!(
+            exits, torn_down,
+            "{exits} error exits after the loop device exists but only {torn_down} of \
+             them tear down: every one must call teardown(&loop_dev), or it leaves a \
+             recovered header in /run and a loop device on the partition"
+        );
+        let returning: Vec<&str> = region
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .filter(|l| l.contains('?'))
+            .collect();
+        assert!(
+            returning.is_empty(),
+            "these lines can return without tearing down: {returning:?}"
+        );
+    }
 
     #[test]
     fn cryptsetup_is_given_the_readonly_spelling_it_accepts() {

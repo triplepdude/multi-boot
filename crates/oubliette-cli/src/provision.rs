@@ -929,10 +929,15 @@ pub fn run<R: Runner>(
         // `luksKillSlot` commands were missing from the list a dry run exists to print,
         // and the test named after the split had no way to assert the half of it that
         // the split performs.
-        if format_result.is_ok() && !sys.runner().is_live() {
-            std::fs::write(header_file.path(), dry_run_header())
-                .map_err(ProvisionError::Scratch)?;
-        }
+        // Captured rather than propagated, like every other fallible step between the
+        // attach above and the detach below. A `?` here returns from `run` without
+        // reaching `sys.loop_detach`, which is the one call this whole block is
+        // structured around; see the detach's own comment.
+        let dry_header = if format_result.is_ok() && !sys.runner().is_live() {
+            std::fs::write(header_file.path(), dry_run_header()).map_err(ProvisionError::Scratch)
+        } else {
+            Ok(())
+        };
 
         // The filesystem inside the container, while the bounded loop device and the
         // header are both still to hand. Done here rather than left to the user
@@ -983,21 +988,35 @@ pub fn run<R: Runner>(
                     // only from a file, so the new one goes to the same RAM-backed
                     // scratch the detached header is already in, and is scrubbed and
                     // unlinked on drop like everything else there.
-                    let new_key = opts
+                    // Captured, not propagated. This was the one `?` in the block, and
+                    // it is reached on a run with a duress or read-only entry -- the
+                    // feature this project exists for -- whenever the scratch write
+                    // fails: `/run` at its size limit after three header copies per
+                    // container, an EIO out of `sync_all`, the directory gone. It
+                    // returned from `run` without detaching, leaving a loop device
+                    // bound over the container on a disk that has by then been
+                    // repartitioned and filled, so the kernel would not re-read the
+                    // partition table and the retry failed waiting for partition nodes
+                    // -- with nothing on screen mentioning `losetup -d`.
+                    match opts
                         .scratch
                         .put(&format!("{}.secondkey", spec.name), &d_secret.passphrase)
-                        .map_err(ProvisionError::Scratch)?;
-                    let r = sys.luks_add_key(
-                        header_file.path(),
-                        &loop_dev,
-                        &secret.passphrase,
-                        new_key.path(),
-                        opts.keyslot_cost.memory_kib,
-                        opts.keyslot_cost.iterations,
-                        opts.keyslot_cost.parallel,
-                    );
-                    drop(new_key);
-                    r
+                    {
+                        Err(e) => Err(ProvisionError::Scratch(e)),
+                        Ok(new_key) => {
+                            let r = sys.luks_add_key(
+                                header_file.path(),
+                                &loop_dev,
+                                &secret.passphrase,
+                                new_key.path(),
+                                opts.keyslot_cost.memory_kib,
+                                opts.keyslot_cost.iterations,
+                                opts.keyslot_cost.parallel,
+                            );
+                            drop(new_key);
+                            r.map_err(ProvisionError::from)
+                        }
+                    }
                 }
                 None => Ok(()),
             }
@@ -1024,9 +1043,13 @@ pub fn run<R: Runner>(
             Ok(None)
         };
 
-        // Detach before propagating, or a failure leaks a loop device.
+        // Detach before propagating, or a failure leaks a loop device. Everything
+        // above that can fail is captured for this reason and raised below -- and
+        // `nothing_between_the_attach_and_the_detach_can_return` is what keeps the next
+        // `?` from being added inside the block instead.
         let detach = sys.loop_detach(&loop_dev);
         format_result?;
+        dry_header?;
         furnish_result?;
         add_key_result?;
         let split = split?;
@@ -1688,6 +1711,56 @@ mod tests {
         drop(helper);
         std::fs::remove_dir_all(scratch.dir()).ok();
         (lines, out)
+    }
+
+    #[test]
+    fn nothing_between_the_attach_and_the_detach_can_return() {
+        /* The container loop is written so that every fallible step between
+         * `sys.loop_attach` and `sys.loop_detach` is captured into a result and raised
+         * afterwards, because a `?` inside it returns from `run` with a loop device
+         * still bound over the container -- on a disk that has by then been
+         * repartitioned, formatted and random-filled. The kernel then refuses to
+         * re-read the partition table, so the retry dies waiting for partition nodes,
+         * and nothing on screen mentions `losetup -d`.
+         *
+         * Two of them were not captured: the dry-run header write, and the scratch
+         * write for a second passphrase -- which is reached on exactly the runs this
+         * project exists for, a decoy with a duress entry or a read-only one.
+         *
+         * Asserted on the source because there is nothing else to ask. The leak is only
+         * observable with a real block device and a real `losetup`, and the end-to-end
+         * suite cannot make the scratch write fail. The test module is cut off first,
+         * or the `?` in this very comment and in the assertion below would satisfy it.
+         */
+        let me = include_str!("provision.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let after = code
+            .split_once("let loop_dev = sys.loop_attach(")
+            .map(|(_, rest)| rest)
+            .expect("run attaches a bounded loop device per container");
+        // Past the attach's own `?`, which is right: a failed attach leaves nothing to
+        // detach.
+        let body = after
+            .split_once(")?;")
+            .map(|(_, rest)| rest)
+            .expect("the attach propagates its own failure")
+            .split_once("let detach = sys.loop_detach(")
+            .map(|(body, _)| body)
+            .expect("the block ends by detaching the loop device");
+        let runnable: Vec<&str> = body
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .filter(|l| l.contains('?'))
+            .collect();
+        assert!(
+            runnable.is_empty(),
+            "these lines between the loop attach and the loop detach can return from \
+             `run`, which leaks the loop device: {runnable:?}. Capture the failure into \
+             a result and raise it after the detach, as the steps around it do."
+        );
     }
 
     #[test]

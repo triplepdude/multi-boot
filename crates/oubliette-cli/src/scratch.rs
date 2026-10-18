@@ -196,24 +196,37 @@ impl Scratch {
     /// filesystem made and the persistence partition filled. The namespace tag was
     /// already reduced for exactly this reason; the file name was the other half of the
     /// same path.
+    /// The guard is built the moment the file exists, before anything is written to
+    /// it, because the alternative leaves the file behind. `open` creates it; a failing
+    /// `write_all` or `sync_all` then returned with the file on the filesystem and no
+    /// guard in existence, so nothing ever zeroed or unlinked it. `sync_all` is the bad
+    /// case: every byte is already there, so what survived was a whole file. The two
+    /// callers write the recovered detached LUKS2 header and the second passphrase, and
+    /// the scratch directory is only RAM-backed when one could be found -- when neither
+    /// `/run` nor `/dev/shm` is usable, [`Scratch::discover`] falls back to the
+    /// temporary directory and says so, which is on disk. A header written to disk and
+    /// deleted is recoverable, and this module exists to say that is not allowed to
+    /// happen. `reserve` was already right about this; `put` was not.
     pub fn put(&self, name: &str, bytes: &[u8]) -> std::io::Result<TransientFile> {
         let path = self.dir.join(sanitize_file_name(name));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
         {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut f = opts.open(&path)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        Ok(TransientFile {
+        let mut f = opts.open(&path)?;
+        let transient = TransientFile {
             path,
             len: bytes.len(),
-        })
+        };
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        // Closed before the handle is handed out, as it was when this was a block: a
+        // caller passes the path straight to `cryptsetup --header`.
+        drop(f);
+        Ok(transient)
     }
 
     /// Reserve a path for a file a subprocess will create, cleaned up the same way.
@@ -397,6 +410,74 @@ impl Drop for TransientFile {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_half_written_transient_file_is_still_scrubbed_and_unlinked() {
+        /* What `put` now relies on, and the reason the guard is built before the write
+         * rather than after it. `put` used to open the file -- which creates it --
+         * write, fsync, and only then construct the guard, so a failing `write_all` or
+         * `sync_all` returned with the file on the filesystem and nothing in existence
+         * to clean it up. `sync_all` is the bad case: every byte is already there, so
+         * what survived was a whole file. Its two callers write the recovered detached
+         * LUKS2 header and a container's second passphrase, and the directory is only
+         * RAM-backed when one could be found -- `discover` falls back to the temporary
+         * directory, on disk, and says so.
+         *
+         * The drop has to cope with a file shorter than the length it was told, which
+         * is what a partial write leaves, so that is what this writes.
+         */
+        let dir = std::env::temp_dir().join(format!("oubliette-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = Scratch::at(dir.clone(), true).expect("a scratch directory");
+
+        let guard = scratch.reserve("half.hdr", 4096);
+        let path = guard.path().to_path_buf();
+        // Ten bytes where the guard was promised four thousand.
+        std::fs::write(&path, b"LUKS\xba\xbe\x00\x00\x00\x00").unwrap();
+        assert!(path.exists());
+        drop(guard);
+        assert!(
+            !path.exists(),
+            "a partial file survived the guard that exists to remove it: {}",
+            path.display()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_builds_its_guard_before_it_writes_anything() {
+        /* The ordering above is the whole fix, and nothing else here can check it: a
+         * failing `write_all` needs a full filesystem and a failing `sync_all` needs an
+         * I/O error, neither of which this suite can arrange without root. So the
+         * source is read, with the test module cut off first -- without that, the words
+         * in this comment satisfy the search.
+         */
+        let me = include_str!("scratch.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let body = code
+            .split_once("pub fn put(")
+            .map(|(_, rest)| rest)
+            .expect("put is in this file")
+            .split_once("\n    /// Reserve a path")
+            .map(|(body, _)| body)
+            .expect("reserve is documented after put");
+        let guard = body
+            .find("TransientFile {")
+            .expect("put must build a guard for the file it creates");
+        let write = body
+            .find("write_all(")
+            .expect("put must write the bytes it was given");
+        assert!(
+            guard < write,
+            "put writes before it has a guard, so a failed write or fsync leaves the \
+             file -- a header or a passphrase -- on the filesystem with nothing to \
+             scrub it"
+        );
+    }
 
     #[test]
     fn a_symlinked_scratch_directory_is_refused() {
