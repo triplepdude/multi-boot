@@ -122,10 +122,28 @@ pub const MIN_CONTAINER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default number of vault slots.
 ///
-/// Every slot is probed on every unlock attempt, so this is a cost ceiling as much as
-/// a capacity: eight slots is eight Argon2id evaluations in the worst case. Eight is
-/// also comfortably more roles than a stick needs (real, decoy, duress, read-only,
-/// and spares), and the whole vault is only 16 MiB.
+/// Eight is comfortably more roles than a stick needs -- real, decoy, duress, read-only
+/// and spares -- and the whole vault is 16 MiB.
+///
+/// # What more slots cost, which this used to get wrong
+///
+/// It said eight slots is eight Argon2id evaluations in the worst case, and called the
+/// count a cost ceiling on that basis. It is not: `Unlocker::derive` runs Argon2id
+/// **once per unlock attempt** whatever the slot count, and each slot then costs one
+/// HKDF expansion plus a stream-cipher pass over its preamble. `oubliette-vault` has a
+/// test named `unlock_cost_does_not_scale_with_slot_count` asserting precisely that,
+/// and the real unlock path derives one `Unlocker` and hands it to `probe_all`.
+///
+/// Reading it the old way does real harm in one of two directions. Either somebody caps
+/// the count at eight when thirty-two would be nearly free, or -- the worse one, which
+/// [`oubliette_vault::KdfParams`] names in its own documentation -- they lower
+/// `kdf.m_cost_kib` to "afford" the slots they want. `m_cost_kib` is the parameter the
+/// count-deniability of the whole vault rests on, so that trade buys nothing and sells
+/// something.
+///
+/// The ceilings that are real: `vault_slots * SLOT_SIZE` bytes at the front of
+/// persistence, and the wall time of a full probe, which is the per-slot work above
+/// multiplied by the count rather than the Argon2id cost multiplied by it.
 pub const DEFAULT_VAULT_SLOTS: usize = 8;
 
 /// What a container is for, which determines how the planner sizes and orders it.
@@ -754,6 +772,86 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn nothing_a_user_reads_prints_a_filesystem_with_debug() {
+        /* `Filesystem::as_str` exists because `{:?}` was putting "Fat32" and "ExFat" --
+         * Rust type names, spelled the way no filesystem is and matching no `mkfs` name
+         * -- in front of the reader. The fix was applied to `oubliette plan`'s table and
+         * not to the provisioning progress line, which is the one a person actually
+         * watches while a stick is being written and which the graphical installer's log
+         * shows as well. So the two user-facing sites disagreed and nothing compared
+         * them.
+         *
+         * Scanned across the workspace rather than asserted at one site, because the
+         * next place this goes wrong is a site that does not exist yet. Test modules are
+         * cut off: a test may legitimately print one with Debug.
+         */
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut offenders: Vec<String> = Vec::new();
+        let mut scanned = 0usize;
+        let mut dirs = vec![root.join("crates")];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n == "target") {
+                        continue;
+                    }
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    scanned += 1;
+                    let code = text.split("#[cfg(test)]").next().unwrap_or("");
+                    /* Per statement, not per line. Written per line first, and the
+                     * mutation that put the progress line back on `{:?}` went
+                     * undetected: rustfmt splits a `format!` so the placeholder and its
+                     * argument land on different lines, which is both the normal shape
+                     * of this code and the one shape a line-wise check cannot see. */
+                    let runnable: String = code
+                        .lines()
+                        .map(|l| l.split("//").next().unwrap_or(""))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let mut from = 0usize;
+                    while let Some(at) = runnable[from..].find("{:?}") {
+                        let start = from + at;
+                        let rest = &runnable[start..];
+                        // To the end of the statement, so a `{:?}` elsewhere in the
+                        // file is not paired with this argument list.
+                        let end = rest.find(';').unwrap_or(rest.len()).min(400);
+                        let stmt = &rest[..end];
+                        let mut scan = 0usize;
+                        while let Some(hit) = stmt[scan..].find("filesystem") {
+                            let after = scan + hit + "filesystem".len();
+                            // `filesystem.as_str()` is the right spelling, not a find.
+                            if !stmt[after..].starts_with(".as_str") {
+                                offenders.push(format!(
+                                    "{}: {}",
+                                    path.display(),
+                                    stmt.trim().chars().take(80).collect::<String>()
+                                ));
+                                break;
+                            }
+                            scan = after;
+                        }
+                        from = start + 4;
+                    }
+                }
+            }
+        }
+        assert!(scanned > 10, "the scan found only {scanned} source files");
+        assert!(
+            offenders.is_empty(),
+            "these print a filesystem with Debug, which spells it the way no filesystem \
+             is: {offenders:?}. Use Filesystem::as_str."
+        );
+    }
 
     #[test]
     fn a_size_that_cannot_be_aligned_is_refused_rather_than_wrapped() {

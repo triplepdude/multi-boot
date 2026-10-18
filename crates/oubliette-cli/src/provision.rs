@@ -813,9 +813,16 @@ pub fn run<R: Runner>(
             Filesystem::Ext4 => unreachable!("no partition is formatted ext4"),
             Filesystem::None => unreachable!("skipped above"),
         };
+        // `as_str`, not `{:?}`: this line said "creating Fat32 on /dev/sdb1" and
+        // "creating ExFat on /dev/sdb2" -- Rust type names, spelled the way no
+        // filesystem is and matching no `mkfs` name or document an operator could look
+        // it up in. `as_str` exists for that reason and was applied to `plan`'s table
+        // only, leaving the two user-facing sites disagreeing; this is the one a person
+        // actually watches while a stick is being written, and the installer's log
+        // shows the same text.
         (opts.progress)(&format!(
-            "creating {:?} on {}",
-            part.filesystem,
+            "creating {} on {}",
+            part.filesystem.as_str(),
             dev.display()
         ));
         sys.make_filesystem(&dev, part.filesystem, label)?;

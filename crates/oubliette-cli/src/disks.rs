@@ -167,7 +167,7 @@ pub struct InUse<'a> {
     /// back unblocked and was offered as an ordinary target, and `provision --yes` on
     /// one of them zapped a vdev of a live pool.
     ///
-    /// [`zfs_pool_imported`] is where the reading is, including what is not certain
+    /// `zfs_pool_imported` is where the reading is, including what is not certain
     /// about it.
     pub zfs_imported: bool,
 }

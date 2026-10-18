@@ -10,8 +10,15 @@
 //!
 //! # What a duress passphrase actually does
 //!
-//! It scrubs every vault slot except the decoy's, then opens the decoy exactly as a
-//! normal unlock would.
+//! It scrubs every vault slot except the one the duress passphrase itself opened, then
+//! opens that slot's volume -- the decoy -- exactly as a normal unlock would.
+//!
+//! So the decoy's *volume* survives and the decoy's own *passphrase* does not: it lives
+//! in one of the scrubbed slots and stops working. That matters for the advice this file
+//! used to give in the same breath, to hand a coercer the decoy's own passphrase -- a
+//! duress unlock has already revoked it. `docs/DURESS.md` says this correctly, and so
+//! does the test below; this header was the one place that claimed the decoy's slot was
+//! spared.
 //!
 //! The intent is that compliance under coercion is indistinguishable from honest use:
 //! a volume opens, it has plausible content, nothing announces that anything happened.
@@ -152,8 +159,10 @@ pub fn plan_action(found: &Unsealed, slot_count: usize, force_read_only: bool) -
         Role::Duress => Action {
             open: true,
             read_only,
-            // Everything except the slot that is about to open. The decoy must survive
-            // or the coercion visibly fails, which defeats the purpose.
+            // Everything except the slot that is about to open -- which is the duress
+            // slot, not the decoy's. The decoy *volume* must survive or the coercion
+            // visibly fails, and it does: this slot seals the same extent. The decoy's
+            // own slot is scrubbed with the rest, so its passphrase stops working.
             scrub: (0..slot_count).filter(|&i| i != found.slot).collect(),
         },
         Role::Normal | Role::Decoy | Role::ReadOnly => Action {
