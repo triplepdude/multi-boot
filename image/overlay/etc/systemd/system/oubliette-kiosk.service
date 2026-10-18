@@ -2,10 +2,22 @@
 #
 # Starts after the server is listening, not merely after it is launched: cog shows a
 # "could not connect" page rather than retrying, so starting it early means the user
-# sees an error and has to know to reload.
+# sees an error and has to know to reload. `After=` below cannot promise that much on
+# its own -- Type=exec means systemd considers the server started once the binary has
+# been exec'd, which is before it binds -- so oubliette-kiosk polls the URL itself and
+# gives up after thirty seconds into the text fallback.
+#
+# It also used to order itself after systemd-udev-settle.service, which did nothing at
+# all. `After=` is ordering and not a dependency: systemd applies it only when the
+# named unit is independently part of the boot, and nothing in this image pulls that
+# one in. The waiting it was meant to express happens where it can actually be done --
+# oubliette-kiosk polls for /dev/dri/card* and for a connected connector, each with its
+# own bound and its own message -- and that unit is one systemd has been printing a
+# deprecation notice for since 2019, whose own documentation says to watch for device
+# events rather than wait on it. So it is not a dependency to add back with Wants=.
 [Unit]
 Description=oubliette installer interface
-After=oubliette-installer.service systemd-udev-settle.service
+After=oubliette-installer.service
 Wants=oubliette-installer.service
 Conflicts=getty@tty1.service
 OnFailure=oubliette-kiosk-fallback.service
