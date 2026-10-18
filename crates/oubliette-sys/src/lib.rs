@@ -308,6 +308,15 @@ impl Runner for Live {
     }
 }
 
+/// How long [`Sys::reread_partition_table`] lets `udevadm settle` take.
+///
+/// Matched to the ten seconds the caller spends polling for the partition nodes
+/// afterwards, because that is the real deadline: a settle that outlasts it is waiting
+/// for a queue to drain after the answer it would have informed has already been
+/// decided by polling. Passing it explicitly is the point -- `udevadm`'s own default is
+/// two minutes.
+pub const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Records commands without running them.
 ///
 /// Used by `--dry-run` and by tests. Synthesizes success for everything, which is why
@@ -470,14 +479,23 @@ impl<R: Runner> Sys<R> {
     /// systemd, and neither is guaranteed to be installed; a failure here is not fatal
     /// because the caller then waits for the nodes to appear and reports honestly if
     /// they do not.
+    ///
+    /// The settle is given an explicit timeout because its own default is **two
+    /// minutes**. That is twelve times the ten seconds the caller then spends polling
+    /// for the nodes, on a step that is an optimization rather than a requirement: one
+    /// hung udev rule -- a scan of a device that is not answering is the usual way --
+    /// and provisioning sits here for two minutes with nothing on screen, in the middle
+    /// of writing a disk, looking wedged. [`SETTLE_TIMEOUT`] is the bound.
     pub fn reread_partition_table(&mut self, device: &Path) -> Result<(), SysError> {
         let _ = self.runner.run(
             Invocation::new("partprobe", "ask the kernel to re-read the partition table")
                 .arg(device),
         );
-        let _ = self
-            .runner
-            .run(Invocation::new("udevadm", "wait for device nodes to be created").arg("settle"));
+        let _ = self.runner.run(
+            Invocation::new("udevadm", "wait for device nodes to be created")
+                .arg("settle")
+                .arg(format!("--timeout={}", SETTLE_TIMEOUT.as_secs())),
+        );
         Ok(())
     }
 
@@ -1129,6 +1147,47 @@ mod tests {
 
     fn dry() -> Sys<DryRun> {
         Sys::new(DryRun::default())
+    }
+
+    #[test]
+    fn the_settle_after_a_partition_table_write_is_bounded() {
+        /* `udevadm settle` with no --timeout waits two minutes. This step is an
+         * optimization -- the caller polls sysfs for the partition geometry afterwards,
+         * with its own ten-second deadline -- so an unbounded wait here can spend
+         * twelve times that deadline, in the middle of writing somebody's disk, with
+         * nothing on screen. One udev rule stuck on a device that is not answering is
+         * all it takes, and that is an ordinary thing for a machine to have.
+         *
+         * Asserted on the argv rather than the wall clock, because what is wrong with
+         * the unbounded version is not that it is slow: it is that nothing bounds it. */
+        let mut sys = dry();
+        sys.reread_partition_table(Path::new("/dev/sdx"))
+            .expect("dry run");
+        let lines: Vec<String> = sys
+            .runner()
+            .recorded
+            .iter()
+            .map(Invocation::redacted)
+            .collect();
+        let settle = lines
+            .iter()
+            .find(|l| l.starts_with("udevadm "))
+            .expect("the partition table re-read asks udev to settle");
+        assert!(
+            settle.contains("--timeout="),
+            "the settle has no timeout, so it inherits udevadm's own two minutes: \
+             {settle}"
+        );
+        assert!(
+            settle.contains(&format!("--timeout={}", SETTLE_TIMEOUT.as_secs())),
+            "the settle does not use SETTLE_TIMEOUT, which is where the number is \
+             explained: {settle}"
+        );
+        assert!(
+            SETTLE_TIMEOUT <= std::time::Duration::from_secs(30),
+            "SETTLE_TIMEOUT {SETTLE_TIMEOUT:?} is long enough that bounding it has \
+             stopped meaning anything"
+        );
     }
 
     #[test]

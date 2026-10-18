@@ -211,7 +211,14 @@ impl LoopDevice {
 /// udev instead of testing provisioning. Best effort, like `partprobe` above: a host
 /// without `udevadm` is one where there is nothing to settle.
 fn settle() {
-    let _ = Command::new("udevadm").arg("settle").status();
+    // With a bound, like the provisioner's own: `udevadm settle` defaults to two
+    // minutes, and a suite that can spend two minutes per teardown on a hung udev rule
+    // is a suite that reads as hung. Ten seconds is far more than draining a handful of
+    // block events needs, and anything longer than that is not going to help.
+    let _ = Command::new("udevadm")
+        .arg("settle")
+        .arg("--timeout=10")
+        .status();
 }
 
 impl Drop for LoopDevice {
