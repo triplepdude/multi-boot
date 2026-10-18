@@ -1,41 +1,50 @@
 #!/bin/sh
 # Run everything .github/workflows/ci.yml runs, here, on this machine.
 #
-# The workflow is the specification and this is a second implementation of it, which
-# means the two can drift. The sections below are in the workflow's own order and name
-# the jobs it names, so a reader can hold them side by side; `scripts/check-ci-parity.py`
-# fails when a command appears in one and not the other.
-#
 # # Why this exists
 #
 # GitHub Actions is metered on a private repository, and a full run of that workflow is
 # about thirty minutes of runner time -- twenty-three of them the image job, which
 # bootstraps a Debian system and boots it twice under emulated firmware. A month's free
-# allowance is about sixty-six pushes of that shape. This is the same checking without
-# the meter, and it is also faster to iterate against than a push.
+# allowance is about sixty-six pushes of that shape, and when it ran out nothing ran at
+# all. This is the same checking without the meter.
 #
-# # On skipping
+# # The one thing this must never do
 #
-# The workflow sets OUBLIETTE_REQUIRE_* so that a suite which cannot find its tools
-# fails rather than skipping, for the reason written in the workflow: a silent skip
-# reports green while testing nothing. A developer machine genuinely does not have
-# everything a hosted runner has -- device-mapper inside a container is the usual one --
-# so this cannot simply inherit that and be usable.
+# The workflow says it, about itself:
 #
-# What it does instead: every check whose prerequisites are present runs with the
-# require flag set, so an internal skip is still a failure. A check whose prerequisites
-# are absent is recorded as skipped, by name, with the capability it wanted, and the
-# summary at the end says how many were skipped and exits 2. Green with skips and green
-# with everything are different outcomes and never print the same line.
+#     Fail rather than skip. [...] a silent skip in CI is worse than no CI: it reports
+#     green while testing nothing.
 #
-# `--require-all` turns every skip into a failure, which is what to use on a machine
-# that is supposed to have the lot.
+# A second implementation of that workflow is an excellent way to do exactly what it
+# warns against, and the first version of this script did: it printed `ok` for the
+# reproducibility check on every `--with-image` run, because the workflow sets
+# OUBLIETTE_REQUIRE_REPRODUCIBLE as a *step* environment variable and this script read
+# only the top-level block, so the check found no bootstrapped root, skipped itself,
+# and exited 0. An adversarial audit found that and twenty-four more.
+#
+# What is structural about this version:
+#
+#   * One table, `checks()`, drives both running and `--manifest`. What the script
+#     reports is what the script runs, because there is only one list.
+#   * `--manifest` prints that table in a machine-readable form, and
+#     `scripts/check-ci-parity.py` compares it against a real YAML parse of the
+#     workflow -- commands AND environment variables, step-level ones included. The
+#     old parity check grepped this file's text, which a display name could satisfy,
+#     so a check could be deleted and parity still passed.
+#   * A check with no command is a failure, not a pass. `if "$@"` with an empty "$@"
+#     is a null command and succeeds, so a lost line continuation used to turn a check
+#     green.
+#   * Capability probes run with the privilege the checks they gate will run with.
+#     Probing device-mapper as the invoking user while the test runs under sudo
+#     reported "no device-mapper" on machines that have it.
 #
 # Usage:
 #   scripts/ci.sh                 every job but the image build
-#   scripts/ci.sh --with-image    and the image build, which takes about half an hour
+#   scripts/ci.sh --with-image    and the image build, about half an hour
 #   scripts/ci.sh --require-all   a skipped check is a failure
-#   scripts/ci.sh --list          print the checks and what each one needs, run nothing
+#   scripts/ci.sh --list          what would run, and what each needs
+#   scripts/ci.sh --manifest      the table, for check-ci-parity.py
 
 set -eu
 
@@ -44,15 +53,31 @@ cd "$ROOT"
 
 WITH_IMAGE=0
 REQUIRE_ALL=0
-LIST_ONLY=0
+MODE=run
 
 PASSED=0
 FAILED=0
 SKIPPED=0
 FAILED_NAMES=""
 SKIPPED_NAMES=""
+IMAGE_BUILT=no
 
-# --- output -------------------------------------------------------------------------
+# --- the environment the workflow sets ------------------------------------------------
+#
+# Every OUBLIETTE_* the workflow sets, wherever it sets it. The two at the end are step
+# environments on the image job, which is how they were missed: OUBLIETTE_KEEP_WORK
+# keeps the bootstrapped root that the reproducibility check needs, and without
+# OUBLIETTE_REQUIRE_REPRODUCIBLE that check skips itself and exits 0.
+#
+# check-ci-parity.py reads both this list and the workflow, and fails when the workflow
+# sets one that is not here.
+
+REQUIRE_FLAGS="OUBLIETTE_REQUIRE_CRYPTSETUP OUBLIETTE_REQUIRE_E2E \
+OUBLIETTE_REQUIRE_XORRISO OUBLIETTE_REQUIRE_GRUB OUBLIETTE_REQUIRE_QEMU \
+OUBLIETTE_REQUIRE_IMAGE OUBLIETTE_REQUIRE_EXFAT OUBLIETTE_REQUIRE_NODE \
+OUBLIETTE_REQUIRE_REPRODUCIBLE OUBLIETTE_KEEP_WORK"
+
+# --- output ---------------------------------------------------------------------------
 
 if [ -t 1 ]; then
     C_OK=$(printf '\033[32m'); C_BAD=$(printf '\033[31m')
@@ -62,6 +87,7 @@ else
 fi
 
 section() {
+    [ "$MODE" = "run" ] || return 0
     printf '\n%s== %s ==%s\n' "$C_HEAD" "$1" "$C_OFF"
 }
 
@@ -84,21 +110,34 @@ say_skip() {
     printf '  %sskip%s  %s %s(needs %s)%s\n' "$C_SKIP" "$C_OFF" "$1" "$C_SKIP" "$2" "$C_OFF"
 }
 
-# --- what this machine can do -------------------------------------------------------
-
-have() {
-    command -v "$1" > /dev/null 2>&1
-}
+# --- privilege ------------------------------------------------------------------------
 
 is_root() {
     [ "$(id -u)" = "0" ]
 }
 
+have() {
+    command -v "$1" > /dev/null 2>&1
+}
+
+# Run a command with the privilege the checks run with. Probes go through this too: the
+# first version probed /dev/mapper/control as the invoking user while the tests it
+# gated ran under sudo, so a machine with working device-mapper was told it had none.
+as_root() {
+    if is_root; then
+        env "PATH=$PATH" "$@"
+    else
+        sudo -E env "PATH=$PATH" "$@"
+    fi
+}
+
+# --- capability probes ------------------------------------------------------------------
+
 # Read-only and guarded by -c, exactly as the workflow's own probe is: the `3<>` form
-# would create a regular file at that path on a machine without the control node, and
+# would create a regular file at that path on a machine without the control node and
 # then answer "usable" for the rest of the run. See tests/lib-device-mapper.sh.
 have_device_mapper() {
-    [ -c /dev/mapper/control ] && (exec 3< /dev/mapper/control) 2> /dev/null
+    as_root sh -c '[ -c /dev/mapper/control ] && exec 3< /dev/mapper/control' 2> /dev/null
 }
 
 have_exfat_mount() {
@@ -110,58 +149,26 @@ have_musl_target() {
     rustup target list --installed 2> /dev/null | grep -q x86_64-unknown-linux-musl
 }
 
-# --- running a check ----------------------------------------------------------------
-
-# run <name> <capability-description-or-empty> <command...>
-#
-# An empty second argument means the prerequisites are met. A non-empty one names what
-# is missing and the check is skipped -- unless --require-all, where a missing
-# prerequisite is a failure, because on a machine that is supposed to have everything,
-# not having it is the finding.
-run_check() {
-    name=$1
-    missing=$2
-    shift 2
-    if [ -n "$missing" ]; then
-        if [ "$REQUIRE_ALL" = "1" ]; then
-            say_fail "$name (--require-all, and this machine has no $missing)"
-        else
-            say_skip "$name" "$missing"
-        fi
-        return 0
-    fi
-    if [ "$LIST_ONLY" = "1" ]; then
-        printf '  %s\n' "$name"
-        return 0
-    fi
-    if "$@" > "$LOG" 2>&1; then
-        say_ok "$name"
-    else
-        say_fail "$name"
-        printf '%s--- last 25 lines ---%s\n' "$C_BAD" "$C_OFF"
-        tail -25 "$LOG" | sed 's/^/      /'
-    fi
+have_ovmf() {
+    ls /usr/share/*/OVMF_CODE*.fd > /dev/null 2>&1
 }
 
-# The require flags the workflow sets. Exported for every suite this runs, so that a
-# suite finding its tools missing fails here exactly as it would there; what this script
-# decides is whether to invoke the suite at all.
-export_require_flags() {
-    OUBLIETTE_REQUIRE_CRYPTSETUP=1
-    OUBLIETTE_REQUIRE_E2E=1
-    OUBLIETTE_REQUIRE_XORRISO=1
-    OUBLIETTE_REQUIRE_GRUB=1
-    OUBLIETTE_REQUIRE_QEMU=1
-    OUBLIETTE_REQUIRE_IMAGE=1
-    OUBLIETTE_REQUIRE_EXFAT=1
-    OUBLIETTE_REQUIRE_NODE=1
-    export OUBLIETTE_REQUIRE_CRYPTSETUP OUBLIETTE_REQUIRE_E2E OUBLIETTE_REQUIRE_XORRISO
-    export OUBLIETTE_REQUIRE_GRUB OUBLIETTE_REQUIRE_QEMU OUBLIETTE_REQUIRE_IMAGE
-    export OUBLIETTE_REQUIRE_EXFAT OUBLIETTE_REQUIRE_NODE
-}
+# --- the checks themselves --------------------------------------------------------------
 
+# `git ls-files | grep ... || true` hides a failure of git itself: the pipeline's status
+# is grep's, and `|| true` flattens "no match" and "git died" into the same 0. So the
+# listing is taken first, on its own, and an empty listing from a working git is told
+# apart from git not working.
 no_prebuilt_binaries() {
-    hits=$(git ls-files | grep -Ei '\.(efi|exe|dll|so|a|o|bin|img|iso|ko)$' || true)
+    listing=$(git ls-files) || {
+        echo "git ls-files failed, so nothing was checked"
+        return 1
+    }
+    [ -n "$listing" ] || {
+        echo "git ls-files returned nothing, which cannot be right in this repository"
+        return 1
+    }
+    hits=$(printf '%s\n' "$listing" | grep -Ei '\.(efi|exe|dll|so|a|o|bin|img|iso|ko)$') || true
     if [ -n "$hits" ]; then
         echo "prebuilt binary artifacts committed to the tree:"
         echo "$hits"
@@ -173,10 +180,12 @@ no_prebuilt_binaries() {
 shellcheck_everything() {
     found=$(find boot scripts image tests -type f \
         \( -name '*.sh' -o -name 'oubliette-askpass' -o -path '*/usr/local/bin/*' \) \
-        2> /dev/null || true)
+        2> /dev/null) || true
     if [ -z "$found" ]; then
-        echo "no shell scripts yet"
-        return 0
+        # The workflow prints "no shell scripts yet" and passes. Here that would mean
+        # the find broke, since this repository certainly has them.
+        echo "found no shell scripts, which cannot be right in this repository"
+        return 1
     fi
     echo "$found"
     # shellcheck disable=SC2086
@@ -187,23 +196,77 @@ rustdoc_builds() {
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 }
 
-as_root() {
-    if is_root; then
-        env "PATH=$PATH" "$@"
+build_the_image() {
+    as_root env OUBLIETTE_KEEP_WORK=1 ./image/build.sh
+}
+
+# A wrapper function cannot be compared with the workflow's command text, so the check
+# that uses one says which workflow step it stands for. The claim is checked:
+# check-ci-parity.py fails if the named step does not exist, so a renamed step shows up
+# here rather than silently covering nothing.
+covers() {
+    [ "$MODE" = "manifest" ] && printf 'for %s\n' "$1"
+    return 0
+}
+
+# --- running one check -------------------------------------------------------------------
+
+# run_check <name> <what-is-missing-or-empty> <command...>
+run_check() {
+    name=$1
+    missing=$2
+    shift 2
+
+    if [ "$#" -eq 0 ]; then
+        # An empty command is a mistake in this script, not a passing check. `if "$@"`
+        # with nothing in "$@" is a null command and succeeds, so this used to print
+        # `ok` -- which is how a dropped line continuation turns a check green.
+        say_fail "$name (this script invoked it with no command -- a bug in scripts/ci.sh)"
+        return 0
+    fi
+
+    if [ "$MODE" = "manifest" ]; then
+        printf 'cmd %s\n' "$*"
+        return 0
+    fi
+
+    if [ "$MODE" = "list" ]; then
+        if [ -n "$missing" ]; then
+            printf '  %-58s needs %s\n' "$name" "$missing"
+        else
+            printf '  %-58s ready\n' "$name"
+        fi
+        return 0
+    fi
+
+    if [ -n "$missing" ]; then
+        if [ "$REQUIRE_ALL" = "1" ]; then
+            say_fail "$name (--require-all, and this machine has no $missing)"
+        else
+            say_skip "$name" "$missing"
+        fi
+        return 0
+    fi
+
+    if "$@" > "$LOG" 2>&1; then
+        say_ok "$name"
     else
-        sudo -E env "PATH=$PATH" "$@"
+        say_fail "$name"
+        printf '%s--- last 25 lines ---%s\n' "$C_BAD" "$C_OFF"
+        tail -25 "$LOG" | sed 's/^/      /'
     fi
 }
 
-# --- arguments ----------------------------------------------------------------------
+# --- arguments ------------------------------------------------------------------------
 
 for arg in "$@"; do
     case "$arg" in
         --with-image) WITH_IMAGE=1 ;;
         --require-all) REQUIRE_ALL=1 ;;
-        --list) LIST_ONLY=1 ;;
+        --list) MODE=list ;;
+        --manifest) MODE=manifest; WITH_IMAGE=1 ;;
         -h | --help)
-            sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -217,95 +280,97 @@ done
 LOG=$(mktemp)
 trap 'rm -f "$LOG"' EXIT
 
-export_require_flags
+# Exported for every suite below, so one that cannot find its tools fails here exactly
+# as it would on a runner. What this script decides is whether to invoke a suite at all.
+for flag in $REQUIRE_FLAGS; do
+    export "$flag=1"
+done
 
-# --- what is available --------------------------------------------------------------
-
-NO_CARGO=''
-have cargo || NO_CARGO='cargo'
-NO_PYTHON=''
-have python3 || NO_PYTHON='python3'
-NO_SHELLCHECK=''
-have shellcheck || NO_SHELLCHECK='shellcheck'
-NO_DENY=''
-have cargo-deny || NO_DENY='cargo-deny'
-NO_NODE=''
-have node || NO_NODE='node'
-NO_GRUB=''
-have grub-script-check || NO_GRUB='grub-script-check'
-NO_XORRISO=''
-have xorriso || NO_XORRISO='xorriso'
-NO_CRYPTSETUP=''
-have cryptsetup || NO_CRYPTSETUP='cryptsetup'
-NO_QEMU=''
-{ have qemu-system-x86_64 && ls /usr/share/*/OVMF_CODE*.fd > /dev/null 2>&1; } ||
-    NO_QEMU='qemu-system-x86_64 and OVMF'
-NO_MUSL=''
-have_musl_target || NO_MUSL='the x86_64-unknown-linux-musl target'
-NO_MMDEBSTRAP=''
-have mmdebstrap || NO_MMDEBSTRAP='mmdebstrap'
-
-# The root-only capabilities. Each is reported as the thing it actually needs, so a
-# skip names something a reader can go and install or arrange.
-NO_ROOT=''
-{ is_root || have sudo; } || NO_ROOT='root or sudo'
-NO_LOOP="$NO_ROOT"
-[ -n "$NO_LOOP" ] || have losetup || NO_LOOP='losetup'
-NO_DM="$NO_LOOP"
-[ -n "$NO_DM" ] || have_device_mapper || NO_DM='device-mapper (/dev/mapper/control)'
-NO_EXFAT="$NO_DM"
-[ -n "$NO_EXFAT" ] || have_exfat_mount || NO_EXFAT='a way to mount exFAT'
-
-printf '%soubliette: the CI workflow, run here%s\n' "$C_HEAD" "$C_OFF"
-printf 'repository %s at %s\n' "$ROOT" "$(git rev-parse --short HEAD 2> /dev/null || echo '?')"
-if [ "$REQUIRE_ALL" = "1" ]; then
-    printf 'a skipped check counts as a failure (--require-all)\n'
+if [ "$MODE" = "manifest" ]; then
+    for flag in $REQUIRE_FLAGS; do
+        printf 'env %s\n' "$flag"
+    done
 fi
 
-# --- job: format, lint, unit tests ---------------------------------------------------
+# --- what this machine can do -----------------------------------------------------------
+
+NO_CARGO=''; NO_PYTHON=''; NO_SHELLCHECK=''; NO_DENY=''; NO_NODE=''
+NO_GRUB=''; NO_XORRISO=''; NO_CRYPTSETUP=''; NO_QEMU=''; NO_MUSL=''; NO_MMDEBSTRAP=''
+NO_ROOT=''; NO_LOOP=''; NO_DM=''; NO_EXFAT=''
+
+if [ "$MODE" != "manifest" ]; then
+    have cargo || NO_CARGO='cargo'
+    have python3 || NO_PYTHON='python3'
+    have shellcheck || NO_SHELLCHECK='shellcheck'
+    have cargo-deny || NO_DENY='cargo-deny'
+    have node || NO_NODE='node'
+    have grub-script-check || NO_GRUB='grub-script-check'
+    have xorriso || NO_XORRISO='xorriso'
+    have cryptsetup || NO_CRYPTSETUP='cryptsetup'
+    { have qemu-system-x86_64 && have_ovmf; } || NO_QEMU='qemu-system-x86_64 and OVMF'
+    have_musl_target || NO_MUSL='the x86_64-unknown-linux-musl target'
+    have mmdebstrap || NO_MMDEBSTRAP='mmdebstrap'
+
+    { is_root || have sudo; } || NO_ROOT='root or sudo'
+    NO_LOOP="$NO_ROOT"
+    [ -n "$NO_LOOP" ] || have losetup || NO_LOOP='losetup'
+    NO_DM="$NO_LOOP"
+    [ -n "$NO_DM" ] || have_device_mapper || NO_DM='device-mapper (/dev/mapper/control)'
+    NO_EXFAT="$NO_DM"
+    [ -n "$NO_EXFAT" ] || have_exfat_mount || NO_EXFAT='a way to mount exFAT'
+fi
+
+if [ "$MODE" = "run" ]; then
+    printf '%soubliette: the CI workflow, run here%s\n' "$C_HEAD" "$C_OFF"
+    printf 'repository %s at %s\n' "$ROOT" "$(git rev-parse --short HEAD 2> /dev/null || echo '?')"
+    [ "$REQUIRE_ALL" = "1" ] && printf 'a skipped check counts as a failure (--require-all)\n'
+fi
+
+# --- job: format, lint, unit tests -------------------------------------------------------
 
 section 'format, lint, unit tests'
-run_check 'cargo fmt --all -- --check' "$NO_CARGO" cargo fmt --all -- --check
-run_check 'cargo clippy --workspace --all-targets -- -D warnings' "$NO_CARGO" \
+run_check 'formatting' "$NO_CARGO" cargo fmt --all -- --check
+run_check 'clippy, warnings denied' "$NO_CARGO" \
     cargo clippy --workspace --all-targets -- -D warnings
-run_check 'cargo test --workspace --lib --bins' "${NO_CARGO:-$NO_NODE}" \
-    cargo test --workspace --lib --bins
+run_check 'unit tests' "${NO_CARGO:-$NO_NODE}" cargo test --workspace --lib --bins
+covers 'the docs build with no broken links'
 run_check 'the docs build with no broken links' "$NO_CARGO" rustdoc_builds
 
-# --- job: documentation checks -------------------------------------------------------
+# --- job: documentation checks -------------------------------------------------------------
 
 section 'documentation checks'
 run_check 'relative links resolve' "$NO_PYTHON" python3 scripts/check-doc-links.py
-run_check 'counted claims in the docs match the repository' "$NO_PYTHON" \
-    python3 scripts/check-doc-facts.py
-run_check 'no message carries a run of spaces mid-sentence' "$NO_PYTHON" \
-    python3 scripts/check-messages.py
-run_check 'shell functions are defined before they are called' "$NO_PYTHON" \
-    python3 scripts/check-shell-order.py
+run_check 'counted claims match the repository' "$NO_PYTHON" python3 scripts/check-doc-facts.py
+run_check 'no message carries a run of spaces' "$NO_PYTHON" python3 scripts/check-messages.py
+run_check 'shell functions defined before called' "$NO_PYTHON" python3 scripts/check-shell-order.py
 # Self-referential on purpose: this is the check that notices when a check has been
-# added to the workflow and not to this script, and the place a person is most likely
-# to find out is while running this script.
-run_check 'the local runner covers every check the workflow runs' "$NO_PYTHON" \
-    python3 scripts/check-ci-parity.py
+# added to the workflow and not to this script, and running this script is where a
+# person is most likely to find out.
+run_check 'the local runner covers the workflow' "$NO_PYTHON" python3 scripts/check-ci-parity.py
 
-# --- job: shell scripts --------------------------------------------------------------
+# --- job: shell scripts ---------------------------------------------------------------------
 
 section 'shell scripts'
-run_check 'shellcheck' "$NO_SHELLCHECK" shellcheck_everything
+covers 'shellcheck'
+run_check 'shellcheck every script' "$NO_SHELLCHECK" shellcheck_everything
 run_check 'shellcheck the test harness' "$NO_SHELLCHECK" shellcheck tests/askpass_hook.sh
-run_check 'the duress hook behaves, against a stubbed helper' '' \
+run_check 'the duress hook, against a stubbed helper' '' \
     ./tests/askpass_hook.sh boot/initramfs/oubliette-askpass
 
-# --- job: dependency policy ----------------------------------------------------------
+# --- job: dependency policy -------------------------------------------------------------------
 
 section 'dependency policy'
+# The workflow runs cargo-deny through EmbarkStudios' action; the same check, locally,
+# is the tool it wraps.
+covers 'cargo-deny'
 run_check 'cargo-deny' "${NO_CARGO:-$NO_DENY}" cargo deny check
+covers 'no prebuilt binaries in tree'
 run_check 'no prebuilt binaries in tree' '' no_prebuilt_binaries
 
-# --- job: integration against real cryptsetup ----------------------------------------
+# --- job: integration against real cryptsetup -----------------------------------------------------
 
 section 'integration against real cryptsetup'
-run_check 'validate generated GRUB configs with GRUB own parser' "${NO_CARGO:-$NO_GRUB}" \
+run_check 'generated GRUB configs parse' "${NO_CARGO:-$NO_GRUB}" \
     cargo test -p oubliette-boot --test grub_syntax
 run_check 'probe real ISO images' "${NO_CARGO:-$NO_XORRISO}" \
     cargo test -p oubliette-iso --test real_images
@@ -316,34 +381,47 @@ run_check 'end to end on a loop device' "${NO_CARGO:-$NO_DM}" \
 run_check 'build the command-line tool' "$NO_CARGO" cargo build -p oubliette-cli
 run_check 'build the static initramfs helper' "${NO_CARGO:-$NO_MUSL}" \
     cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
-run_check 'the whole duress chain, through the static helper' "$NO_DM" \
-    as_root ./tests/duress_e2e.sh
+run_check 'the duress chain, through the static helper' "$NO_DM" as_root ./tests/duress_e2e.sh
 # Device-mapper, not merely root: its last phase unpacks the archive into a chroot and
-# runs the casper hook there, and that hook opens a container. The script does report
-# the gap itself and the nine checks before it still run -- but it is invoked here with
-# OUBLIETTE_REQUIRE_E2E set, which turns that report into the failure it is on a runner.
-# Running it anyway and printing "ok" for a run that stopped short is the exact thing
-# this script is written not to do.
-run_check 'the initramfs archive, through GNU cpio and the real hooks' "$NO_DM" \
-    as_root ./tests/initramfs_archive.sh
-run_check 'copy images onto a stick and read them back' "$NO_EXFAT" \
-    as_root ./tests/payload_e2e.sh
+# runs the casper hook there, and that hook opens a container. Nine checks before it
+# would still run, but it is invoked with OUBLIETTE_REQUIRE_E2E set, which turns the
+# gap into the failure it is on a runner -- and printing `ok` for a run that stopped
+# short is the thing this script exists not to do.
+run_check 'the initramfs archive, through GNU cpio' "$NO_DM" as_root ./tests/initramfs_archive.sh
+run_check 'copy images onto a stick and read them back' "$NO_EXFAT" as_root ./tests/payload_e2e.sh
 run_check 'boot a provisioned stick under UEFI firmware' "${NO_DM:-$NO_QEMU}" \
     as_root ./tests/qemu_boot.sh
 
-# --- job: build the installer image and boot it --------------------------------------
+# --- job: build the installer image and boot it ------------------------------------------------
 
 section 'build the installer image and boot it'
 if [ "$WITH_IMAGE" = "0" ]; then
-    say_skip 'the whole image job' '--with-image (it takes about half an hour)'
+    say_skip 'the whole image job' '--with-image (about half an hour)'
 else
-    run_check 'build the image' "${NO_MMDEBSTRAP:-$NO_ROOT}" as_root ./image/build.sh
-    run_check 'boot it under UEFI firmware' "${NO_QEMU:-$NO_ROOT}" as_root ./tests/image_boot.sh
-    run_check 'the image is reproducible from the same root filesystem' "$NO_ROOT" \
+    IMAGE_GATE="${NO_MMDEBSTRAP:-$NO_ROOT}"
+    covers 'build the image'
+    run_check 'build the image' "$IMAGE_GATE" build_the_image
+    # Both of these read what the build produced, so a build that did not run or did
+    # not pass leaves them with nothing to read. The workflow gets this for free --
+    # a failed step ends the job -- and here it has to be said out loud, or they report
+    # on an image from some previous run, or on no image at all.
+    if [ "$MODE" = "run" ] && [ -z "$IMAGE_GATE" ] && [ "$FAILED" -eq 0 ]; then
+        IMAGE_BUILT=yes
+    fi
+    [ "$MODE" = "run" ] || IMAGE_BUILT=yes
+    NO_IMAGE=''
+    [ "$IMAGE_BUILT" = "yes" ] || NO_IMAGE='an image this run actually built'
+    run_check 'boot the image under UEFI firmware' "${NO_IMAGE:-${NO_QEMU:-$NO_ROOT}}" \
+        as_root ./tests/image_boot.sh
+    run_check 'the image is reproducible from the same root' "${NO_IMAGE:-$NO_ROOT}" \
         as_root ./scripts/check-reproducible.sh
 fi
 
-# --- what happened -------------------------------------------------------------------
+# --- what happened -----------------------------------------------------------------------------
+
+if [ "$MODE" != "run" ]; then
+    exit 0
+fi
 
 section 'summary'
 printf '  %s%s passed%s' "$C_OK" "$PASSED" "$C_OFF"
@@ -351,13 +429,9 @@ printf '  %s%s passed%s' "$C_OK" "$PASSED" "$C_OFF"
 [ "$SKIPPED" -gt 0 ] && printf ', %s%s skipped%s' "$C_SKIP" "$SKIPPED" "$C_OFF"
 printf '\n'
 
-if [ "$FAILED" -gt 0 ]; then
-    printf '\n%sfailed:%s%s\n' "$C_BAD" "$C_OFF" "$FAILED_NAMES"
-fi
-
-if [ "$SKIPPED" -gt 0 ]; then
+[ "$FAILED" -gt 0 ] && printf '\n%sfailed:%s%s\n' "$C_BAD" "$C_OFF" "$FAILED_NAMES"
+[ "$SKIPPED" -gt 0 ] &&
     printf '\n%sskipped -- these were NOT checked:%s%s\n' "$C_SKIP" "$C_OFF" "$SKIPPED_NAMES"
-fi
 
 if [ "$FAILED" -gt 0 ]; then
     printf '\n%sred.%s\n' "$C_BAD" "$C_OFF"

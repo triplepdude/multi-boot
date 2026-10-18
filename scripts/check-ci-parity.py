@@ -1,119 +1,224 @@
 #!/usr/bin/env python3
-"""Every command the CI workflow runs must also be run by `scripts/ci.sh`.
+"""`scripts/ci.sh` must run every check `.github/workflows/ci.yml` runs.
 
-The workflow and the local runner are two implementations of one list of checks, and
-two implementations drift. The way they drift is always the same direction: a check is
-added to `.github/workflows/ci.yml` because that is where CI lives, and nobody adds it
-to the script, so the script keeps printing green for a smaller and smaller set.
+The workflow and the local runner are two implementations of one list, and two
+implementations drift. The drift has a direction: a check is added to the workflow,
+because that is where CI lives, and the script keeps printing green for a smaller set
+than it used to.
 
-So this reads the `run:` steps out of the workflow, reduces each to the commands it
-invokes, and requires each of those to appear in `scripts/ci.sh`. It does not check the
-reverse: the script is allowed to do more, and does -- it has to decide what this
-machine can run, which the workflow never has to.
+# How this one works, and why the first one did not
 
-What it deliberately does not do is compare the commands character for character. The
-script wraps root commands in a helper and splits long ones across lines, so an exact
-match would fail on formatting and get silenced. It matches on the distinctive part:
-the program and its subcommand or script path.
+The first version of this file reduced the workflow's commands to regexes and looked
+for each in the *text* of `scripts/ci.sh`. An audit took it apart:
+
+  * the haystack was the whole file with whitespace collapsed, so a `run_check` display
+    name satisfied the search. Several display names were the command string verbatim.
+    A check could be deleted outright and this still passed -- which is the one thing
+    it exists to prevent.
+  * environment was never compared at all, so the workflow setting
+    OUBLIETTE_REQUIRE_REPRODUCIBLE and OUBLIETTE_KEEP_WORK as *step* env went unnoticed
+    and the reproducibility check skipped itself while the script printed `ok`.
+  * the command pattern was an allowlist of shapes, so a step of a shape nobody had
+    thought of was simply invisible.
+  * comments in the workflow matched it, producing demands to add prose to a script.
+
+So this version does not read either file as text. It parses the workflow as YAML and
+asks `scripts/ci.sh --manifest` what it will run -- a manifest the script prints from
+the same table it executes, so it cannot describe something it does not do. Then it
+compares two lists.
+
+Every workflow step must be accounted for: matched in the manifest, or named in
+EXEMPT below with a reason. An exemption that matches nothing is itself an error,
+because a stale exemption is how a check disappears quietly.
 """
 
 import re
+import subprocess
 import sys
 from pathlib import Path
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover - depends on the machine, not the code
+    print(
+        "this needs PyYAML (python3 -m pip install pyyaml, or apt install python3-yaml).\n"
+        "It is not optional: without it this check cannot run, and a check that\n"
+        "skips itself is the thing it exists to catch.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 REPO = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO / ".github/workflows/ci.yml"
 SCRIPT = REPO / "scripts/ci.sh"
 
-# Steps that are setup rather than checking: installing packages, adding a target,
-# freeing disk, printing versions. The script does not reproduce them because on a
-# developer machine they are the machine's own business -- and `ci.sh` reports what is
-# missing by name instead of installing it.
-SETUP = re.compile(
-    r"apt-get|rustup target add|rm -rf /usr/share|df -h|--version|"
-    r"modprobe|/proc/filesystems|mount\.exfat-fuse|echo |ls -l|wc -l|awk |"
-    r"OUBLIETTE_KEEP_WORK|set -euo"
+# Steps the local runner deliberately does not reproduce, each with the reason. These
+# are setup on a throwaway runner and somebody's own machine here: this script reports
+# a missing tool by name rather than installing it, and nobody wants a check script
+# apt-getting things or deleting /usr/share/dotnet.
+#
+# Matched against the step's name, or against its `uses:` when it has no name.
+EXEMPT = {
+    "actions/checkout": "the local tree is already checked out",
+    "dtolnay/rust-toolchain": "the local toolchain is whatever the machine has",
+    "Swatinem/rust-cache": "caching is a runner concern",
+    "actions/upload-artifact": "artifacts are for the runner's retention, not a local run",
+    "install the tools provisioning shells out to": "reported as missing, never installed",
+    "install the build tools": "reported as missing, never installed",
+    "free up disk space": "nobody's development machine wants /usr/share/dotnet deleted",
+    "add the musl target": "reported as missing, never installed",
+    "whether device-mapper is available": "the script probes this itself, to gate on it",
+    "how exFAT will be mounted": "the script probes this itself, to gate on it",
+    "record tool versions": "diagnostic output, not a check",
+    "what went into it": "diagnostic output, not a check",
+}
+
+# Commands inside a `run:` block that are shell plumbing rather than a check.
+PLUMBING = re.compile(
+    r"^\s*$|^(set|if|then|else|elif|fi|for|do|done|while|echo|printf|exit|ls|df|cat"
+    r"|sudo apt-get|apt-get|rustup|rm|awk|wc|grep|sed|hits=|found=|sudo rm|sudo sh"
+    r"|sudo modprobe|\}|\{|#)"
 )
 
-# The distinctive head of a command: `cargo test -p name --test thing`, `./tests/x.sh`,
-# `python3 scripts/x.py`, `shellcheck`.
-INTERESTING = re.compile(
-    r"(?:^|\s)(?:sudo -E env \"PATH=\$PATH\" )?"
-    r"(\./tests/[\w.-]+\.sh"
-    r"|\./scripts/[\w.-]+\.sh"
-    r"|\./image/build\.sh"
-    r"|python3 scripts/[\w.-]+\.py"
-    r"|cargo (?:test|clippy|fmt|doc|build|deny)[^\n|&;]*"
-    r"|shellcheck[^\n|&;]*)"
-)
+
+def workflow_steps() -> list[dict]:
+    """Every step of every job, as dicts with name/run/uses/env."""
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        for step in job.get("steps") or []:
+            steps.append(
+                {
+                    "job": job_name,
+                    "name": step.get("name") or step.get("uses") or "(unnamed)",
+                    "run": step.get("run") or "",
+                    "uses": step.get("uses") or "",
+                    "env": step.get("env") or {},
+                }
+            )
+    return steps
 
 
-def commands_in_workflow() -> list[tuple[str, str]]:
-    """Each (step name, command) the workflow runs that is a check rather than setup."""
-    # Comments out first. The workflow is heavily commented and several of those
-    # comments name the very tools the pattern below looks for -- "neither bash -n nor
-    # shellcheck catches it" is prose, not a step. Matching it would have produced a
-    # demand to add a sentence to the script.
-    text = "\n".join(
-        line for line in WORKFLOW.read_text(encoding="utf-8").splitlines()
-        if not line.lstrip().startswith("#")
-    )
-    out: list[tuple[str, str]] = []
-    step_name = "(unnamed)"
-    for block in text.split("\n      - "):
-        m = re.search(r"name:\s*(.+)", block)
-        if m:
-            step_name = m.group(1).strip()
-        for cmd in INTERESTING.findall(block):
-            cmd = cmd.strip()
-            if SETUP.search(cmd):
-                continue
-            out.append((step_name, cmd))
+def workflow_env(doc_env: dict, steps: list[dict]) -> set[str]:
+    """Every OUBLIETTE_* the workflow sets, top-level and per step."""
+    names = {k for k in doc_env if k.startswith("OUBLIETTE_")}
+    for step in steps:
+        names |= {k for k in step["env"] if k.startswith("OUBLIETTE_")}
+    return names
+
+
+def commands_in(run_block: str) -> list[str]:
+    """The lines of a `run:` block that invoke something worth checking for."""
+    out = []
+    for raw in run_block.splitlines():
+        line = raw.strip()
+        if not line or PLUMBING.match(line):
+            continue
+        out.append(line)
     return out
 
 
 def normalize(cmd: str) -> str:
-    """Reduce a command to what identifies it, so formatting differences do not matter.
-
-    Drops the root wrapper, collapses whitespace, and throws away trailing test-runner
-    arguments -- `-- --test-threads=1` is how the command is run, not which check it is.
-    """
-    cmd = re.sub(r'^sudo -E env "PATH=\$PATH" ', "", cmd)
-    cmd = re.sub(r"\s+", " ", cmd).strip()
-    cmd = re.sub(r"\s+--\s+--test-threads=\d+$", "", cmd)
+    """What identifies a command, so formatting and privilege wrappers do not matter."""
+    cmd = re.sub(r'^sudo -E env "PATH=\$PATH"\s+', "", cmd)
+    cmd = re.sub(r"^as_root\s+", "", cmd)
+    cmd = re.sub(r"^env OUBLIETTE_\w+=\S+\s+", "", cmd)
+    cmd = re.sub(r"\s+--\s+--test-threads=\d+\s*$", "", cmd)
     cmd = re.sub(r"^\./", "", cmd)
+    cmd = re.sub(r"\s+", " ", cmd).strip()
     return cmd
 
 
+def manifest() -> tuple[set[str], set[str], set[str]]:
+    """What scripts/ci.sh says it will run, from the table it runs."""
+    proc = subprocess.run(
+        ["sh", str(SCRIPT), "--manifest"],
+        capture_output=True,
+        text=True,
+        cwd=REPO,
+        check=False,
+    )
+    if proc.returncode != 0:
+        print(f"scripts/ci.sh --manifest failed:\n{proc.stderr}", file=sys.stderr)
+        sys.exit(1)
+    cmds, envs, covers = set(), set(), set()
+    for line in proc.stdout.splitlines():
+        kind, _, rest = line.partition(" ")
+        if kind == "cmd":
+            cmds.add(normalize(rest))
+        elif kind == "env":
+            envs.add(rest.strip())
+        elif kind == "for":
+            covers.add(rest.strip())
+    return cmds, envs, covers
+
+
 def main() -> int:
-    if not WORKFLOW.exists() or not SCRIPT.exists():
-        print(f"missing {WORKFLOW} or {SCRIPT}", file=sys.stderr)
+    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow_steps()
+    if not steps:
+        print("found no steps in the workflow, so this checked nothing", file=sys.stderr)
         return 1
 
-    script = re.sub(r"\s+", " ", SCRIPT.read_text(encoding="utf-8"))
-    wanted = commands_in_workflow()
-    if not wanted:
-        # A regex that matches nothing would pass this file silently forever.
-        print("found no commands in the workflow, so this checked nothing", file=sys.stderr)
+    script_cmds, script_envs, script_covers = manifest()
+    if not script_cmds:
+        print("scripts/ci.sh --manifest listed no commands", file=sys.stderr)
         return 1
 
-    missing = []
-    for step, cmd in wanted:
-        needle = normalize(cmd)
-        if needle and needle not in script:
-            missing.append((step, needle))
+    problems: list[str] = []
+    used_exemptions: set[str] = set()
 
-    if missing:
-        print("the CI workflow runs checks that scripts/ci.sh does not:")
-        for step, needle in missing:
-            print(f"  {step}")
-            print(f"    {needle}")
+    for step in steps:
+        key = next((e for e in EXEMPT if e in step["name"] or e in step["uses"]), None)
+        if key:
+            used_exemptions.add(key)
+            continue
+        if step["name"] in script_covers:
+            # The script runs a wrapper and says so. Recorded as used, so a workflow
+            # step that is renamed or deleted leaves a claim pointing at nothing.
+            script_covers.discard(step["name"])
+            continue
+        if step["uses"]:
+            problems.append(
+                f'{step["job"]}: step "{step["name"]}" uses an action with no local '
+                f"counterpart and no exemption"
+            )
+            continue
+        for cmd in commands_in(step["run"]):
+            if normalize(cmd) not in script_cmds:
+                problems.append(f'{step["job"]}: "{step["name"]}"\n      {normalize(cmd)}')
+
+    missing_env = workflow_env(doc.get("env") or {}, steps) - script_envs
+    for name in sorted(missing_env):
+        problems.append(
+            f"the workflow sets {name} and scripts/ci.sh does not export it "
+            f"(add it to REQUIRE_FLAGS)"
+        )
+
+    for claim in sorted(script_covers):
+        problems.append(
+            f'scripts/ci.sh claims to cover a workflow step named "{claim}", '
+            f"and no such step exists"
+        )
+
+    stale = set(EXEMPT) - used_exemptions
+    for key in sorted(stale):
+        problems.append(
+            f'the exemption "{key}" matches no step in the workflow any more; '
+            f"remove it rather than leaving it to cover something later"
+        )
+
+    if problems:
+        print("scripts/ci.sh and the CI workflow have drifted:")
+        for p in problems:
+            print(f"  {p}")
         print()
-        print("Add them to scripts/ci.sh, or this repository has a local runner that")
-        print("reports green for less than CI checks.")
+        print("Either add it to scripts/ci.sh, or add an exemption with the reason.")
         return 1
 
-    print(f"checked {len(wanted)} workflow commands against scripts/ci.sh")
+    checked = sum(len(commands_in(s["run"])) for s in steps if not s["uses"])
+    print(f"checked {len(steps)} workflow steps, {checked} commands, "
+          f"{len(workflow_env(doc.get('env') or {}, steps))} environment variables")
     print("the local runner covers every check the workflow runs")
     return 0
 
