@@ -50,7 +50,7 @@ const MAX_HEAD: usize = 16 * 1024;
 /// and still small enough that a stuck client cannot exhaust memory.
 const MAX_BODY: usize = 1024 * 1024;
 
-/// How long a client may take to send its request head and body.
+/// How long one read may wait for bytes that never come.
 ///
 /// `read_line` and `read_exact` have no bound of their own, and both run before
 /// `authorize`, so no token was needed to park a thread in one of them for good: a
@@ -59,7 +59,36 @@ const MAX_BODY: usize = 1024 * 1024;
 /// one thread to 401, with nothing reclaimed seven seconds later. The module header
 /// claims every limit here is explicit; the time a connection may hold a thread was
 /// not one of them.
+///
+/// This is per read, which is what a socket timeout is, and it used to be documented as
+/// "how long a client may take to send its request head and body" -- a bound on the
+/// whole request, which it is not and cannot be. [`REQUEST_DEADLINE`] is that bound.
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a client has to deliver its whole request, head and body.
+///
+/// Every byte that arrives refreshes a socket timeout, so [`READ_TIMEOUT`] alone is
+/// satisfied forever by a client that dribbles: `MAX_HEAD` plus `MAX_BODY` is 1,064,960
+/// bytes, and one byte every fourteen seconds delivers that in about 173 days while
+/// holding one of the [`MAX_CONNECTIONS`] slots the whole time. Thirty-two of those and
+/// the page the user is looking at cannot load, with no token needed for any of it.
+///
+/// Thirty seconds: many times what a local page on loopback needs to post a selection
+/// list, and short enough that a wedged connection clears without anyone intervening.
+///
+/// # What this still does not bound
+///
+/// It is checked *between* reads -- before each line of the head and before each chunk
+/// of the body -- and the socket timeout is shrunk to whatever is left of it, so no
+/// single read can outlive the deadline. Inside one `BufRead::read_line` the standard
+/// library loops over its own reads with nothing to interrupt it, so a client sending
+/// bytes with no newline among them can still hold that one call for up to `MAX_HEAD`
+/// reads. Closing that would mean parsing the head byte-wise here rather than with
+/// `read_line`, in the one function where a bounds mistake has already cost a
+/// memory-exhaustion bug, and the client it would stop is a local process on a
+/// single-user live image that could kill this server outright instead. The body, which
+/// is 64 of every 65 bytes of the exposure, is bounded exactly.
+const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long one write to a client may block.
 ///
@@ -294,6 +323,25 @@ pub fn own_hosts(addr: &std::net::SocketAddr) -> Vec<String> {
     hosts
 }
 
+/// The `Origin` values that name this listener.
+///
+/// Derived from [`own_hosts`] rather than written out a second time, which is the whole
+/// of the point. An origin is a scheme and a host, and the two lists were built in
+/// different places and disagreed: `own_hosts` omits the port when it is 80, because a
+/// browser does -- the default port for a scheme is left out of the `Host` header and
+/// out of a serialized origin alike -- and it has a test saying so. The hand-written
+/// origin list did not. It held `http://127.0.0.1:80` and `http://localhost:80`, while a
+/// page served on `--port 80` sends `Origin: http://127.0.0.1`, so nothing matched and
+/// [`authorize`] refused every POST from the installer's own page as foreign: a UI that
+/// loads and whose every button fails with "this request did not come from the
+/// installer's own page". It also left out `[::1]`, which `own_hosts` accepts.
+pub fn own_origins(addr: &std::net::SocketAddr) -> Vec<String> {
+    own_hosts(addr)
+        .iter()
+        .map(|h| format!("http://{h}"))
+        .collect()
+}
+
 /// Decide whether an `/api/` request may proceed.
 ///
 /// Separate from the server loop so it can be tested directly; the rules are in this
@@ -369,10 +417,46 @@ impl From<std::io::Error> for ReadError {
     }
 }
 
-/// Read one request off a connection.
+/// Read one request off a connection, within [`REQUEST_DEADLINE`].
 fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Request, ReadError> {
+    read_request_within(stream, REQUEST_DEADLINE)
+}
+
+/// What is left of the whole-request budget, applied to the socket before the next read.
+///
+/// Shrinking the socket timeout to the remainder is what keeps a single read from
+/// outliving the deadline: without it the last read of a request that has already used
+/// 29 of its 30 seconds would still get a fresh [`READ_TIMEOUT`].
+fn bound_next_read(
+    stream: &BufReader<&TcpStream>,
+    started: std::time::Instant,
+    deadline: std::time::Duration,
+) -> Result<(), ReadError> {
+    let left = deadline
+        .checked_sub(started.elapsed())
+        .ok_or(ReadError::TimedOut)?;
+    if left.is_zero() {
+        return Err(ReadError::TimedOut);
+    }
+    stream
+        .get_ref()
+        .set_read_timeout(Some(left.min(READ_TIMEOUT)))
+        .map_err(ReadError::Io)?;
+    Ok(())
+}
+
+/// [`read_request`], with the whole-request budget as an argument.
+///
+/// Separate only so a test can use a budget measured in milliseconds: proving that a
+/// dribbling client is cut off should not take [`REQUEST_DEADLINE`] to do it.
+fn read_request_within(
+    stream: &mut BufReader<&TcpStream>,
+    deadline: std::time::Duration,
+) -> Result<Request, ReadError> {
+    let started = std::time::Instant::now();
     let mut head = String::new();
     loop {
+        bound_next_read(stream, started, deadline)?;
         // What is left of the head budget, and the read is bounded by it.
         //
         // `BufRead::read_line` reads until a newline or end of input with no bound of
@@ -431,9 +515,22 @@ fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Request, ReadError
     if len > MAX_BODY {
         return Err(ReadError::BodyTooBig);
     }
+    // In chunks rather than one `read_exact`, so the deadline is re-checked as the body
+    // arrives. `read_exact` loops inside the standard library, and every byte that
+    // arrives refreshes the socket timeout, so a client feeding one byte at a time held
+    // this call -- and its thread, and its megabyte of buffer -- for as long as it cared
+    // to. That is the half of `REQUEST_DEADLINE` that can be bounded exactly, and it is
+    // 64 of every 65 bytes a request may carry.
     let mut body = vec![0u8; len];
-    if len > 0 {
-        stream.read_exact(&mut body)?;
+    let mut filled = 0;
+    while filled < len {
+        bound_next_read(stream, started, deadline)?;
+        let n = stream.read(&mut body[filled..])?;
+        if n == 0 {
+            // The client closed before delivering what its Content-Length promised.
+            return Err(ReadError::Malformed);
+        }
+        filled += n;
     }
 
     Ok(Request {
@@ -502,13 +599,7 @@ pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 /// handful at a time. `token` guards every path starting `/api/`.
 pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
     let (own_origins, own_hosts) = match listener.local_addr() {
-        Ok(addr) => (
-            vec![
-                format!("http://{addr}"),
-                format!("http://localhost:{}", addr.port()),
-            ],
-            own_hosts(&addr),
-        ),
+        Ok(addr) => (own_origins(&addr), own_hosts(&addr)),
         // Fails closed: with no address to compare against, nothing matches and every
         // request with an `Origin` or a `Host` is refused.
         Err(_) => (Vec::new(), Vec::new()),
@@ -832,6 +923,250 @@ mod tests {
             };
             assert_eq!(host_is_ours(&r, &hosts), Ok(()), "{host}");
         }
+    }
+
+    #[test]
+    fn an_origin_may_leave_a_default_port_off_as_a_browser_leaves_it_off() {
+        /* The `Host` list handled this and had a test for it; the origin list was
+         * written out separately, two lines of `format!` in `serve`, and did not. A
+         * browser leaves the default port for a scheme out of both -- so a page served
+         * on `--port 80` sends `Origin: http://127.0.0.1` with no port, which matched
+         * neither `http://127.0.0.1:80` nor `http://localhost:80`.
+         *
+         * `authorize` then refused it as a foreign origin. Browsers send `Origin` on
+         * every POST, including same-origin ones, and POST is where a provisioning run
+         * is started: the installer's page would load and every button on it would fail
+         * with "this request did not come from the installer's own page". */
+        let origins = own_origins(&"127.0.0.1:80".parse().unwrap());
+        let post = |origin: &str| Request {
+            method: "POST".into(),
+            path: "/api/start".into(),
+            headers: vec![
+                ("origin".into(), origin.to_string()),
+                (TOKEN_HEADER.into(), "tok".into()),
+            ],
+            ..Default::default()
+        };
+        for origin in [
+            "http://127.0.0.1",
+            "http://localhost",
+            "http://[::1]",
+            "http://127.0.0.1:80",
+        ] {
+            assert_eq!(
+                authorize(&post(origin), "tok", &origins),
+                Ok(()),
+                "a page on port 80 sends {origin:?} and this is its own request"
+            );
+        }
+        // And nothing was loosened on the way: a foreign origin is still foreign, and
+        // the near-miss that a prefix comparison would have let through still fails.
+        for origin in [
+            "http://evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://127.0.0.1:81",
+            "https://127.0.0.1",
+        ] {
+            assert_eq!(
+                authorize(&post(origin), "tok", &origins),
+                Err(Refusal::ForeignOrigin),
+                "origin {origin:?} should not have been accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_origin_list_and_the_host_list_cannot_disagree() {
+        /* The bug above was not a missing case, it was two lists of the same thing
+         * maintained in two places. Asserted as a relationship rather than as a set of
+         * strings, so a spelling added to one has to appear in the other or this fails.
+         */
+        for port in [80u16, 443, 7865, 8080] {
+            let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let hosts = own_hosts(&addr);
+            let origins = own_origins(&addr);
+            assert_eq!(
+                origins.len(),
+                hosts.len(),
+                "port {port}: {} hosts but {} origins",
+                hosts.len(),
+                origins.len()
+            );
+            for host in &hosts {
+                assert!(
+                    origins.contains(&format!("http://{host}")),
+                    "port {port}: host {host:?} has no matching origin in {origins:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dribbling_client_is_cut_off_by_the_whole_request_deadline() {
+        /* A socket timeout is refreshed by every byte that arrives, so READ_TIMEOUT
+         * alone was satisfied forever by a client sending one byte at a time: MAX_HEAD
+         * plus MAX_BODY at one byte per fourteen seconds is about 173 days holding one
+         * of the 32 connection slots, with no token needed for any of it. Its own doc
+         * comment said it bounded "the request head and body", which it never did.
+         *
+         * Driven through `read_request_within` with a short budget, because the thing
+         * being proved is that there IS a whole-request bound, not what its value is.
+         */
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            // A complete head promising a body, then the body one byte at a time,
+            // slowly enough to be a dribble and fast enough to beat a per-read timeout
+            // forever. This is the shape; only the rate differs from the real case.
+            let _ = c.write_all(b"POST /api/start HTTP/1.1\r\nContent-Length: 4096\r\n\r\n");
+            let _ = c.flush();
+            for _ in 0..4096 {
+                // Stops as soon as the server has given up, which it signals. Without
+                // this the thread kept dribbling its whole 4096 bytes into a socket
+                // buffer nobody was reading, and `join` below waited out all 82
+                // seconds of it -- a test that proved a bound by taking 83 seconds.
+                if wait.try_recv().is_ok() {
+                    break;
+                }
+                if c.write_all(b"x").is_err() || c.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let budget = std::time::Duration::from_millis(300);
+        let start = std::time::Instant::now();
+        let err = read_request_within(&mut reader, budget)
+            .expect_err("a client still dribbling at the deadline must be cut off");
+        let took = start.elapsed();
+
+        assert!(
+            matches!(err, ReadError::TimedOut),
+            "the refusal should be the deadline, not something else: {err:?}"
+        );
+        /* The bound is the point: the client would have taken 4096 * 20ms = 82 seconds
+         * to finish, and every one of its reads succeeded well inside READ_TIMEOUT, so
+         * nothing but the whole-request budget can have stopped this. Generous upper
+         * bound so a loaded machine does not make it flaky, and far below the 82
+         * seconds the old code would have waited. */
+        assert!(
+            took < std::time::Duration::from_secs(10),
+            "it took {took:?}, so the deadline did not bound it"
+        );
+        assert!(
+            took >= budget,
+            "it gave up after {took:?}, before the budget it was given"
+        );
+
+        let _ = release.send(());
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn the_last_read_of_a_request_cannot_outlive_the_deadline() {
+        /* The deadline is checked between reads, which on its own would let the read
+         * that happens to be in flight when it expires run for a further READ_TIMEOUT:
+         * a request that has used 29 of its 30 seconds would get a fresh fifteen. So
+         * `bound_next_read` shrinks the socket timeout to whatever is left, and this is
+         * the assertion that it does. A client that sends a complete head promising a
+         * body and then sends nothing blocks in the body read, and the only thing that
+         * can end it is that timeout being the remaining budget rather than the
+         * per-read one. */
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let _ = c.write_all(b"POST /api/start HTTP/1.1\r\nContent-Length: 64\r\n\r\n");
+            let _ = c.flush();
+            // Held open and silent, so there is no end of input to stop at either.
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        });
+
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let budget = std::time::Duration::from_millis(250);
+        let start = std::time::Instant::now();
+        let err =
+            read_request_within(&mut reader, budget).expect_err("a silent body must time out");
+        let took = start.elapsed();
+        assert!(matches!(err, ReadError::TimedOut), "{err:?}");
+        assert!(
+            took < READ_TIMEOUT,
+            "it waited {took:?}, which is the per-read timeout rather than the {budget:?} \
+             left of the request's own budget"
+        );
+        let _ = release.send(());
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn a_body_that_arrives_promptly_is_still_read_whole() {
+        // The other half: the body is read in chunks now, so the loop that does it has
+        // to actually assemble the whole body. A short read mishandled here would
+        // truncate a selection list rather than fail, which is worse than refusing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let expect = body.clone();
+        let t = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head = format!(
+                "POST /api/start HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            c.write_all(head.as_bytes()).unwrap();
+            // In pieces, with the stream flushed between them, so the reader really
+            // does see several short reads rather than one.
+            for chunk in body.chunks(777) {
+                c.write_all(chunk).unwrap();
+                c.flush().unwrap();
+            }
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let r = read_request(&mut reader).expect("a prompt body must be read");
+        t.join().unwrap();
+        assert_eq!(r.body.len(), expect.len());
+        assert_eq!(
+            r.body, expect,
+            "the chunked read reassembled the body wrongly"
+        );
+    }
+
+    #[test]
+    fn the_whole_request_deadline_is_the_one_the_server_uses() {
+        /* `read_request_within` exists for the tests, and a constant that nothing reads
+         * is a bound nobody has. This is the assertion that the real path goes through
+         * REQUEST_DEADLINE rather than through some other number. */
+        assert!(
+            REQUEST_DEADLINE > READ_TIMEOUT,
+            "a whole-request budget shorter than one read's is not a budget: \
+             {REQUEST_DEADLINE:?} vs {READ_TIMEOUT:?}"
+        );
+        let me = include_str!("http.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let body = code
+            .split_once("fn read_request(")
+            .map(|(_, rest)| rest)
+            .expect("read_request is in this file")
+            .split_once("\nfn ")
+            .map(|(b, _)| b)
+            .expect("something is defined after it");
+        assert!(
+            body.contains("REQUEST_DEADLINE"),
+            "read_request must pass REQUEST_DEADLINE, or the deadline only exists in \
+             the tests that pass their own"
+        );
     }
 
     #[test]
