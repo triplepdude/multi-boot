@@ -122,7 +122,17 @@ def normalize(cmd: str) -> str:
     """What identifies a command, so formatting and privilege wrappers do not matter."""
     cmd = re.sub(r'^sudo -E env "PATH=\$PATH"\s+', "", cmd)
     cmd = re.sub(r"^as_root\s+", "", cmd)
+    # Quoting is not part of what a command is, and the two files quote differently:
+    # the workflow writes a shell line, while scripts/ci.sh passes an argv that the
+    # manifest prints with the quotes already gone.
+    cmd = cmd.replace('"', "").replace("'", "")
     cmd = re.sub(r"^env OUBLIETTE_\w+=\S+\s+", "", cmd)
+    # `env FOO=bar cmd` and `FOO=bar cmd` are one command written two ways, and the
+    # variable is part of what the check *is*: RUSTDOCFLAGS=-D warnings is the whole
+    # difference between failing on a broken intra-doc link and printing one. So the
+    # prefix is canonicalized to the shell's form rather than dropped, unlike the
+    # OUBLIETTE_* flags above, which are compared separately and by name.
+    cmd = re.sub(r"^env\s+(?=[A-Za-z_][A-Za-z0-9_]*=)", "", cmd)
     cmd = re.sub(r"\s+--\s+--test-threads=\d+\s*$", "", cmd)
     cmd = re.sub(r"^\./", "", cmd)
     cmd = re.sub(r"\s+", " ", cmd).strip()

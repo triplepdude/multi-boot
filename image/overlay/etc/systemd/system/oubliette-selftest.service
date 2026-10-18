@@ -7,7 +7,11 @@
 [Unit]
 Description=oubliette installer self-test
 ConditionKernelCommandLine=oubliette.selftest
-After=oubliette-installer.service NetworkManager.service systemd-udev-settle.service
+# systemd-udev-settle.service was named here too, and had no effect: `After=` is
+# ordering, not a dependency, and nothing in this image starts that unit. The self-test
+# does its own waiting, with a bound and a reported result for each of the four facts it
+# checks -- which is what it is for.
+After=oubliette-installer.service NetworkManager.service
 Wants=oubliette-installer.service
 
 [Service]

@@ -21,20 +21,33 @@ pub enum DeviceError {
         source: std::io::Error,
     },
     /// Something else holds a lock on the device and did not let go.
+    ///
+    /// The opening sentence is deliberately a conditional -- *if* the holder is another
+    /// oubliette run -- and not the likelihood it used to assert. It said "usually that
+    /// is another oubliette run", which is false for the case that actually happens,
+    /// and once `holders` started naming `systemd-udevd` the message would have opened
+    /// by contradicting its own third line. What stays unconditional is the part that
+    /// is unconditionally true: this run wrote nothing, and here is how to find who
+    /// has it.
     #[error(
         "{path} is locked by another process, which still had it after {waited:.0}s. \
-         Usually that is another oubliette run: two runs writing one disk interleave \
-         their partition tables and filesystems, so this one stops before writing \
-         anything.\n  \
-         A disk tool or the system's own device manager can hold it for a moment, and \
-         that much is waited out. This lasted longer. Find the holder with \
-         `fuser -v {path}` or `lsof {path}`."
+         This run stops before writing anything: if the holder is another oubliette \
+         run, the two would interleave their partition tables and filesystems, and \
+         nothing afterwards can sort that out.\n  \
+         A disk tool or the system's own device manager can hold it for a moment too, \
+         and that much is waited out. This lasted longer.{holders}\n  \
+         Find the holder with `fuser -v {path}` or `lsof {path}`."
     )]
     Busy {
         /// The device that is locked.
         path: String,
         /// How many seconds were spent waiting for it.
         waited: f32,
+        /// What `/proc/locks` says is holding it, as its own sentence beginning with a
+        /// line break, or empty when nothing could be read. Built by
+        /// `why_still_locked`, which is where the ordering of its three answers is
+        /// written up.
+        holders: String,
     },
     /// A read or write failed.
     #[error("{op} at offset {offset} on {path}: {source}")]
@@ -141,7 +154,7 @@ pub struct DeviceClaim {
 /// will not probe a disk in the middle of our rewriting its partition table. That is
 /// what the locking protocol is for, and this side of it comes free.
 ///
-/// # What a bounded wait does not fix
+/// # What waiting longer cannot fix, and what does
 ///
 /// `flock` does not queue fairly: *overlapping* shared holders can starve an exclusive
 /// acquirer indefinitely, because there is never a moment when the lock is free for it
@@ -152,14 +165,17 @@ pub struct DeviceClaim {
 /// overlap is right after a multi-partition table is written -- which is to say, on the
 /// second provisioning run against a stick the first one just finished.
 ///
-/// Waiting is still the right answer for the case that actually happens, a single event
-/// being processed, and this is why the message it eventually fails with names a
-/// process rather than accusing another run of this tool. If starvation is ever
-/// observed rather than reasoned about, the two moves that address it are settling the
-/// udev queue before asking for the lock (`udevadm settle`, with its own short timeout,
-/// since it waits two minutes by default) and reading `/proc/locks` to name the holder
-/// in the error. Neither is here because neither has been needed; this is the note that
-/// saves the next person the measurement.
+/// So a longer window is not the answer to it, and this one is not trying to be: two
+/// other things are, and both happen only once an attempt has actually been refused, so
+/// the uncontended claim still costs one `flock` and nothing else.
+///
+///   * [`settle_udev`] waits for udev's queue to drain. Polling harder cannot
+///     manufacture a moment when no worker holds a shared lock; waiting for the queue
+///     to empty is precisely what `udevadm settle` is for, and it is the only thing
+///     here that addresses the starvation case rather than the single-event case.
+///   * [`holders_of`] reads `/proc/locks` and names what is actually holding the lock,
+///     so the failure says `systemd-udevd` when that is the answer instead of leaving a
+///     user to infer it from a sentence about other oubliette runs.
 const CLAIM_WAIT: Duration = Duration::from_secs(10);
 
 /// How often the wait retries. Short enough that the common case -- a uevent being
@@ -197,6 +213,7 @@ fn claim_within(path: &Path, wait: Duration) -> Result<DeviceClaim, DeviceError>
     // Retried on the same descriptor, so what is being waited for is the other holder
     // letting go and nothing about this process changes in between.
     let start = Instant::now();
+    let mut settled: Option<Settled> = None;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(DeviceClaim { _file: file }),
@@ -208,14 +225,220 @@ fn claim_within(path: &Path, wait: Duration) -> Result<DeviceClaim, DeviceError>
                 })
             }
         }
+        /* Refused once, so now ask udev to finish what it is doing -- once, not every
+         * time around. The uncontended claim never reaches this, which is the point:
+         * every provision run would otherwise pay for a subprocess to be told the
+         * queue was already empty. */
+        let outcome = match &settled {
+            Some(outcome) => outcome,
+            None => {
+                settled = Some(settle_udev(wait));
+                continue;
+            }
+        };
         if start.elapsed() >= wait {
             return Err(DeviceError::Busy {
                 path: path.display().to_string(),
                 waited: wait.as_secs_f32(),
+                // Worked out now rather than at the top: this is the state at the
+                // moment of giving up, and the holder we would have named at the start
+                // may well be a process that has since let go.
+                holders: why_still_locked(path, outcome),
             });
         }
         std::thread::sleep(CLAIM_POLL);
     }
+}
+
+/// The sentence the [`DeviceError::Busy`] message adds about what is holding the lock.
+///
+/// Empty, or a line break and one sentence. In order of how much it is worth knowing:
+///
+///   1. the holder, named. [`holders_of`] gets this from `/proc/locks` and it is the
+///      answer whenever it can be had, because it is the only one that is a fact about
+///      this machine right now rather than an inference.
+///   2. nobody nameable and udev was *still* processing events when asked to settle.
+///      That is the starvation case [`CLAIM_WAIT`] describes: its workers keep taking
+///      overlapping shared locks and there is never a gap to claim. Worth saying,
+///      because the advice that follows it -- wait and try again -- is the opposite of
+///      the advice for a stuck second run.
+///   3. nobody nameable and udev's queue *was* empty. Then it is not the system's
+///      device manager, which rules out the usual suspect and is the one case where
+///      "another oubliette run" is the likely answer after all.
+///
+/// Why this is worth three branches rather than a bool: the first message here guessed,
+/// and guessed wrong. The holder of a lock on a whole disk is usually `systemd-udevd`,
+/// and a paragraph about two runs interleaving their partition tables sent people
+/// looking for a second oubliette that was never there.
+fn why_still_locked(path: &Path, settled: &Settled) -> String {
+    if let Some(who) = holders_of(path) {
+        return format!("\n  {who}");
+    }
+    match settled {
+        Settled::StillBusy => "\n  The system's device manager was still processing \
+             events when it was asked to settle, so the holder is most likely one of \
+             its workers; this often clears on its own."
+            .to_string(),
+        Settled::QueueDrained => "\n  The system's device manager had nothing queued, \
+             so this is not it."
+            .to_string(),
+        Settled::WindowTooShort | Settled::DidNotRun => String::new(),
+    }
+}
+
+/// What a [`settle_udev`] attempt did. An enum rather than a bool so the decision is
+/// visible to a test on a machine that has no udev to wait for -- which is every
+/// machine the test suite runs on.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    /// The waiting window was too short to spend any of it on this. See
+    /// [`SETTLE_MIN_WINDOW`].
+    WindowTooShort,
+    /// `udevadm settle` reported the queue empty.
+    QueueDrained,
+    /// It ran and gave up: events were still being processed when its timeout expired.
+    StillBusy,
+    /// It could not be run at all -- no `udevadm` on this machine, or it refused to
+    /// start. Not an error: a machine with no udev has nothing to wait for, which is
+    /// the same position as a drained queue.
+    DidNotRun,
+}
+
+/// Below this, [`claim_within`] does not bother settling the udev queue.
+///
+/// The window the tests use is measured in tens of milliseconds, because what they are
+/// proving is that a held lock is still refused. Shelling out to a tool whose own
+/// timeout is expressed in whole seconds, inside a window shorter than one of them,
+/// would spend the entire window on the thing that is not being tested -- and would
+/// make the suite's behavior depend on whether the machine running it has udev.
+///
+/// Deliberately a threshold on the window rather than a flag the tests set: the test
+/// and the real claim take the same path through [`claim_within`], and a path that only
+/// production takes is one nothing has ever run.
+const SETTLE_MIN_WINDOW: Duration = Duration::from_secs(2);
+
+/// Wait for udev to finish processing what it has queued, best effort.
+///
+/// This is the one move that addresses starvation rather than a single event: see
+/// [`CLAIM_WAIT`]. `udevadm settle` returns when the queue is empty, which is the
+/// moment no worker is holding a shared lock on anything -- a condition polling cannot
+/// create.
+///
+/// Given half the claim's window, because the other half still has to be spent actually
+/// trying for the lock. Its own default is **two minutes**, which inside a ten-second
+/// claim would be the claim never failing and the user staring at nothing, so the
+/// timeout is always passed explicitly.
+///
+/// Every outcome is tolerated. It needs no privilege (it reads `/run/udev`), but a
+/// machine without systemd has no `udevadm`, a container may have the binary and no
+/// running daemon, and in both cases there is nothing to wait for. The claim that
+/// follows is what decides the question either way.
+fn settle_udev(wait: Duration) -> Settled {
+    if wait < SETTLE_MIN_WINDOW {
+        return Settled::WindowTooShort;
+    }
+    let seconds = wait.as_secs() / 2;
+    match std::process::Command::new("udevadm")
+        .arg("settle")
+        .arg(format!("--timeout={seconds}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Settled::QueueDrained,
+        Ok(_) => Settled::StillBusy,
+        Err(_) => Settled::DidNotRun,
+    }
+}
+
+/// How `/proc/locks` identifies the file a lock is held on: `major:minor` of the
+/// filesystem in hex, then the inode number in decimal.
+///
+/// `stat` hands back the two halves packed into one `dev_t`, in glibc's encoding, and
+/// the kernel prints them through `MAJOR()` and `MINOR()` of its own. The unpacking is
+/// the standard one and it is checked against reality rather than against this comment:
+/// `a_busy_device_names_what_is_holding_it` takes a real lock and then finds the line.
+fn lock_key(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::metadata(path).ok()?;
+    let dev = md.dev();
+    let major = ((dev >> 8) & 0x0000_0fff) | ((dev >> 32) & !0x0000_0fff_u64);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff_u64);
+    Some(format!("{major:02x}:{minor:02x}:{}", md.ino()))
+}
+
+/// One line of `/proc/locks` as `(pid, how)`, if it is a `flock` *held* on `key`.
+///
+/// A line looks like `7: FLOCK  ADVISORY  WRITE 1234 fe:00:1925130 0 EOF`, and two
+/// kinds of line have to be left out of the answer rather than reported:
+///
+///   * a blocked request, which the kernel prints with a `->` after the ordinal. It is
+///     a fellow waiter, not a holder, and sending someone after it would send them
+///     after a process as stuck as this one.
+///   * a `POSIX` or `OFDLCK` lock. Those come from `fcntl`, which does not interact
+///     with `flock` at all, so their holder is not what refused us. Naming it would be
+///     worse than naming nobody: it is a real process, holding a real lock, that has
+///     nothing to do with the problem.
+fn holder_in(line: &str, key: &str) -> Option<(u32, &'static str)> {
+    let mut fields = line.split_whitespace();
+    fields.next()?; // the ordinal, "7:"
+    let kind = fields.next()?;
+    if kind != "FLOCK" {
+        return None;
+    }
+    fields.next()?; // ADVISORY or MANDATORY
+    let how = match fields.next()? {
+        "READ" => "a shared lock",
+        "WRITE" => "an exclusive lock",
+        _ => return None,
+    };
+    let pid: u32 = fields.next()?.parse().ok()?;
+    if fields.next()? != key {
+        return None;
+    }
+    Some((pid, how))
+}
+
+/// What is holding a `flock` on `path`, named, or `None` if that cannot be worked out.
+///
+/// The error this feeds used to leave a user to guess, which it made worse by guessing
+/// first: the usual holder of a lock on a whole disk is not another run of this tool,
+/// it is `systemd-udevd`, and a message about interleaved partition tables sends
+/// someone looking for a second oubliette that does not exist.
+///
+/// `None` covers every way this can come up empty -- no `/proc`, a holder that let go
+/// between the failed lock and this read, or a holder in another PID namespace, which
+/// the kernel declines to name. The message falls back to telling the reader how to
+/// look for themselves, so an empty answer costs nothing that was there before.
+fn holders_of(path: &Path) -> Option<String> {
+    let key = lock_key(path)?;
+    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+    let mut named: Vec<String> = Vec::new();
+    for line in locks.lines() {
+        let Some((pid, how)) = holder_in(line, &key) else {
+            continue;
+        };
+        // `comm` is the usual way to put a name to a pid and it is readable for any
+        // process, which /proc/<pid>/exe is not. Absent means the process is already
+        // gone, and the pid alone is still worth printing: it is what `fuser` will
+        // agree or disagree with.
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        named.push(match comm {
+            Some(name) => format!("{name} (pid {pid}) with {how}"),
+            None => format!("pid {pid} with {how}"),
+        });
+    }
+    if named.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "/proc/locks says it is held by {}.",
+        named.join(", and by ")
+    ))
 }
 
 /// Size in bytes of a block device or regular file.
@@ -566,6 +789,232 @@ mod tests {
         claim(&target).expect("and it is claimable once the holder lets go");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_device_names_what_is_holding_it() {
+        /* The message used to open by guessing, and the guess was wrong for the case
+         * that actually happens: the usual holder of a lock on a whole disk is
+         * `systemd-udevd`, not a second oubliette, and a paragraph about interleaved
+         * partition tables sent a reader looking for a process that was never there.
+         *
+         * `/proc/locks` knows. Finding our line in it also checks the one piece of
+         * arithmetic in this file that a comment could get wrong and a test could not:
+         * `stat` packs the device number in glibc's encoding and the kernel prints the
+         * two halves in its own, so if `lock_key` unpacks it incorrectly nothing
+         * matches and the sentence silently disappears.
+         */
+        let dir =
+            std::env::temp_dir().join(format!("oubliette-claim-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("stick.img");
+        std::fs::write(&target, vec![0u8; 4096]).unwrap();
+
+        // Nothing holds it yet, so there is nothing to name. Asserted first, because a
+        // function that always returned a sentence would pass every check below.
+        assert_eq!(holders_of(&target), None, "nothing holds it yet");
+
+        // A separate open file description, so the lock conflicts with ours exactly as
+        // another process's would -- which is also why this works in one process.
+        let shared = File::open(&target).expect("open");
+        shared.lock_shared().expect("take a shared lock");
+        let said = claim_within(&target, Duration::from_millis(50))
+            .expect_err("a held lock must refuse")
+            .to_string();
+        let me = std::process::id();
+        assert!(
+            said.contains("/proc/locks says it is held by"),
+            "the message does not say what is holding it: {said}"
+        );
+        assert!(
+            said.contains(&format!("pid {me}")),
+            "the message does not name the holding process ({me}): {said}"
+        );
+        assert!(
+            said.contains("a shared lock"),
+            "a LOCK_SH holder must be reported as a shared one, because that is the \
+             case that is not another oubliette run: {said}"
+        );
+        // And the old advice is still there: `fuser` says which user and which path,
+        // which a pid alone does not.
+        assert!(said.contains("fuser") || said.contains("lsof"), "{said}");
+        /* The message must not open by guessing when it is about to name the holder.
+         * It used to say "usually that is another oubliette run", which is wrong about
+         * a block device on a systemd machine, and leaving it in place above a line
+         * naming `systemd-udevd` would have the message contradicting itself. */
+        assert!(
+            !said.contains("Usually that is"),
+            "the message is back to guessing in a sentence above the one that names \
+             the holder: {said}"
+        );
+        drop(shared);
+
+        /* The other kind of holder. An exclusive lock is what a second run of this tool
+         * looks like, and the message must not call that a shared one -- the two point
+         * at different things to go and do. */
+        let exclusive = File::open(&target).expect("open");
+        exclusive.lock().expect("take an exclusive lock");
+        let said = claim_within(&target, Duration::from_millis(50))
+            .expect_err("a held lock must refuse")
+            .to_string();
+        assert!(
+            said.contains("an exclusive lock"),
+            "a LOCK_EX holder must be reported as an exclusive one: {said}"
+        );
+        drop(exclusive);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_held_flock_on_this_very_file_counts_as_the_holder() {
+        /* Three ways to name the wrong process, each of which `holders_of` would do if
+         * it simply looked for the device and inode in the line. All three send
+         * somebody after a process that is not the problem, which is worse than saying
+         * nothing: the first message in this file was wrong in exactly that way. */
+        let key = "fe:00:1925130";
+        assert_eq!(
+            holder_in("1: FLOCK  ADVISORY  WRITE 1234 fe:00:1925130 0 EOF", key),
+            Some((1234, "an exclusive lock")),
+            "the ordinary case has to work first"
+        );
+        assert_eq!(
+            holder_in("2: FLOCK  ADVISORY  READ 1234 fe:00:1925130 0 EOF", key),
+            Some((1234, "a shared lock"))
+        );
+        assert_eq!(
+            holder_in("3: -> FLOCK  ADVISORY  WRITE 999 fe:00:1925130 0 EOF", key),
+            None,
+            "a `->` line is a blocked request: a fellow waiter, as stuck as we are"
+        );
+        assert_eq!(
+            holder_in("4: POSIX  ADVISORY  WRITE 999 fe:00:1925130 0 EOF", key),
+            None,
+            "an fcntl lock does not interact with flock at all, so its holder is not \
+             what refused us"
+        );
+        assert_eq!(
+            holder_in("5: OFDLCK ADVISORY  WRITE 999 fe:00:1925130 0 EOF", key),
+            None,
+            "nor does an open-file-description lock, which is fcntl's as well"
+        );
+        assert_eq!(
+            holder_in("6: FLOCK  ADVISORY  WRITE 999 fe:00:9999999 0 EOF", key),
+            None,
+            "another file on the same filesystem is another file"
+        );
+        assert_eq!(holder_in("", key), None);
+        assert_eq!(holder_in("garbage", key), None);
+    }
+
+    #[test]
+    fn the_claim_asks_udev_to_settle_before_it_gives_up() {
+        /* The settle is the one measure that addresses starvation rather than a single
+         * event, and nothing else in this file can tell whether it happened: on a
+         * machine with no udev -- which is every machine this suite runs on -- a claim
+         * that settles and a claim that does not behave identically. Replace the call
+         * with `Settled::DidNotRun` and every other test here stays green.
+         *
+         * So this one reads the source, which is worth doing carefully, because a check
+         * like this is easy to write so that it matches itself. The test module is cut
+         * off first: without that, the assertion below is satisfied by the words in
+         * this very comment and by the calls in the tests above.
+         */
+        let me = include_str!("device.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        // And scoped to the one function, because `settle_udev` is defined in this file
+        // and its own definition would otherwise satisfy the search.
+        let body = code
+            .split_once("fn claim_within(")
+            .map(|(_, rest)| rest)
+            .expect("claim_within is in this file")
+            .split_once("\nfn ")
+            .map(|(body, _)| body)
+            .expect("something is defined after it");
+        let settle_at = body.find("settle_udev(").expect(
+            "claim_within must ask udev to settle, or overlapping shared locks starve \
+             this claim for the whole window and no amount of polling helps",
+        );
+        let give_up_at = body
+            .find("DeviceError::Busy")
+            .expect("claim_within must still be able to give up");
+        assert!(
+            settle_at < give_up_at,
+            "the settle must come before the point of giving up, or it is waiting for \
+             a queue to drain after the answer has already been decided"
+        );
+    }
+
+    #[test]
+    fn a_named_holder_beats_a_guess_about_the_device_manager() {
+        /* `why_still_locked` has three answers and an order of preference. The order is
+         * the point: a named process is a fact about this machine, and the other two are
+         * inferences from whether udev had anything queued. An inference that outranked
+         * the fact would be the first version of this message again, which guessed. */
+        let dir = std::env::temp_dir().join(format!("oubliette-claim-why-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let free = dir.join("unheld.img");
+        std::fs::write(&free, vec![0u8; 512]).unwrap();
+
+        assert!(
+            why_still_locked(&free, &Settled::StillBusy).contains("still processing"),
+            "with nobody nameable, a busy udev queue is the most likely explanation \
+             and the one worth printing"
+        );
+        assert!(
+            why_still_locked(&free, &Settled::QueueDrained).contains("nothing queued"),
+            "an empty queue rules the device manager out, which is also worth printing"
+        );
+        assert_eq!(
+            why_still_locked(&free, &Settled::DidNotRun),
+            "",
+            "with no udev to ask and nobody nameable, there is nothing honest to add"
+        );
+        assert_eq!(why_still_locked(&free, &Settled::WindowTooShort), "");
+
+        let held = File::open(&free).expect("open");
+        held.lock_shared().expect("lock");
+        let said = why_still_locked(&free, &Settled::QueueDrained);
+        assert!(
+            said.contains("/proc/locks"),
+            "a holder that can be named must be named even when the queue was empty, \
+             because it is the one answer that is not a guess: {said}"
+        );
+        assert!(!said.contains("nothing queued"), "{said}");
+        drop(held);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_real_claim_window_is_long_enough_to_settle_udev_in() {
+        /* The settle is skipped for a window too short to spend on it, which is what
+         * keeps the tests in this file from shelling out. That threshold is one edit
+         * away from being above `CLAIM_WAIT`, and then the one measure that addresses
+         * starvation would never run anywhere, silently, with every test still green.
+         */
+        assert_ne!(
+            settle_udev(CLAIM_WAIT),
+            Settled::WindowTooShort,
+            "the window a real claim uses must be long enough to settle udev in, or \
+             nothing ever settles it"
+        );
+        assert_eq!(
+            settle_udev(Duration::from_millis(50)),
+            Settled::WindowTooShort,
+            "a window measured in milliseconds must not be spent on a tool whose own \
+             timeout is a whole number of seconds"
+        );
+        assert!(
+            SETTLE_MIN_WINDOW < CLAIM_WAIT,
+            "SETTLE_MIN_WINDOW {SETTLE_MIN_WINDOW:?} is not below CLAIM_WAIT \
+             {CLAIM_WAIT:?}"
+        );
     }
 
     #[test]

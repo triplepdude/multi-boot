@@ -192,10 +192,6 @@ shellcheck_everything() {
     shellcheck $found
 }
 
-rustdoc_builds() {
-    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-}
-
 build_the_image() {
     as_root env OUBLIETTE_KEEP_WORK=1 ./image/build.sh
 }
@@ -333,8 +329,14 @@ run_check 'formatting' "$NO_CARGO" cargo fmt --all -- --check
 run_check 'clippy, warnings denied' "$NO_CARGO" \
     cargo clippy --workspace --all-targets -- -D warnings
 run_check 'unit tests' "${NO_CARGO:-$NO_NODE}" cargo test --workspace --lib --bins
-covers 'the docs build with no broken links'
-run_check 'the docs build with no broken links' "$NO_CARGO" rustdoc_builds
+# Through `env` rather than a wrapper function, and not because of how it reads: a
+# wrapper is a command check-ci-parity.py cannot see, and this one is a single command
+# with an environment variable in front of it. Weakening it inside a function -- taking
+# off -D warnings, so a broken link prints instead of failing -- left parity green,
+# which is how a check gets quietly downgraded. `env` keeps it in the manifest, where
+# the comparison is against the workflow's own text.
+run_check 'the docs build with no broken links' "$NO_CARGO" \
+    env 'RUSTDOCFLAGS=-D warnings' cargo doc --workspace --no-deps --document-private-items
 
 # --- job: documentation checks -------------------------------------------------------------
 
@@ -343,6 +345,7 @@ run_check 'relative links resolve' "$NO_PYTHON" python3 scripts/check-doc-links.
 run_check 'counted claims match the repository' "$NO_PYTHON" python3 scripts/check-doc-facts.py
 run_check 'no message carries a run of spaces' "$NO_PYTHON" python3 scripts/check-messages.py
 run_check 'shell functions defined before called' "$NO_PYTHON" python3 scripts/check-shell-order.py
+run_check 'the image units say what they mean' "$NO_PYTHON" python3 scripts/check-units.py
 # Self-referential on purpose: this is the check that notices when a check has been
 # added to the workflow and not to this script, and running this script is where a
 # person is most likely to find out.

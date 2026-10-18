@@ -53,8 +53,13 @@ jobs:
       # intra-doc link is a reader sent to a page that is not there. rustdoc also eats
       # an unbracketed `<out>` as an HTML tag, which silently deletes the placeholder a
       # sentence is about. Eight such warnings had accumulated with nothing looking.
+      #
+      # --document-private-items because in this codebase that is where the explanations
+      # are: the longest comments here are on private constants and private functions,
+      # and without the flag rustdoc never reads them. Two broken links were sitting in
+      # them, in a tree that was otherwise warning-free.
       - name: the docs build with no broken links
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 
   integration:
     name: integration against real cryptsetup
@@ -253,6 +258,14 @@ jobs:
         # always in the same direction: a check is added here, where CI lives, and the
         # script quietly keeps reporting green for a smaller set.
         run: python3 scripts/check-ci-parity.py
+      - name: the installer image's systemd units say what they mean
+        # A unit file is not compiled and not run until a machine boots the image, and
+        # systemd carries on when one is wrong. A key in the wrong section is ignored:
+        # the kiosk's restart limit sat in [Service] and silently did not apply. An
+        # `After=` on a unit nothing starts is ordering that never happens: both the
+        # kiosk and the self-test ordered themselves after systemd-udev-settle.service,
+        # which nothing here pulls in. Both are decidable from the files.
+        run: python3 scripts/check-units.py
       - name: shell functions are defined before they are called
         # bash resolves function names at call time, so a helper defined below its
         # first call site is "command not found" when that line runs -- and invisible
