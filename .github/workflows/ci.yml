@@ -3,7 +3,20 @@ name: ci
 on:
   push:
     branches: ["main"]
+    # A tag runs everything, image build included: that is the artifact a release is,
+    # and it is the one moment the half-hour is worth spending unconditionally.
+    tags: ["v*"]
   pull_request:
+  # So the image job can be asked for on a branch, from the Actions tab, without
+  # needing a tag or a commit whose only purpose is to trigger it.
+  workflow_dispatch:
+
+# Minutes are metered on a private repository, and pushing three times in five minutes
+# used to leave three full runs racing each other to test commits already superseded.
+# The newest push is the only one whose answer anybody reads.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -143,6 +156,17 @@ jobs:
   image:
     name: build the installer image and boot it
     runs-on: ubuntu-latest
+    # Not on every push, which is what it used to be. Measured on run 64, a full green
+    # run: this job took 23 of the 30 minutes the whole workflow spent, so four pushes
+    # in five cost an hour and a half of a metered allowance to rebuild a Debian system
+    # that the change had not touched. The allowance ran out, and then nothing ran at
+    # all -- which is a worse answer than this job running less often.
+    #
+    # So it runs where it earns the time: on a tag, which is the artifact a release
+    # ships, and on demand from the Actions tab for a branch that touches the image.
+    # `scripts/ci.sh --with-image` runs the same thing locally, on a machine nobody
+    # is metering.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     # The longest job by a wide margin: it bootstraps a Debian system, compresses it,
     # and then boots the result twice under emulated UEFI firmware without KVM.
     timeout-minutes: 75
@@ -222,6 +246,13 @@ jobs:
         # sentence, compiling fine, passing every test, visible only to a user at the
         # moment something has already gone wrong for them. Two were in the tree.
         run: python3 scripts/check-messages.py
+      - name: the local runner covers every check this workflow runs
+        # There are two implementations of this list of checks now -- this file and
+        # scripts/ci.sh -- because the image job no longer runs on every push and the
+        # answer has to be obtainable without a runner. Two implementations drift, and
+        # always in the same direction: a check is added here, where CI lives, and the
+        # script quietly keeps reporting green for a smaller set.
+        run: python3 scripts/check-ci-parity.py
       - name: shell functions are defined before they are called
         # bash resolves function names at call time, so a helper defined below its
         # first call site is "command not found" when that line runs -- and invisible

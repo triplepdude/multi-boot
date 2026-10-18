@@ -169,8 +169,13 @@ Honest about what is not done:
 
 - **Reproducible builds, fully.** The half that `image/build.sh` is answerable for
   now passes: given one bootstrapped root filesystem, two builds produce an identical
-  digest, and `scripts/check-reproducible.sh` measures that on every CI run rather
-  than taking it on trust.
+  digest, and `scripts/check-reproducible.sh` measures that rather than taking it on
+  trust — on every tag, whenever the image job is asked for from the Actions tab, and
+  locally under `scripts/ci.sh --with-image`. It used to run on every push, and that
+  is the one thing about it that changed: the job it belongs to spends about
+  twenty-three minutes bootstrapping a Debian system, which exhausted a metered
+  allowance and left *nothing* running at all. A check that runs on every release is
+  worth more than one that ran on every push until the month it stopped.
 
   The half that remains is the root filesystem itself, and that needs Debian's archive
   to serve the same package versions — which it does not promise, by design. Pinning it

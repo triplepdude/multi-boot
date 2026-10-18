@@ -469,6 +469,20 @@ verified.
 ## Checking what you have
 
 ```sh
+sudo ./scripts/ci.sh                 # everything CI runs, except the image build
+sudo ./scripts/ci.sh --with-image    # and the image build, about half an hour more
+```
+
+That is the same list of checks `.github/workflows/ci.yml` runs, in the same order,
+and `scripts/check-ci-parity.py` fails if a check is ever added to one and not the
+other. A check it cannot run here — device-mapper is the usual one, and a container
+needs `--privileged` for it — is reported by name with what it wanted, counted
+separately in the summary, and makes the script exit 2 rather than 0: "everything
+passed" and "everything that ran passed" are different answers.
+
+Or run the pieces directly:
+
+```sh
 cargo test --workspace                                  # the whole suite
 sudo ./tests/duress_e2e.sh                              # the duress chain, real device
 sudo ./tests/initramfs_archive.sh                       # the boot-time unlock, in a chroot
