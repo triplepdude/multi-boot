@@ -80,6 +80,13 @@ pub struct Job {
     /// What went wrong, when `phase` is `Failed`.
     error: Mutex<Option<String>>,
     started: AtomicBool,
+    /// Whether the target disk has been written to.
+    ///
+    /// `run` marks one line as the point after which nothing can be thrown away, and
+    /// this is set when it crosses it. Two things need the answer and neither could
+    /// work it out: whether "Start again" names something the server will accept, and
+    /// whether the page may tell the operator the disk was not touched.
+    wrote: AtomicBool,
 }
 
 /// A snapshot of the job, for `/api/state`.
@@ -102,6 +109,7 @@ impl Job {
             phase: Mutex::new(Phase::Idle),
             error: Mutex::new(None),
             started: AtomicBool::new(false),
+            wrote: AtomicBool::new(false),
         })
     }
 
@@ -144,6 +152,31 @@ impl Job {
         }
     }
 
+    /// Record that the disk is being written to from here on.
+    fn wrote_to_disk(&self) {
+        self.wrote.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether anything may have reached the disk.
+    pub fn has_written(&self) -> bool {
+        self.wrote.load(Ordering::SeqCst)
+    }
+
+    /// Give up the one-install latch, but only if the disk was never touched.
+    ///
+    /// One install per process is deliberate for a run that got as far as writing. For
+    /// a run refused before that, it was a dead end: five of the refusals in [`run`]
+    /// end by telling the operator nothing was written and to start again, and the
+    /// latch stayed set, so the next `POST /api/install` answered "an install is
+    /// already running" with nothing running and nothing written. On the kiosk image
+    /// that costs a reboot, five steps re-walked and every passphrase retyped -- which
+    /// is the same condition the failed-spawn reset further down exists to avoid.
+    fn release_if_untouched(&self) {
+        if !self.has_written() {
+            self.started.store(false, Ordering::SeqCst);
+        }
+    }
+
     fn fail(&self, why: String) {
         if let Ok(mut p) = self.phase.lock() {
             *p = Phase::Failed;
@@ -151,7 +184,16 @@ impl Job {
         if let Ok(mut e) = self.error.lock() {
             *e = Some(why.clone());
         }
-        self.emit(serde_json::json!({ "t": "error", "text": why }));
+        // `wrote` travels with the error because the page cannot work it out from the
+        // text and used to assert the wrong answer: every failure, including the five
+        // refusals that happen before anything is written, was shown under "The disk is
+        // likely to be partly provisioned" -- directly contradicting the message
+        // printed beside it, about the one fact these messages exist to convey.
+        self.emit(serde_json::json!({
+            "t": "error",
+            "text": why,
+            "wrote": self.has_written(),
+        }));
         self.progress.finish();
     }
 
@@ -410,12 +452,29 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
                     job.set_phase(Phase::Done);
                     job.progress.finish();
                 }
-                Ok(Err(why)) => job.fail(why),
-                Err(panic) => job.fail(format!(
-                    "the install stopped unexpectedly: {}. The disk is likely to be \
-                     partly provisioned.",
-                    panic_message(&*panic)
-                )),
+                Ok(Err(why)) => {
+                    job.fail(why);
+                    job.release_if_untouched();
+                }
+                Err(panic) => {
+                    let untouched = !job.has_written();
+                    let what = panic_message(&*panic);
+                    // The old message claimed a part-written disk for every panic,
+                    // which is wrong for one raised above the boundary -- and that
+                    // claim is the reason the operator cannot retry.
+                    job.fail(if untouched {
+                        format!(
+                            "the install stopped unexpectedly: {what}. Nothing was \
+                             written to the disk."
+                        )
+                    } else {
+                        format!(
+                            "the install stopped unexpectedly: {what}. The disk is \
+                             likely to be partly provisioned."
+                        )
+                    });
+                    job.release_if_untouched();
+                }
             }
         });
     // Set back when the thread never started, so a failed spawn does not leave the
@@ -604,6 +663,7 @@ fn run(
     // The last moment at which nothing has been written. Everything above this line
     // can be thrown away; nothing below it can.
     check_target(&req.plan.device, Some(confirmed), req.overwrite_installer)?;
+    job.wrote_to_disk();
 
     let provisioned = {
         let job = Arc::clone(job);
@@ -751,6 +811,122 @@ fn human(bytes: u64) -> String {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_before_the_disk_is_touched_gives_the_latch_back() {
+        /* One install per process is deliberate, and for a run that got as far as
+         * writing it is right. For a run refused above the point of no return it was a
+         * dead end: five of those refusals end by saying nothing was written and to
+         * start again, and the next POST got "an install is already running" with
+         * nothing running. On the kiosk image, with no terminal and nothing for
+         * Restart=on-failure to act on, that is a reboot and every passphrase retyped.
+         */
+        let job = Job::new();
+        job.started.store(true, Ordering::SeqCst);
+        assert!(!job.has_written());
+        job.release_if_untouched();
+        assert!(
+            !job.started.load(Ordering::SeqCst),
+            "a refusal that wrote nothing must leave the installer able to start again"
+        );
+
+        // And the other side: once the disk is being written, the latch stays.
+        let job = Job::new();
+        job.started.store(true, Ordering::SeqCst);
+        job.wrote_to_disk();
+        job.release_if_untouched();
+        assert!(
+            job.started.load(Ordering::SeqCst),
+            "a run that reached the disk must not be restartable in the same process"
+        );
+    }
+
+    #[test]
+    fn the_error_event_says_whether_the_disk_was_touched() {
+        /* The page cannot work this out from the message text, and it used to assert
+         * the answer: every failure, the five pre-wipe refusals included, was shown
+         * under "The disk is likely to be partly provisioned" -- contradicting the
+         * sentence printed directly above it. */
+        let job = Job::new();
+        job.fail("refused before anything was written".to_string());
+        let said = job
+            .progress
+            .snapshot()
+            .iter()
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(e).ok())
+            .find(|e| e["t"] == "error")
+            .expect("the failure is in the log");
+        assert_eq!(said["wrote"], serde_json::json!(false), "{said}");
+
+        let job = Job::new();
+        job.wrote_to_disk();
+        job.fail("the random fill failed".to_string());
+        let said = job
+            .progress
+            .snapshot()
+            .iter()
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(e).ok())
+            .find(|e| e["t"] == "error")
+            .expect("the failure is in the log");
+        assert_eq!(said["wrote"], serde_json::json!(true), "{said}");
+    }
+
+    #[test]
+    fn both_ways_a_run_can_end_badly_consult_the_latch_rule() {
+        /* `release_if_untouched` is only worth anything if the arms that end a run call
+         * it, and nothing else here can tell: a test would need a real device and a
+         * real thread to reach them. So the source is read, with the test module cut
+         * off first -- without that, the calls in the test above satisfy the search. */
+        let me = include_str!("job.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let arms = code
+            .split_once("match outcome {")
+            .map(|(_, rest)| rest)
+            .expect("the thread matches on the outcome")
+            .split_once("\n        });")
+            .map(|(a, _)| a)
+            .expect("the spawn closure ends");
+        let refused = arms
+            .split_once("Ok(Err(")
+            .map(|(_, rest)| rest)
+            .expect("there is a refusal arm");
+        let (refused, panicked) = refused
+            .split_once("Err(panic)")
+            .expect("there is a panic arm");
+        assert!(
+            refused.contains("release_if_untouched"),
+            "a refusal inside the install thread no longer gives the latch back"
+        );
+        assert!(
+            panicked.contains("release_if_untouched"),
+            "a panic inside the install thread no longer gives the latch back"
+        );
+
+        /* And the flag both arms read is set where the comment says the boundary is.
+         * Nothing else can check that: a test that reached the real `run` would need a
+         * disk to write. */
+        let body = code
+            .split_once("fn run(")
+            .map(|(_, rest)| rest)
+            .expect("run is in this file");
+        let boundary = body
+            .find("The last moment at which nothing has been written")
+            .expect("run still marks the point of no return");
+        let marked = body
+            .find("wrote_to_disk()")
+            .expect("run must record crossing the boundary, or nothing knows it did");
+        let provisioning = body
+            .find("let provisioned")
+            .expect("run still provisions something");
+        assert!(
+            boundary < marked && marked < provisioning,
+            "wrote_to_disk() must sit between the boundary comment and the first write: \
+             {boundary} / {marked} / {provisioning}"
+        );
+    }
 
     #[test]
     fn human_sizes_read_the_way_a_person_expects() {

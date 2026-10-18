@@ -217,13 +217,14 @@
 
   <pre class="log" id="log" aria-live="polite" aria-label="Installation log"></pre>
   <p class="error" id="install-error" hidden></p>
-  <!-- Shown only when the install was refused before it began, so nothing has been
-       written and going back is safe. src/job.rs ends several of those refusals with
-       "Nothing was written. Start again." and there was no way to start again: this
-       panel had no navigation at all, so a correctable refusal -- the stick replugged,
-       something mounted from it, two containers sharing a passphrase -- cost the whole
-       walk through five steps and every passphrase typed. Never shown for a failure
-       during the install, where the disk is already part written. -->
+  <!-- Shown only where nothing has been written, so going back is safe. src/job.rs
+       ends several refusals with "Nothing was written. Start again." and there was no
+       way to start again: this panel had no navigation at all, so a correctable refusal
+       -- the stick replugged, something mounted from it, two containers sharing a
+       passphrase -- cost the whole walk through five steps and every passphrase typed.
+       Never shown for a failure during the install, where the disk is already part
+       written; the error event's `wrote` flag is what tells the two apart, and app.js
+       sets this button's label and target from it. -->
   <button class="ghost" id="install-back" type="button" hidden>Back to the summary</button>
   <div class="card done" id="done-card" hidden>
     <h2>Done</h2>

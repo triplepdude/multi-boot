@@ -68,6 +68,7 @@ export async function open(reply) {
 
     const asked = [];
     const streams = [];
+    const opened = [];
     // The three-second poll is captured rather than started: a test that wants it
     // calls `poll()`, so nothing happens behind an assertion's back.
     const polls = [];
@@ -101,12 +102,21 @@ export async function open(reply) {
         // thing the resume path does, so "did follow() run" is the only observable
         // difference between a resume that completed and one that threw part way and
         // was swallowed by the page's own empty catch.
+        // The instance is kept, not just its URL: the page assigns `onmessage` and
+        // everything the install panel shows while running arrives through it, so a
+        // stub that only recorded the URL left the whole progress-and-error handler
+        // untested. `page.send()` below is what drives it.
         EventSource: class {
             constructor(url) {
                 streams.push(url);
+                this.onmessage = null;
+                this.onopen = null;
+                opened.push(this);
             }
             addEventListener() {}
-            close() {}
+            close() {
+                this.closed = true;
+            }
         },
         async fetch(path, opts) {
             asked.push({ path, method: opts.method, body: opts.body, headers: opts.headers });
@@ -135,6 +145,18 @@ export async function open(reply) {
         asked,
         /** URLs the page opened a progress stream on, in order. */
         streams,
+        /** Deliver one progress event, as the server's stream would.
+         *
+         * Returns false when the page has no stream open, so a test cannot quietly
+         * assert on a handler that never ran.
+         */
+        async send(event) {
+            const stream = opened[opened.length - 1];
+            if (!stream || typeof stream.onmessage !== "function") return false;
+            stream.onmessage({ data: JSON.stringify(event) });
+            await settle();
+            return true;
+        },
         /** The phase pills and their state, as `renderPhases` left them. */
         phases: () =>
             document.querySelectorAll("#phases .phase").map((p) => ({

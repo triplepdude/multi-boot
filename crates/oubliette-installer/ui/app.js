@@ -849,18 +849,24 @@ $("#go").addEventListener("click", async () => {
     $("#install-error").textContent = e.message;
     $("#install-title").textContent = "Could not start";
     $("#install-sub").hidden = true;
+    // Nothing was posted, so the passphrases are still here and the summary is intact.
+    $("#install-back").dataset.target = "review";
+    $("#install-back").textContent = "Back to the summary";
     $("#install-back").hidden = false;
   }
 });
 
-/* Only ever reachable from the refusal above, so it cannot be used to walk away from
- * an install that is part way through a disk. */
+/* Shown only where nothing has been written -- the refusal above, or an error event
+ * carrying wrote:false -- so it cannot be used to walk away from an install that is
+ * part way through a disk. The step it returns to differs between the two: before the
+ * POST the passphrases are still in hand, after it they have been cleared. */
 $("#install-back").addEventListener("click", () => {
+  const target = $("#install-back").dataset.target || "review";
   $("#install-back").hidden = true;
   $("#install-error").hidden = true;
   $("#install-sub").hidden = false;
   $("#install-title").textContent = "Installing";
-  go("review");
+  go(target);
 });
 
 function follow() {
@@ -901,8 +907,24 @@ function follow() {
       $("#install-error").hidden = false;
       $("#install-error").textContent = event.text;
       $("#install-title").textContent = "Stopped";
-      $("#install-sub").textContent =
-        "Nothing further was written. The disk is likely to be partly provisioned.";
+      /* The server says whether the disk was touched; this used to assert that it was,
+         for every failure. Five of the refusals in src/job.rs happen before anything is
+         written and all of them say so in the text printed directly above this line, so
+         the operator was shown two adjacent sentences contradicting each other about
+         the one thing they needed to know. */
+      $("#install-sub").hidden = false;
+      $("#install-sub").textContent = event.wrote
+        ? "Nothing further was written. The disk is likely to be partly provisioned."
+        : "Nothing was written to the disk.";
+      if (!event.wrote) {
+        /* Back to the passphrases rather than the summary: the POST succeeded, so the
+           passphrases were cleared above, and the review panel would show a plan whose
+           secrets are gone. The server has released its one-install latch for this
+           case, so starting again actually works. */
+        $("#install-back").dataset.target = "passphrases";
+        $("#install-back").textContent = "Back — the passphrases need retyping";
+        $("#install-back").hidden = false;
+      }
       renderPhases(null);
       finish();
     }

@@ -329,6 +329,89 @@ test("going back keeps the passphrases, so a second attempt is one retype away",
     );
 });
 
+test("delivering an event to a page with no stream open reports that it did not", async () => {
+    /* `page.send` is how every test of the install panel's running state drives the
+     * handler, and a stub that reported success with nothing listening would let such a
+     * test assert on a handler that never ran -- passing green while checking nothing,
+     * which is the failure mode this repository keeps finding. So the guard is the
+     * thing under test here. */
+    const page = await open(server([STICK], { "/api/catalog": { entries: [UBUNTU] } }));
+    assert.equal(page.step(), "disk", "no install has been started");
+    assert.equal(
+        await page.send({ t: "log", text: "nobody is listening" }),
+        false,
+        "send() claimed to have delivered an event with no stream open",
+    );
+});
+
+test("a refusal that arrives on the stream says the disk was not touched", async () => {
+    /* The bug. Five of the refusals in src/job.rs happen before anything is written and
+     * every one of them ends by saying so -- but they are raised inside the install
+     * thread, so they arrive as an `error` event on the progress stream rather than as
+     * a failed POST. This handler then printed that text and, directly underneath it,
+     * "The disk is likely to be partly provisioned." for every failure without
+     * exception. Two adjacent sentences contradicting each other about the one fact
+     * these messages exist to convey, on the screen where being wrong costs a disk. */
+    const page = await open(
+        server([STICK], { "/api/catalog": { entries: [UBUNTU] }, "/api/install": {} }),
+    );
+    await walkToReview(page);
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+
+    const delivered = await page.send({
+        t: "error",
+        wrote: false,
+        text:
+            "the images need 6.0 GiB of staging space but /var/lib/oubliette has 2.1 GiB " +
+            "free. Nothing was written to the disk.",
+    });
+    assert.ok(delivered, "the page never opened a stream, so nothing was tested");
+
+    assert.match(page.shown("#install-error"), /Nothing was written to the disk\./);
+    assert.equal(page.shown("#install-title"), "Stopped");
+    assert.equal(
+        page.shown("#install-sub"),
+        "Nothing was written to the disk.",
+        "the panel still claims the disk may be part provisioned",
+    );
+    assert.ok(
+        page.shown("#install-back"),
+        "a refusal that wrote nothing left no way to start again",
+    );
+
+    /* And it goes back to the passphrases, not the summary: the POST succeeded, so
+     * app.js cleared them, and the review panel would be offering a plan whose secrets
+     * are gone. */
+    await page.click("#install-back");
+    assert.equal(page.step(), "passphrases");
+});
+
+test("a failure after the disk is written says so, and offers no way back", async () => {
+    // The other side of the same flag. Offering to go back here would be offering to
+    // walk away from a half-formatted stick as though nothing had happened.
+    const page = await open(
+        server([STICK], { "/api/catalog": { entries: [UBUNTU] }, "/api/install": {} }),
+    );
+    await walkToReview(page);
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+
+    assert.ok(
+        await page.send({
+            t: "error",
+            wrote: true,
+            text: "writing random bytes to the persistence partition failed: input/output error",
+        }),
+    );
+    assert.match(page.shown("#install-sub"), /likely to be partly provisioned/);
+    assert.equal(
+        page.shown("#install-back"),
+        null,
+        "a part-written disk was offered a way back",
+    );
+});
+
 test("a failure during the install offers no way back", async () => {
     /* The distinction the button rests on. A refusal means nothing was written; a
      * failure part way through means the disk is part written, and offering to go back
