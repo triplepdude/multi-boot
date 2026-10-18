@@ -1893,6 +1893,7 @@ mod tests {
             swaps: "",
             media: &media,
             medium_free: true,
+            zfs_imported: false,
         };
 
         // Without the flag: refused, and the refusal is the cost, not a bare "no".
@@ -1927,6 +1928,7 @@ mod tests {
             swaps: "",
             media: &media,
             medium_free: crate::disks::medium_released(mounted),
+            zfs_imported: false,
         };
         let said = refuse_a_disk_in_use(&root, still, Path::new("/dev/sda"), true)
             .expect_err("a mounted medium must be refused whatever was passed")

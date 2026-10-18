@@ -156,6 +156,20 @@ pub struct InUse<'a> {
     /// it: a mount, swap or holder naming the disk still blocks it outright, because
     /// whatever that is has nothing to do with the medium being free.
     pub medium_free: bool,
+    /// Whether OpenZFS reports an imported pool, from `/proc/spl/kstat/zfs`.
+    ///
+    /// The mount table answers a narrower question than the rule needs. A pool can be
+    /// imported with nothing from it mounted -- `zpool import -N`, datasets with
+    /// `canmount=off`, or the common case on the machines that actually run ZFS, a pool
+    /// holding only zvols for VMs or iSCSI. In that state there is no `zfs` line in
+    /// `/proc/mounts`, and a pool's members have no mount, no swap, no `slaves/` and no
+    /// `holders/` either, because ZFS creates none of those. So every member disk came
+    /// back unblocked and was offered as an ordinary target, and `provision --yes` on
+    /// one of them zapped a vdev of a live pool.
+    ///
+    /// [`zfs_pool_imported`] is where the reading is, including what is not certain
+    /// about it.
+    pub zfs_imported: bool,
 }
 
 impl<'a> InUse<'a> {
@@ -166,6 +180,7 @@ impl<'a> InUse<'a> {
             swaps: "",
             media: &[],
             medium_free: false,
+            zfs_imported: false,
         }
     }
 }
@@ -290,10 +305,10 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
                 // offer no fixed disk while one is imported. The stick this tool exists
                 // to write is removable and is still offered.
                 (committed.zfs_imported && !removable).then(|| {
-                    "in use: a ZFS pool is imported on this machine, and a pool's \
-                     member disks cannot be told apart from /proc, so no fixed disk is \
-                     offered while one is. The command-line tool will write a disk you \
-                     name."
+                    "in use: ZFS is in use on this machine -- a pool is imported, or a \
+                     dataset is mounted -- and a pool's member disks cannot be told \
+                     apart from /proc, so no fixed disk is offered while that is true. \
+                     The command-line tool will write a disk you name."
                         .to_string()
                 })
             });
@@ -345,7 +360,9 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
 /// `sdb` as a whole, because the install rewrites the partition table.
 fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Verdict {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut zfs_imported = false;
+    // Starts from what OpenZFS itself reports, because the mount table below only sees
+    // a pool that has something mounted. See `InUse::zfs_imported`.
+    let mut zfs_imported = in_use.zfs_imported;
     // Swap first, so that a disk carrying both swap and a mount ends up described by
     // the mount, which is the more useful thing to tell someone.
     //
@@ -707,6 +724,8 @@ pub struct Committed {
     pub swaps: String,
     /// Disks carrying the installer's own image, by kernel name.
     pub media: Vec<String>,
+    /// Whether OpenZFS reports an imported pool. See [`InUse::zfs_imported`].
+    pub zfs_imported: bool,
 }
 
 impl Committed {
@@ -719,6 +738,7 @@ impl Committed {
             // Derived from the mount table rather than stored, so it cannot be set by
             // a caller who did not read one.
             medium_free: medium_released(&self.mounts),
+            zfs_imported: self.zfs_imported,
         }
     }
 }
@@ -744,7 +764,37 @@ pub fn committed_here() -> Committed {
                 media_by_volume_id(Path::new("/sys"), Path::new("/dev"), volid.trim())
             })
             .clone(),
+        zfs_imported: zfs_pool_imported(Path::new(ZFS_KSTAT_DIR)),
     }
+}
+
+/// Where OpenZFS reports one subdirectory per imported pool.
+const ZFS_KSTAT_DIR: &str = "/proc/spl/kstat/zfs";
+
+/// Whether any pool is imported, read from OpenZFS's kstat directory.
+///
+/// A pool gets a subdirectory there when it is imported and loses it when it is
+/// exported, whether or not anything from it is mounted -- which is the question the
+/// mount table cannot answer and the rule needs. The entries alongside those
+/// directories are files (`arcstats`, `dbufstats` and so on), so a directory is the
+/// signal; a `state` file inside it is required as well, because that is the one every
+/// pool has (`cat .../<pool>/state` reads `ONLINE`) and it keeps a future non-pool
+/// directory from reading as a pool.
+///
+/// What is not certain: this is OpenZFS's documented kstat layout, not something
+/// measured here -- no machine this was written on has ZFS. Two things make that
+/// acceptable. The mount-derived flag still covers every pool with a mounted dataset,
+/// so this can only add coverage, never remove it; and if the layout ever changes, the
+/// failure is that a directory stops matching, which puts the rule back where it was
+/// rather than somewhere worse. `zpool list -H -o name` is the thing to reach for if
+/// that happens, at the cost of a fork on every refresh of the disk list.
+fn zfs_pool_imported(kstat: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(kstat) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_type().map(|t| t.is_dir()).unwrap_or(false) && e.path().join("state").is_file()
+    })
 }
 
 /// Enumerate the real system's disks.
@@ -1040,13 +1090,129 @@ mod tests {
         for name in ["sda", "sdb"] {
             let d = disks.iter().find(|d| d.name == name).unwrap();
             assert!(
-                d.blocked.as_deref().is_some_and(|w| w.contains("ZFS pool")),
+                d.blocked.as_deref().is_some_and(|w| w.contains("ZFS")),
                 "{name} was {:?}",
                 d.blocked
             );
         }
         let stick = disks.iter().find(|d| d.name == "sdc").unwrap();
         assert!(stick.usable(), "{:?}", stick.blocked);
+    }
+
+    #[test]
+    fn a_pool_with_nothing_mounted_still_takes_the_fixed_disks_off_the_list() {
+        /* The mount table answers a narrower question than the rule needs, and the
+         * field was documented as "a ZFS pool is imported" while being set only from a
+         * `zfs` line in /proc/mounts. A pool can be imported with nothing from it
+         * mounted -- `zpool import -N`, datasets with `canmount=off`, or the case that
+         * turns up on the machines that actually run ZFS: a pool holding only zvols for
+         * VMs or iSCSI. In that state its members have no mount, no swap, no `slaves/`
+         * and no `holders/`, because ZFS creates none of those, so every one of them
+         * came back unblocked and was offered as an ordinary target. `provision --yes`
+         * on one of them zaps a vdev of a live pool.
+         */
+        let f = Fixture::new("zfs-unmounted");
+        f.disk("sda", 2048, false, "Pool member")
+            .disk("sdb", 2048, false, "Pool member")
+            .disk("sdc", 1024, true, "Stick");
+        // No zfs line anywhere: an ext4 root, and the pool invisible to the mount table.
+        let mounts = "/dev/sdd1 / ext4 rw,relatime 0 0\n";
+        let imported = InUse {
+            mounts,
+            swaps: "",
+            media: &[],
+            medium_free: false,
+            zfs_imported: true,
+        };
+        let disks = enumerate(&f.root, imported);
+        for name in ["sda", "sdb"] {
+            let d = disks.iter().find(|d| d.name == name).unwrap();
+            assert!(
+                d.blocked.as_deref().is_some_and(|w| w.contains("ZFS")),
+                "{name} was offered while a pool was imported: {:?}",
+                d.blocked
+            );
+        }
+        // And the removable stick this tool exists to write is still offered.
+        let stick = disks.iter().find(|d| d.name == "sdc").unwrap();
+        assert!(stick.usable(), "{:?}", stick.blocked);
+
+        // Without the flag, nothing here blocks them -- which is the bug.
+        let quiet = enumerate(&f.root, InUse::mounted(mounts));
+        for name in ["sda", "sdb"] {
+            let d = quiet.iter().find(|d| d.name == name).unwrap();
+            assert!(
+                d.usable(),
+                "{name} is blocked by something other than the ZFS flag, so this test \
+                 would pass with the flag ignored: {:?}",
+                d.blocked
+            );
+        }
+    }
+
+    #[test]
+    fn an_imported_pool_is_read_from_the_kstat_directory() {
+        /* What `zfs_pool_imported` looks for: a subdirectory with a `state` file in it,
+         * which is what OpenZFS creates per imported pool and removes on export. The
+         * entries beside those directories are files, and requiring `state` keeps a
+         * future non-pool directory from reading as a pool.
+         *
+         * Driven from a fixture, because no machine this was written on has ZFS. What
+         * the fixture cannot check is that the real layout is this -- see the function's
+         * own note. What it does check is that the rule is the one described, and that
+         * it says no when it should.
+         */
+        let base = std::env::temp_dir().join(format!("oubliette-kstat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Nothing there at all: the usual case, and it must not block anything.
+        assert!(!zfs_pool_imported(&base.join("absent")));
+
+        // ZFS loaded, no pool imported: the files are there, no pool directory is.
+        let empty = base.join("loaded");
+        std::fs::create_dir_all(&empty).unwrap();
+        for f in ["arcstats", "dbufstats", "dmu_tx"] {
+            std::fs::write(empty.join(f), "4 1 0x01\n").unwrap();
+        }
+        assert!(
+            !zfs_pool_imported(&empty),
+            "ZFS being loaded is not a pool being imported"
+        );
+
+        // A directory with no `state` in it is not a pool either.
+        std::fs::create_dir_all(empty.join("something-else")).unwrap();
+        assert!(
+            !zfs_pool_imported(&empty),
+            "a bare directory read as a pool"
+        );
+
+        // And one imported pool.
+        let pool = empty.join("tank");
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::write(pool.join("state"), "ONLINE\n").unwrap();
+        assert!(zfs_pool_imported(&empty), "an imported pool was not seen");
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        /* And the real system's reader asks for it. A flag that only the fixtures set
+         * is a rule that never runs, which is the shape of the bug this fixes. */
+        let me = include_str!("disks.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let built = code
+            .split_once("pub fn committed_here()")
+            .map(|(_, rest)| rest)
+            .expect("committed_here is in this file")
+            .split_once("\n}")
+            .map(|(body, _)| body)
+            .expect("it has a body");
+        assert!(
+            built.contains("zfs_pool_imported("),
+            "committed_here does not read the kstat directory, so on a real machine \
+             the flag is always false"
+        );
     }
 
     #[test]
@@ -1101,6 +1267,7 @@ mod tests {
                 swaps,
                 media: &[],
                 medium_free: false,
+                zfs_imported: false,
             },
         );
         let sda = disks.iter().find(|d| d.name == "sda").unwrap();
@@ -1125,6 +1292,7 @@ mod tests {
                 swaps: "Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t2097148\t0\t-2\n",
                 media: &[],
                 medium_free: false,
+                zfs_imported: false,
             },
         );
         assert_eq!(
@@ -1148,6 +1316,7 @@ mod tests {
                 swaps: "Filename\tType\n/dev/sda2 partition 1 0 -2\n",
                 media: &[],
                 medium_free: false,
+                zfs_imported: false,
             },
         );
         assert_eq!(
@@ -1564,6 +1733,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: true,
+                zfs_imported: false,
             },
         );
         let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
@@ -1598,6 +1768,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: medium_released(mounts),
+                zfs_imported: false,
             },
         );
         let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
@@ -1635,6 +1806,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: true,
+                zfs_imported: false,
             },
         );
         let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
@@ -1662,6 +1834,7 @@ mod tests {
                     swaps,
                     media: &media,
                     medium_free: true,
+                    zfs_imported: false,
                 },
             );
             let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
@@ -1721,6 +1894,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: false,
+                zfs_imported: false,
             },
         );
         let live = with.iter().find(|d| d.name == "sdb").unwrap();
@@ -1795,6 +1969,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: false,
+                zfs_imported: false,
             },
         );
         let remade = disks.iter().find(|d| d.name == "sdc").unwrap();
@@ -1856,6 +2031,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: false,
+                zfs_imported: false,
             },
         ) {
             assert!(!d.usable(), "{} was offered", d.path);
