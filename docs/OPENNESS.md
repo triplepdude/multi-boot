@@ -74,6 +74,20 @@ find out later.
 
 **Advisories and yanked crates fail the build**, via `cargo-deny` with `yanked = "deny"`.
 
+**A bill of materials that cannot go stale.** `sbom.cdx.json` is CycloneDX 1.5, generated
+from `Cargo.lock` by `scripts/sbom.py`, and a CI step regenerates it and fails if the
+committed file differs. It carries all 88 components with their licenses and, for the 78
+that come from crates.io, the SHA-256 of the exact `.crate` file Cargo would fetch — so a
+downstream can verify those bytes without taking this repository's word for them. Our own
+ten appear with no hash and no package URL, because there is no published artifact to hash
+and nowhere to fetch them from; saying so is more useful than leaving them out of a
+document someone is comparing against the lockfile.
+
+It has no timestamp and no serial number, both of which CycloneDX makes optional. A file
+whose bytes change on every run cannot be diffed and cannot be checked for staleness,
+which would cost both of the things it is for. What is lost is that the file does not say
+when it was made; the commit that changes it does, and that record also says why.
+
 **Tool versions are recorded.** `oubliette-vault`'s geometry constants were measured against
 a specific `cryptsetup`, and CI prints the versions it used so a future divergence has an
 obvious first place to look.
@@ -188,7 +202,12 @@ Honest about what is not done:
 - **`cargo-vet` review records.** `cargo-deny` checks licenses, sources and advisories;
   it does not establish that a human has *read* anything. `cargo-vet` tracks exactly
   that, and importing the Mozilla and Google audit sets would cover much of this graph.
-- **An SBOM per release.** SPDX or CycloneDX, so downstreams can diff it.
+- **A bill of materials for the image, not just the Rust graph.** `sbom.cdx.json` covers
+  the 88 crates. The installer image is roughly 370 Debian packages, and every build
+  already writes their exact names and versions beside it — but as a `*.packages` file in
+  dpkg's own format rather than as something a downstream's tooling reads. Folding that
+  into the same CycloneDX document would make the whole artifact describable in one file,
+  and it is the larger half by package count.
 - **Vendored dependencies.** `cargo vendor` committed would make the graph auditable
   without network access, at the cost of a much larger tree.
 - **Signed releases**, once there are releases.

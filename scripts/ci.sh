@@ -346,6 +346,7 @@ run_check 'counted claims match the repository' "$NO_PYTHON" python3 scripts/che
 run_check 'no message carries a run of spaces' "$NO_PYTHON" python3 scripts/check-messages.py
 run_check 'shell functions defined before called' "$NO_PYTHON" python3 scripts/check-shell-order.py
 run_check 'the image units say what they mean' "$NO_PYTHON" python3 scripts/check-units.py
+run_check 'the bill of materials matches the lockfile' "$NO_PYTHON" python3 scripts/sbom.py --check
 # Self-referential on purpose: this is the check that notices when a check has been
 # added to the workflow and not to this script, and running this script is where a
 # person is most likely to find out.
