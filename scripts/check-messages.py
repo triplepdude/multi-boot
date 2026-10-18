@@ -33,14 +33,39 @@ REPO = Path(__file__).resolve().parent.parent
 
 # A quoted literal, honoring backslash escapes so an escaped quote does not end it.
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
-# Two or more spaces between two words: the signature of an eaten join.
+# Two or more spaces between two words: the signature of an eaten join. Captured with
+# the whole word on each side, because what decides is the words and not the two
+# characters touching the gap -- see `a_column_not_a_join`.
 #
 # A colon before the run is excluded, because `label:   value` is how this project
 # aligns the columns of `oubliette status` and there is nothing wrong with it. That
 # gives up catching a join that happened to land right after a colon, which is the
 # right trade: a checker with a false positive is one people learn to pass over, and
 # then it catches nothing at all.
-SUSPECT = re.compile(r"[A-Za-z,.;]  +[A-Za-z]")
+SUSPECT = re.compile(r"(?<![\w:])([A-Za-z][\w-]*[,.;]?)  +([A-Za-z][\w-]*)")
+
+
+def a_column_not_a_join(before: str, after: str) -> bool:
+    """Whether a run of spaces is aligning columns rather than hiding an eaten join.
+
+    A gap between two ALL-CAPS tokens is the second kind. The case that brought this
+    up is a line of `/proc/locks` quoted verbatim in a test --
+
+        1: FLOCK  ADVISORY  WRITE 1234 fe:00:1925130 0 EOF
+
+    -- which is what the kernel prints, double spaces and all. Rewriting it to a
+    single space would have been the easy way out and the wrong one: the parser reads
+    it with `split_whitespace`, so single-spaced test data would still pass if someone
+    rewrote that parser to split on one space, and the line would have stopped being
+    what it claims to be.
+
+    Both sides have to be upper case, not either side, because a real message can
+    perfectly well have one: `the ESP` followed by an eaten join is still a bug worth
+    reporting. Both sides upper case means a record of fixed fields, which is a thing
+    a program printed and this project is quoting, not a sentence a person will read.
+    """
+    before, after = before.rstrip(",.;"), after.rstrip(",.;")
+    return before.isupper() and after.isupper() and len(before) >= 2 and len(after) >= 2
 
 
 def offenders() -> list[str]:
@@ -56,13 +81,12 @@ def offenders() -> list[str]:
                 # A literal with its own newlines is laying out text on purpose.
                 if "\\n" in literal or "\\t" in literal:
                     continue
-                hit = SUSPECT.search(literal)
-                if not hit:
-                    continue
-                where = literal[max(0, hit.start() - 30) : hit.end() + 30]
-                found.append(
-                    f"{path.relative_to(REPO)}:{number}: ...{where}..."
-                )
+                for hit in SUSPECT.finditer(literal):
+                    if a_column_not_a_join(hit.group(1), hit.group(2)):
+                        continue
+                    where = literal[max(0, hit.start() - 30) : hit.end() + 30]
+                    found.append(f"{path.relative_to(REPO)}:{number}: ...{where}...")
+                    break
     return found
 
 
