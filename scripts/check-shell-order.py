@@ -63,9 +63,24 @@ def definitions(lines):
 
 def first_call(lines, name, def_line):
     """Line of the first use of `name` as a command, or None."""
-    # Either at the start of a command, or as the body of `trap '...'`.
+    # At the start of a command, or as the body of a `trap`.
+    #
+    # The trap forms were claimed by the comment that used to be here and matched by
+    # none of the alternation: the word after `trap ` is preceded by a space, which is
+    # not a line start, a `;&|`, a `then`/`else`/`do`, a brace or a paren. So every
+    # `trap <func> EXIT` in this repository was invisible, and a cleanup handler defined
+    # below its own trap passed. Measured on tests/initramfs_sandbox.sh, whose only call
+    # site is `trap close_mapper EXIT`: moving the definition forty lines below the trap
+    # still printed "every function is defined before it is called" and exited 0, while
+    # the same shape run under `set -eu` exits 127 with "close_mapper: command not
+    # found" and the handler never runs -- which is the leak the comment above that trap
+    # says it exists to stop. The same blindness covered image/build.sh's
+    # `trap 'chroot_fs_down' EXIT`, which unmounts a chroot.
+    #
+    # Quoted and unquoted both, since both spellings are in the tree.
     pattern = re.compile(
-        r'(?:^|[;&|]\s*|\bthen\s+|\belse\s+|\bdo\s+|\{\s*|\(\s*|^\s*)'
+        r'(?:^|[;&|]\s*|\bthen\s+|\belse\s+|\bdo\s+|\{\s*|\(\s*|^\s*'
+        + r'|\btrap\s+[\'"]?)'
         + re.escape(name) + r'(?![A-Za-z0-9_])\s*(?![=(])'
     )
     for n, raw in enumerate(lines, 1):
@@ -79,6 +94,51 @@ def first_call(lines, name, def_line):
     return None
 
 
+SKIP_DIRS = {'target', 'out', '.git', '__pycache__', 'node_modules'}
+
+
+def is_shell(path):
+    """Whether a file is a shell script, by shebang."""
+    try:
+        with path.open('rb') as f:
+            first = f.readline(256)
+    except OSError:
+        return False
+    if not first.startswith(b'#!'):
+        return False
+    # `#!/bin/sh`, `#!/usr/bin/env bash`, `#!/bin/dash`. Not python, not node.
+    return any(tok in first for tok in (b'sh', b'bash', b'dash')) and not any(
+        tok in first for tok in (b'python', b'node', b'perl', b'ruby')
+    )
+
+
+def shell_scripts():
+    """Every shell script in the tree: by extension, and by shebang.
+
+    By extension alone this missed four of them, and they were the four where a 127
+    costs most. The repository's own definition of its shell scripts is the find
+    expression in `scripts/ci.sh` and the workflow -- `*.sh`, `oubliette-askpass`, and
+    anything under `usr/local/bin/` -- which is 22 files, where `rglob('*.sh')` found 18.
+    Unchecked were `boot/initramfs/oubliette-askpass` (the duress check that runs in the
+    initramfs while someone is typing a passphrase under coercion),
+    `image/overlay/usr/local/bin/oubliette-kiosk` (whose failure is the black screen its
+    service's OnFailure= exists for), `oubliette-selftest` and `oubliette-kiosk-fallback`.
+    Measured: adding a call above its definition in `oubliette-kiosk` left this script
+    printing "checked 18 shell scripts / every function is defined before it is called"
+    and exiting 0; the same bytes copied to a `.sh` name were reported.
+
+    Asking the shebang rather than copying that find expression, because a third copy of
+    one list is a third thing to drift. A shell script is a file that says it is one.
+    """
+    out = []
+    for path in REPO.rglob('*'):
+        if not path.is_file() or SKIP_DIRS & set(path.parts):
+            continue
+        if path.suffix == '.sh' or is_shell(path):
+            out.append(path)
+    return sorted(set(out))
+
+
 def check(path):
     lines = strip_heredocs(path.read_text(encoding='utf-8').splitlines())
     problems = []
@@ -90,10 +150,7 @@ def check(path):
 
 
 def main():
-    scripts = sorted(
-        p for p in REPO.rglob('*.sh')
-        if 'target' not in p.parts and 'out' not in p.parts
-    )
+    scripts = shell_scripts()
     if not scripts:
         print('no shell scripts found', file=sys.stderr)
         return 1

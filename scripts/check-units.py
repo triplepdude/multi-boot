@@ -132,17 +132,31 @@ SECTION_OF = {
     "DefaultInstance": "Install",
 }
 
-# Units in every boot that nothing has to enable, with the reason. Standard systemd
-# targets only: anything that comes from a package belongs in build.sh's enable list,
-# where the image's own source of truth for it is.
+# Units systemd reaches in every boot whatever is installed, with the reason. Nothing
+# else belongs here: a unit that comes from a package belongs in build.sh's enable list,
+# where this image's own source of truth for it is, and a unit that has to be pulled in
+# belongs in the Wants= of whatever needs it, which check (2) reads.
+#
+# The three that were here and are not any more are the whole reason this list is worth
+# a comment. `network-online.target`, `network.target` and `graphical.target` are not
+# reached unless something asks for them -- the first two by a `Wants=` (systemd.special(7)
+# is explicit that network-online.target is pulled in, never enabled), the third by being
+# the default target, which it is not here: every unit in this image is
+# WantedBy=multi-user.target. Listing them as always present exempted the single most
+# common spelling of the bug check (2) exists to catch. Measured: with
+# `network-online.target` in this list, changing the self-test's ordering to
+# `After=network-online.target` -- a unit nothing in this image starts, written exactly
+# the way people write this mistake -- left this script printing "every ordering names a
+# unit that boots" and exiting 0, while `After=systemd-udev-settle.service`, the same
+# mistake and the one the docstring above was written about, was reported correctly.
+#
+# A unit that genuinely needs one of them still passes, because declaring the `Wants=`
+# that makes the ordering work is what check (2) reads to decide.
 ALWAYS_PRESENT = {
     "sysinit.target": "a standard systemd target, reached in every boot",
     "basic.target": "a standard systemd target, reached in every boot",
     "local-fs.target": "a standard systemd target, reached in every boot",
     "multi-user.target": "a standard systemd target, reached in every boot",
-    "graphical.target": "a standard systemd target, reached in every graphical boot",
-    "network.target": "a standard systemd target, passive but always ordered",
-    "network-online.target": "a standard systemd target, passive but always ordered",
     "sockets.target": "a standard systemd target, reached in every boot",
     "shutdown.target": "a standard systemd target, reached on every shutdown",
 }
