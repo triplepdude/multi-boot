@@ -4,7 +4,11 @@ A multi-boot USB tool with encrypted, multi-container persistence, a duress
 passphrase, and portability of one encrypted workload across many x86_64 machines.
 
 The working name for the tool is **oubliette**. It is a placeholder; the crate prefix
-`oubliette-` and the binary name are the only places it appears.
+`oubliette-` and the binary name are where a reader meets it, but not the only places
+it appears: it is also the on-disk slot magic `OUBLSLOT` and the vault's two HKDF
+labels — change either and every existing slot stops being readable — the GRUB prefix
+`/EFI/oubliette`, the initramfs paths under `/usr/lib/oubliette/`, and the thirty-six
+`OUBLIETTE_*` environment variables the tooling reads. Renaming it is a real change.
 
 > **Status: early, but it builds a bootable stick and has a graphical installer.**
 >
@@ -92,14 +96,15 @@ every tool gets the user the same result and keeps that code as one implementati
 
 The image is built from Debian, carries full device firmware so it finds drivers on
 unfamiliar hardware, brings up ethernet or WiFi by itself, and renders its interface
-with a kiosk browser drawing straight onto a KMS device — no X server, no compositor,
-no desktop. [image/README.md](image/README.md) explains what is in it and why, and
+with a kiosk browser drawing straight onto a KMS device — no X server, no desktop, and
+a compositor only in reserve, for the GPUs whose drivers make that backend crash. [image/README.md](image/README.md) explains what is in it and why, and
 what the one non-free part is.
 
 ## How the encryption is put together
 
 Three measured facts about LUKS2 shape the whole design. None of them were assumed;
-each is checked by a test.
+the first and the third are checked by a test, and the second was measured against
+`cryptsetup 2.7.0` — nothing here writes a LUKS2 token, so nothing here can test it.
 
 **A LUKS2 header announces itself in cleartext.** `LUKS\xba\xbe` at offset 0,
 `SKUL\xba\xbe` at offset 16384. A region holding N detached headers can be counted with
@@ -122,7 +127,8 @@ persistence partition (no filesystem, uniformly random to an observer)
 │ header or random fill    │                    │                    │         │
 └──────────────────────────┴────────────────────┴────────────────────┴─────────┘
 
-slot i = [ nonce, 24 B cleartext ][ XChaCha20( Argon2id(passphrase, salt_i) ) ]
+slot i = [ nonce, 24 B ][ tag, 32 B ][ XChaCha20 keystream ⊕ sealed plaintext ]
+         keys: one Argon2id over the public vault salt, then HKDF per slot
          sealed plaintext: magic, version, role, header length, data extent, header
 ```
 
@@ -225,7 +231,7 @@ outstanding.
 | `oubliette-cli` | the `oubliette` binary |
 | `oubliette-iso` | ISO9660 probing and boot-recipe detection, written as an untrusted-input parser |
 | `oubliette-boot` | generates the GRUB menu; every config validated by `grub-script-check` |
-| `oubliette-unlock` | the static helper that runs inside a distro's initramfs, 505 KiB |
+| `oubliette-unlock` | the static helper that runs inside a distro's initramfs, 509 KiB |
 | `oubliette-catalog` | the installer's planner: OS catalog, per-OS encryption, space arithmetic |
 | `oubliette-installer` | the graphical installer: a loopback web UI over the planner and provisioner |
 

@@ -9,7 +9,7 @@ image headless and asks it questions; that is what CI runs, and it is the thing 
 extend if you want a check rather than a look.
 
 ```sh
-./image/build.sh            # once, about 9 GiB of disk and a few minutes
+sudo ./image/build.sh       # once, about 9 GiB of disk and twenty-odd minutes
 scripts/try-image.sh        # the normal install: the image, plus a blank stick
 ```
 
@@ -30,7 +30,9 @@ nestedVirtualization=true
 memory=12GB
 ```
 
-Then `ls -l /dev/kvm` inside WSL should show a device. The script says which it is
+Then `test -w /dev/kvm` inside WSL should succeed. The script checks that it is
+*writable*, not merely present, so a `/dev/kvm` owned by `root:kvm` that your user is
+not in the group for still falls back to software emulation. The script says which it is
 using on every run, so there is no guessing.
 
 Recent Windows 11 builds have nested virtualization on by default; older ones and
@@ -39,8 +41,9 @@ option and the script falls back to it on its own.
 
 **Memory.** WSL2 takes half the host's RAM by default, and the guest comes out of that.
 The `memory=` line above is what makes a 4 GiB guest possible on a 16 GiB machine. The
-single-stick mode below needs more again, because the whole installer medium is copied
-into the guest's RAM.
+single-stick mode below genuinely needs more, because the whole installer medium is
+copied into the guest's RAM — but `try-image.sh` does not ask for more by default, so
+pass `--memory` yourself for it.
 
 **A screen.** WSLg gives WSL a Wayland display, so the script opens a normal window. On
 a WSL install without it, or over ssh, the script serves the screen over VNC on
@@ -88,7 +91,12 @@ Worth knowing before doing this to real hardware rather than a file.
 the staging directory on a live system is a tmpfs. So a single-stick install of a 6 GiB
 image wants roughly the medium plus 6 GiB plus the running system. The installer checks
 this before writing anything and refuses with the actual figures rather than failing
-part way, but it is the reason this mode asks for more memory than the other.
+part way.
+
+`try-image.sh` does not raise its memory default for this mode, though: it gives
+single-stick the image's size plus 2 GiB with a 3 GiB floor, against a flat 4 GiB for
+the two-stick run — so with the current image it asks for rather less, not more. Pass
+`--memory` if you want more.
 
 **No way back.** With two sticks, an install that fails leaves the installer intact and
 you try again. With one, a failure part way through has already overwritten the

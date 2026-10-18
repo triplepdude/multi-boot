@@ -90,8 +90,12 @@ AlmaLinux's and Nobara's live images really do keep their kernel there.
 Both of these failed the same way, and it is the expensive way: a menu entry that looks
 right and does not boot, on a machine the stick was carried to.
 
-So the plan for Linux is: `loopback` the ISO in GRUB, `source` the image's own
-`loopback.cfg` where it has one, otherwise generate a per-family command line. No
+So the plan for Linux is: `loopback` the ISO in GRUB, hand the image's own
+`loopback.cfg` to `configfile` where it has a usable one, otherwise generate a
+per-family command line. `configfile` rather than `source`, and the difference is
+load-bearing: `configfile` opens a new environment context, which is why a
+`loopback.cfg` mentioning `$prefix` is treated as unusable and gets the generated
+command line instead. No
 patched GRUB, no custom modules, no rewriting of ISO9660 directory records.
 
 Two constraints come with `iso-scan`, and both are real:
@@ -298,7 +302,7 @@ and means device-mapper is broken rather than present.
 
 Built by `oubliette-boot`'s `initramfs` module, written to
 `/EFI/oubliette/oubliette.img` on the ESP, and named as a second `initrd` by every
-persistence entry in the generated menu. Seven files:
+persistence entry in the generated menu. Eight files:
 
 | path | why |
 |---|---|
@@ -359,10 +363,14 @@ so Windows Setup cannot reach `\sources\install.wim`. It boots WinPE; it does no
 Windows installer ISO. Tools that do get there rely on a Windows-side helper running
 after the installer has started.
 
-**So, two mechanisms, honestly labeled.** Extract-to-partition is the default for
-Windows installer ISOs: it works with Secure Boot on and needs no driver of ours. The
-virtual block device is the optional path for people who want the no-extraction
-experience and will enroll a key to get it.
+**So, two mechanisms, and neither is built yet.** Extract-to-partition would be the
+default for Windows installer ISOs: it works with Secure Boot on and needs no driver
+of ours. The virtual block device would be the optional path for people who want the
+no-extraction experience and will enroll a key to get it. Nothing in the tree extracts
+anything today: a Windows installer ISO is recognized by `SOURCES/INSTALL.WIM` and
+gets the chainload recipe — `loopback` plus `chainloader (loop)/efi/boot/bootx64.efi`
+— which boots WinPE and, for the reason just given, does not reach
+`\sources\install.wim`.
 
 **Rust is viable for the driver.** `uefi` 0.41 exposes
 `uefi::boot::install_protocol_interface`, `connect_controller` and friends, and
@@ -475,10 +483,10 @@ directory.
 | Fedora/dracut | `loopback` + `iso-scan/filename=` + `root=live:CDLABEL=` | none |
 | Debian live-boot | `loopback` + `findiso=` | none |
 | archiso | `loopback` + `img_dev=`/`img_loop=` | none |
-| encrypted persistence, dracut | `pre-mount` hook recovers the header from the vault and unlocks, then `rd.live.overlay=/dev/mapper/…`. Not `rd.luks.uuid=`: there is no LUKS2 header on the medium for it to find | a second `initrd`, appended by the menu |
+| encrypted persistence, dracut | `pre-mount` hook recovers the header from the vault and unlocks, then `rd.live.overlay=/dev/mapper/…`. Not `rd.luks.uuid=`: there is no LUKS2 header on the medium for it to find. **Needs `cryptsetup` and `losetup` already in the image's own initrd** — the addendum ships neither, and Fedora's initrd has neither, so there the helper reports that it cannot map the container and persistence stays unmounted | a second `initrd`, appended by the menu |
 | encrypted persistence, casper | unlock before premount so the `writable` label appears, then `persistent` | the same second `initrd`: a `casper-premount` script **and a rewritten `ORDER`** |
 | encrypted persistence, live-boot | `persistence` + `persistence-label=writable`, and a `persistence.conf` inside the container | the same second `initrd`, as a `live-premount` script |
-| Windows installer | extract to a partition (default) | n/a |
+| Windows installer | **not built**: recognized, then chainloaded as WinPE, which cannot reach `\sources\install.wim` | n/a |
 | Windows, no extraction | our own signed BlockIo driver, user-enrolled key | n/a |
 | legacy BIOS | GRUB BIOS path only, optional | out of scope |
 
@@ -503,7 +511,7 @@ injection story small enough to read in one sitting.
 
 ## Sources
 
-Upstream code: dracut-ng 112 (`modules.d/70dmsquash-live/*`, `modules.d/70crypt/*`,
+Upstream code: dracut-ng 112 (`modules.d/90dmsquash-live/*`, `modules.d/90crypt/*`,
 `modules.d/80base/dracut-lib.sh`, `modules.d/77dracut-systemd/*`, `man/*.adoc`,
 `NEWS.md`); casper 26.10.1 (`scripts/casper`, `scripts/casper-helpers`,
 `scripts/casper-premount/20iso_scan`); lorax (`src/pylorax/creator.py`); EDK2

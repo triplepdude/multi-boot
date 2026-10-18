@@ -35,8 +35,8 @@ images, LUKS headers, disk images — are **generated at test time** by `xorriso
 
 **A small dependency graph.** 78 third-party crates, 88 entries in `Cargo.lock`
 including our own ten. Small enough that a reviewer could read all of it. Every addition
-is a decision rather than a convenience: `oubliette-layout` and `oubliette-sys` each depend on
-`thiserror` and nothing else.
+is a decision rather than a convenience: `oubliette-layout` depends on
+`thiserror` and nothing else, and `oubliette-sys` adds only `zeroize`.
 
 The graphical installer is where that policy was most at risk, because a GUI toolkit
 multiplies a graph like this several times over — the options surveyed ran from about
@@ -45,7 +45,7 @@ toolkit at all: the interface is HTML and CSS rendered by a browser that comes f
 the installer image as a package, and the HTTP server that serves it is about 500
 lines in `oubliette-installer`, written here precisely so that the one network-facing
 surface in a program that formats disks is readable in full. The whole installer added
-three crates: `serde_json`, `itoa` and `ryu`, all from serde's maintainers, with
+three crates: `serde_json`, `itoa` and `zmij`, all from serde's maintainers, with
 `serde` already a dependency.
 
 **Permissive licenses only.** `deny.toml` allows Apache-2.0, MIT, BSD-2/3-Clause, ISC,
@@ -88,6 +88,26 @@ whose bytes change on every run cannot be diffed and cannot be checked for stale
 which would cost both of the things it is for. What is lost is that the file does not say
 when it was made; the commit that changes it does, and that record also says why.
 
+**The documents are checked against the code.** Six scripts under `scripts/` run in CI
+and fail the build. `check-doc-facts.py` recomputes the counted claims in these
+documents from the repository, so the dependency numbers above are verified rather than
+asserted — that count had gone stale three times before it existed, each time caught by
+a person reading rather than by anything checking. `check-doc-links.py` resolves every
+relative link and anchor. `check-messages.py` catches a user-facing message whose line
+continuation was eaten, which leaves indentation in the middle of a sentence and is
+visible only to someone for whom something has already gone wrong. `check-shell-order.py`
+finds a shell function called above its own definition — exit 127 at runtime, invisible
+until that branch runs — across every file in the tree with a shell shebang, not just the
+ones named `*.sh`. `check-units.py` decides from the image's own `systemctl enable` lines
+whether its systemd units say what they mean: a key in the wrong section is ignored by
+systemd, and an `After=` on a unit nothing starts is ordering that never happens. And
+`check-ci-parity.py` checks that `scripts/ci.sh` runs everything the workflow runs, so
+the answer is obtainable without a runner.
+
+What none of them do is check prose. A sentence that describes the design wrongly passes
+every one of them, which is why the claims in these documents are worth re-reading
+against the code from time to time; the last such pass corrected forty of them.
+
 **Tool versions are recorded.** `oubliette-vault`'s geometry constants were measured against
 a specific `cryptsetup`, and CI prints the versions it used so a future divergence has an
 obvious first place to look.
@@ -105,7 +125,11 @@ It shells out rather than binding libraries, so these matter as much as the Rust
 | `mkfs.exfat` | exfatprogs | the payload partition |
 | `mkfs.ext4` | e2fsprogs | the filesystem inside each persistence container |
 | `mount`, `umount` | util-linux | writing each family's overlay markers into a container |
-| `partprobe` | GNU parted | re-reading the partition table |
+| `blkid` | util-linux | reading back the filesystem UUID the boot chain finds the stick by |
+| `sync` | coreutils | flushing writes before the device is released |
+| `mmd`, `mcopy` | mtools | writing GRUB and its config into the ESP without mounting it |
+| `partprobe` | GNU parted | re-reading the partition table — best-effort, not required |
+| `udevadm` | systemd | waiting for the new partition nodes — best-effort, not required |
 | GRUB | GNU GRUB | the bootloader |
 
 Plus one kernel capability rather than a package: **device-mapper**. A filesystem can
@@ -133,8 +157,8 @@ ones a contributor could legitimately borrow from — OpenCorePkg's `OcAppleDisk
 ## The installer image, which is the hardest case
 
 Everything above is about a Rust dependency graph. The installer image is a different
-problem: it is a whole Debian system, and shipping one means shipping roughly 370
-packages someone else built.
+problem: it is a whole Debian system, and shipping one means shipping just over four
+hundred packages someone else built.
 
 What is true of it:
 
@@ -146,7 +170,8 @@ What is true of it:
   every package and says, per group, why it is there. Nothing arrives because it
   happened to be in a base image.
 - **Every build records what went into it.** A `*.packages` file is written next to
-  the image with the exact name, version and section of all 370-odd packages, so an
+  the image with the exact name, version and section of every one of them — 402 for a
+  full build with firmware — so an
   image can be audited without being unpacked.
 - **The image is byte-for-byte reproducible from the same root filesystem, and this
   is measured.** `scripts/check-reproducible.sh` builds it twice and compares digests;
@@ -203,7 +228,7 @@ Honest about what is not done:
   it does not establish that a human has *read* anything. `cargo-vet` tracks exactly
   that, and importing the Mozilla and Google audit sets would cover much of this graph.
 - **A bill of materials for the image, not just the Rust graph.** `sbom.cdx.json` covers
-  the 88 crates. The installer image is roughly 370 Debian packages, and every build
+  the 88 crates. The installer image is just over four hundred Debian packages, and every build
   already writes their exact names and versions beside it — but as a `*.packages` file in
   dpkg's own format rather than as something a downstream's tooling reads. Folding that
   into the same CycloneDX document would make the whole artifact describable in one file,
@@ -224,7 +249,8 @@ Honest about what is not done:
 ## Policy
 
 1. No *executable* binary artifacts in the repository. Enforced in CI, which rejects a
-   committed `.efi`, `.exe`, `.so`, `.a`, `.bin`, `.img`, `.iso` or `.ko`. Test
+   committed `.efi`, `.exe`, `.dll`, `.so`, `.a`, `.o`, `.bin`, `.img`, `.iso` or `.ko`.
+   Test
    fixtures needing binary input are generated at test time rather than committed. The
    one exception is the four PNGs in `docs/screenshots`, which are documentation rather
    than anything that runs, and which `scripts/screenshots.sh` regenerates byte for

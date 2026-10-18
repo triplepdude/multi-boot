@@ -13,7 +13,9 @@ against, [DURESS.md](DURESS.md) for the duress passphrase specifically,
 
 The project has to satisfy four requirements at once, and they pull against each other:
 
-1. **Multi-boot from unmodified ISO images.** Not built yet; see ROADMAP.
+1. **Multi-boot from unmodified ISO images.** Built: the generated menu
+   `loopback`-mounts an image and either hands off to its own `loopback.cfg` or sets
+   the command line its family documents. See [BOOT-CHAIN.md](BOOT-CHAIN.md).
 2. **Encrypted persistence, more than one container.**
 3. **A duress passphrase.**
 4. **One encrypted workload that boots on many different x86_64 machines.**
@@ -27,7 +29,9 @@ rules out anything that depends on host-specific state.
 ## Three measured facts about LUKS2
 
 Everything in the container layer follows from these. All were measured against
-`cryptsetup 2.7.0`, and each has a test that fails if it stops being true.
+`cryptsetup 2.7.0`, and the first and the third each have a test that fails if they stop
+being true. The second is a measurement only: nothing here writes a LUKS2 token, so
+there is nothing for a test to read back.
 
 ### A LUKS2 header announces itself in cleartext
 
@@ -159,7 +163,8 @@ counted:
   while every other slot was scrubbed. A duress unlock is indistinguishable from a
   normal one by design, which is what made it silent.
 
-The tag covers the 32-byte preamble, not the whole slot, and that is a cost decision
+The tag covers the nonce and the *encrypted* preamble — 56 bytes, encrypt-then-MAC,
+under a key with its own HKDF label — and not the whole slot, and that is a cost decision
 with a test behind it: over two megabytes it would be an HMAC per slot on every probe,
 measured at 7.8 seconds for a 64-slot vault. The LUKS2 header is still left to LUKS2's
 own checksums, which is where the original argument held — corrupting header bytes is a
@@ -360,7 +365,9 @@ belong here, because they are design decisions rather than mechanism:
   latter is wrong in both directions — silent on an ordinary host where the module has
   simply not autoloaded yet, and affirmative inside a container on a dm-using host,
   where it is global kernel state and the container still cannot map anything. Every
-  external program provisioning runs is checked in the same pre-flight, for the same
+  external program provisioning *depends on* is checked in the same pre-flight —
+  `partprobe` and `udevadm` excepted, since both are run best-effort and a host
+  without them still provisions — for the same
   reason: `mkfs.ext4`, `mount` and `umount` are reached only after the fill.
   [BOOT-CHAIN.md](BOOT-CHAIN.md#nothing-creates-the-thing-inside-the-container-so-provisioning-does)
   has what each family needs and where that was read from.
@@ -378,7 +385,10 @@ a dry run which is the same code with the side effects removed rather than a sec
 implementation left to drift, and it makes "did we pass `--sizelimit`?" a unit test
 instead of something discovered by losing a container.
 
-Passphrases reach commands on stdin only. `Invocation` has no variant for a passphrase
+Passphrases reach commands on stdin, with the one exception cryptsetup forces:
+`luksAddKey` will take the *new* passphrase only from a file, so a container's second
+passphrase is written to the same RAM-backed scratch as its detached header and
+scrubbed with it. `Invocation` has no variant for a passphrase
 argument — the mistake is unrepresentable rather than discouraged — and `Secret`'s
 `Debug` impl redacts, so panic messages and test failures leak nothing.
 

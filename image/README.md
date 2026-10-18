@@ -39,8 +39,11 @@ fails with a certificate error rather than anything that points at the cause.
 
 **Look like finished software.** The graphical stack is one kiosk browser and Mesa:
 `cog`, built on WPE WebKit — the embedded build rather than the desktop one — using
-its `drm` platform module to draw directly onto a KMS device. No X server, no Wayland
-compositor, no desktop environment, no login manager. Plymouth covers the twenty
+its `drm` platform module to draw directly onto a KMS device. No X server, no desktop
+environment, no login manager — and no Wayland compositor where that backend works.
+Where it does not, there is one in reserve: `cage`, four megabytes with wlroots, which
+`oubliette-kiosk` falls back to as `cage -- cog --platform=wl` after cog's own DRM
+backend fails. It crashes on some GPUs, which is why the fallback exists. Plymouth covers the twenty
 seconds before it appears.
 
 That last choice is also what keeps the installer's own dependency graph small: the
@@ -131,7 +134,9 @@ Expect that after adding, removing or renaming anything under `image/overlay/`.
 
 Given the same root filesystem, two builds of this image are **byte-for-byte
 identical**. `scripts/check-reproducible.sh` builds it twice and compares the digests,
-so that is measured on every CI run rather than asserted.
+so that is measured rather than asserted — on every tag, and whenever the image job is
+asked for from the Actions tab, which is where it runs since it stopped running on
+every push.
 
 `SOURCE_DATE_EPOCH` defaults to the last commit's timestamp, and getting every
 recorded date to follow it took more than setting the variable. `mksquashfs` clamps
@@ -196,7 +201,8 @@ sudo ../tests/image_boot.sh
 Two runs under OVMF. The first goes through the firmware exactly as a stick does and
 checks the appended ESP, GRUB and the generated menu. The second takes the kernel and
 initramfs out of the image, boots them with the command line from the image's own
-`grub.cfg`, and asks the running system fifteen questions through the self-test.
+`grub.cfg`, and asks the running system eighteen questions through the self-test.
 
-`cog` also ships a `headless` platform module, which is how the interface can be
-exercised where there is no display at all.
+`cog` also ships a `headless` platform module, which *would* be the way to exercise the
+interface where there is no display at all. Nothing here uses it yet: the boot test
+runs cog through its `drm` platform under QEMU.

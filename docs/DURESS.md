@@ -269,7 +269,9 @@ depending on VeraCrypt itself.
 
 ## Choosing passphrases
 
-- The decoy and duress volumes should have **genuinely plausible content**. A volume
+- The decoy volume — which both the decoy passphrase and the duress passphrase open,
+  since a duress entry has no volume of its own — should have **genuinely plausible
+  content**. A volume
   containing nothing, or obviously synthetic files, is worse than no decoy — the
   cryptsetup FAQ's point about a stale cover filesystem being "glaringly obvious"
   applies. Mount the decoy occasionally and use it.
@@ -316,7 +318,8 @@ Validation refuses a `duress` role with no `decoy` declared; a `duress` or `read
 entry that does not say what it opens; one that names a container which does not exist,
 or one that is itself a second passphrase rather than a volume; one that asks for a size
 of its own; a `duress` entry pointed at anything but a decoy; and two entries pointed at
-the same volume, because a detached header here carries two keyslots and only one second
+the same volume, because provisioning pins keyslot 0 to a volume's own passphrase and
+keyslot 1 to its second, so only one second
 passphrase per volume is provisioned. A duress passphrase that opens nothing fails
 *visibly*, which tells the person applying the coercion that they have found something —
 worse than having no duress passphrase at all. A second passphrase that was asked for at

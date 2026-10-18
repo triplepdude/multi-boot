@@ -14,7 +14,9 @@ hedging is as useless as one full of unsourced confidence.
   this line is a statement about the software and not about whichever machine happened
   to write the stick. Nothing here is novel and nothing needs to be.
 - **Against an examiner with one disk image, reading at the block layer:** the number of
-  containers is hidden. This is the vault's contribution and it holds.
+  containers is hidden, so long as the persistence region was filled with random bytes.
+  That is the vault's contribution and it holds. `--no-random-fill` gives it up, and
+  provisioning says so in as many words when you pass it.
 - **Against an examiner who can read the raw NAND:** the number of containers is
   **not** reliably hidden. The flash translation layer leaks, and no block-layer design
   can fix that.
@@ -70,8 +72,10 @@ indistinguishable from a normal unlock, and other slots are scrubbed.
 ### Portable unlocking
 
 No TPM, ever. A TPM seals to one machine's measurements, which is the opposite of what
-this project is for. FIDO2 with `hmac-secret` is portable because the unlock key is
+this project is for. FIDO2 with `hmac-secret` *would* be portable, because the unlock key is
 `HMAC-SHA256(token_internal_key, salt_from_header)` with no host identifier mixed in.
+It is not implemented: the vault's geometry reserves a keyslot for an enrollment and
+nothing enrolls one. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## What it does not achieve
 
@@ -95,8 +99,11 @@ on flash achieve nothing — but it means the thorough-sounding wipe is not what
 USB stick.
 
 So: this project does not claim to securely erase anything. It claims to **attempt** an
-overwrite and to record whether the writes were acknowledged, which is the most a host
-can honestly know. That acknowledgment is returned on the unlock outcome rather than
+overwrite and, from `oubliette unlock` on a running system, to record whether the
+writes were acknowledged, which is the most a host can honestly know. The initramfs
+helper — which is the path a duress passphrase is actually typed on, at the boot
+prompt — performs the same overwrite and keeps no such record, there being nowhere at
+boot to return it to. That acknowledgment is returned on the unlock outcome rather than
 printed, because a duress unlock that printed something a normal unlock does not would
 announce the feature to whoever is watching — see [DURESS.md](DURESS.md), "On reporting
 the scrub".

@@ -97,8 +97,8 @@ and needs no installation:
    exercise.
 
    Recent Rufus versions may not offer that menu for this image at all — it appears
-   only for images Rufus classifies as writable both ways, and this one is a hybrid
-   with no GPT, which it reads as a plain ISO. **Leave the defaults and press Start.**
+   only for images Rufus classifies as writable both ways, and it does not classify
+   this one that way. **Leave the defaults and press Start.**
    ISO mode extracts the files onto a FAT32 partition it creates, and that works here:
    the extracted tree keeps `/EFI/BOOT/BOOTX64.EFI`, `grub.cfg` and `/live` together on
    one partition, which is all the boot menu's relative paths need. Confirmed twice —
@@ -221,8 +221,11 @@ Each entry is pinned to an exact version with the SHA-256 its publisher recorded
 means the list goes stale: when a distribution makes a point release, the URL starts
 returning a different file and the download is rejected. That is the intended behavior,
 not a bug — the digest is the only thing standing between a hostile mirror and a booted
-image. Use your own ISO, or pass a newer catalog with
-`oubliette-installer --catalog mine.toml`.
+image. Use your own ISO, or pass a newer catalog — which needs a detached signature beside
+it, so that is `oubliette catalog-sign` and then
+`oubliette-installer --catalog mine.toml --trust-catalog-key <key>`, or
+`--unsigned-catalog` to accept the risk explicitly. The default trust list is empty,
+so an unsigned catalog is refused rather than quietly accepted.
 
 Four entries are worth knowing about before you pick them:
 
@@ -366,7 +369,9 @@ lines as there are containers and refuses duplicates.
 sudo $O copy-images --device /dev/sdX --recipe mine.toml ~/Downloads/isos/
 ```
 
-This is the one command that mounts anything. The ESP is written with mtools, so
+This is the one command here that mounts the payload partition — `status` mounts it
+too unless you pass `--manifest`, and provisioning mounts the ext4 filesystem it
+creates inside each container. The ESP is written with mtools, so
 provisioning needs no FAT driver on the host, but there is no mount-free way to copy a
 multi-gigabyte ISO onto exFAT — so this mounts the payload, which needs root and some
 way to mount exFAT.
@@ -392,8 +397,8 @@ sudo $O unlock --device /dev/sdX
 ## Booting the finished stick
 
 Same as above: firmware boot menu, Secure Boot off. The generated menu lists each
-image, an entry per image for unlocking its encrypted persistence, and an entry that
-verifies every image on the stick.
+image, an unlock entry for each image whose family takes one — casper, dracut and
+live-boot — and an entry that verifies every image on the stick.
 
 Which images boot and by what mechanism is in [BOOT-CHAIN.md](BOOT-CHAIN.md). In
 short, four initramfs families work without any modification to the image:
@@ -410,7 +415,7 @@ labeled as unrecognized rather than guessed at.
 
 ### Unlocking persistence at boot
 
-Pick an operating system's **(encrypted persistence)** entry and the boot stops to ask
+Pick an operating system's **(persistent)** entry and the boot stops to ask
 for a passphrase before the system starts. Type the one for the container you want;
 three tries, then the boot carries on *without* persistence rather than failing.
 
@@ -473,9 +478,10 @@ sudo ./scripts/ci.sh                 # everything CI runs, except the image buil
 sudo ./scripts/ci.sh --with-image    # and the image build, about half an hour more
 ```
 
-That is the same list of checks `.github/workflows/ci.yml` runs, in the same order,
-and `scripts/check-ci-parity.py` fails if a check is ever added to one and not the
-other. A check it cannot run here — device-mapper is the usual one, and a container
+That is the same list of checks `.github/workflows/ci.yml` runs, though grouped in a
+different order, and `scripts/check-ci-parity.py` fails if a check is added to the
+workflow and not to the script. It checks that one direction only: a check the script
+runs and the workflow does not is not something it reports. A check it cannot run here — device-mapper is the usual one, and a container
 needs `--privileged` for it — is reported by name with what it wanted, counted
 separately in the summary, and makes the script exit 2 rather than 0: "everything
 passed" and "everything that ran passed" are different answers.

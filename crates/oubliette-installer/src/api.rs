@@ -250,7 +250,8 @@ fn describe(role: oubliette_manifest::RoleSpec, holds_data: bool) -> (&'static s
         R::Duress => (
             "duress",
             "Opens the decoy AND erases the key material for every other container on \
-             this stick. The data becomes unrecoverable. In some jurisdictions \
+             this stick. Where the overwrite reaches the medium the data is \
+             unrecoverable; on flash that cannot be guaranteed. In some jurisdictions \
              triggering this is itself an offense.",
         ),
         R::ReadOnly => (
@@ -878,6 +879,17 @@ mod tests {
         let text = duress.explanation.to_lowercase();
         assert!(text.contains("erase"), "{text}");
         assert!(text.contains("unrecoverable"), "{text}");
+        /* And it must not promise more than the threat model allows. This field said
+         * "The data becomes unrecoverable." flatly, which is the claim
+         * docs/THREAT-MODEL.md lists among the ones this project does not make --
+         * contradicted by Wei et al. and by cryptsetup's own downgrade of its wipe on
+         * non-rotational media. The overwrite is best-effort on flash, so the sentence
+         * has to say so. This test pinned the word and not the hedge, which is how the
+         * two came to disagree. */
+        assert!(
+            text.contains("cannot be guaranteed"),
+            "the duress field promises unconditional destruction: {text}"
+        );
     }
 
     #[test]
