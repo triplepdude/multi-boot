@@ -505,10 +505,22 @@ def check(entry: dict, fetch: Fetcher) -> list[str]:
 
     recorded = entry.get("checksum_url")
     if recorded and recorded in fetch.unreachable:
-        # Distinguished from the case below on purpose: one is a claim about the
-        # catalog and the other is a claim about the network, and reporting the wrong
-        # one sends the reader to the wrong file.
+        # Distinguished from the cases below on purpose: one is a claim about the
+        # catalog, one about the network and one about the publisher, and reporting the
+        # wrong one sends the reader to the wrong file.
         problems.append(f"could not reach {recorded} after {ATTEMPTS} attempts")
+    elif recorded:
+        # Read, parsed, and it simply does not mention this image. Which is what
+        # happens to every publisher who keeps one "latest" file and moves it on: the
+        # Tails entry records `.../stable/latest.json`, that URL returns 200 and parses
+        # fine, and it now describes 7.15 while the entry pins 7.14. The old message
+        # told the reader to record a `checksum_url` that was already recorded two lines
+        # above it in the same file -- a remedy for a problem they did not have.
+        problems.append(
+            f"{recorded} was read but lists no {name}; the publisher has most likely "
+            f"moved on to a newer release, so either re-pin this entry or record a "
+            f"checksum_url for the version it names"
+        )
     else:
         problems.append(
             f"no publisher checksum file lists {name}; if the publisher keeps it "
@@ -549,13 +561,24 @@ def main() -> int:
     noted = 0
     for entry in entries:
         problems = check(entry, fetch)
-        deep = (
-            args.deep
-            and (entry.get("digest_note") or entry.get("openpgp"))
-            and not problems
-        )
+        # Not gated on `check` having found nothing, which is how the one check that
+        # could settle the question became unreachable in exactly the state where it was
+        # needed. A digest lookup that comes up empty -- the publisher moved their
+        # "latest" file on, which is the ordinary case -- left `problems` non-empty, so
+        # `deep` was false and `recheck_noted` never ran. For an entry whose only
+        # evidence is an OpenPGP signature, that is the whole of the verification
+        # skipped at the moment it had something to say. Streaming the image and
+        # checking its signature is independent of whether a checksum file mentions it,
+        # and if it succeeds it answers the question the lookup could not.
+        deep = args.deep and bool(entry.get("digest_note") or entry.get("openpgp"))
         if deep:
             print(f"     {entry['id']}: streaming to re-establish its digest\u2026")
+            # Replaces whatever the lookup said, because this is the stronger evidence:
+            # it reads the image the entry pins rather than a file that describes it.
+            # Anything the lookup reported and this does not is reported by this run as
+            # a note rather than a failure, so nothing is silently dropped.
+            for earlier in problems:
+                print(f"     {entry['id']}: the digest lookup said: {earlier}")
             problems = recheck_noted(entry, fetch)
         if problems:
             bad += 1

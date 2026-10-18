@@ -786,16 +786,33 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
         // one -- so it arrives here by the family route instead, which is the whole
         // handling it needs. See `loopback_cfg_is_usable` there.
         //
-        // $root is put back afterwards. `configfile` does not return when it boots
-        // something, but it does return when the file cannot be read, and leaving
-        // $root at (loop) then breaks every entry below this one in the menu rather
-        // than just this one.
+        // $root is put back afterwards: `configfile` does not return when it boots
+        // something, and leaving $root at (loop) when it does return would break every
+        // entry below this one in the menu rather than just this one.
+        //
+        // It returns for more than one reason, which is what the line after it used to
+        // assert. GRUB's `configfile` enters a *nested* menu, and `run_menu` returns -1
+        // for Escape when nested is set, so backing out of the image's own submenu
+        // returns GRUB_ERR_NONE and execution carries on to the next line. That line
+        // said "it could not be read" -- about a menu that had just been read and
+        // displayed. On a tool whose verification entry exists for "a stick you
+        // suspect, or one that has been out of your hands", a spurious report of an
+        // unreadable image is the whole of what the user is told after pressing
+        // Escape. So the claim is now made only where it is true, from the file not
+        // being there, and the shared tail says only that nothing was booted.
         out.push_str("    set oubliette_root=$root\n");
         out.push_str("    set root=(loop)\n");
         out.push_str("    export root\n");
-        out.push_str("    configfile /boot/grub/loopback.cfg\n");
-        out.push_str("    set root=$oubliette_root\n");
-        out.push_str("    echo 'The image carries its own boot menu, and it could not be read.'\n");
+        out.push_str("    if [ -f (loop)/boot/grub/loopback.cfg ]; then\n");
+        out.push_str("        configfile /boot/grub/loopback.cfg\n");
+        out.push_str("        set root=$oubliette_root\n");
+        out.push_str("    else\n");
+        out.push_str("        set root=$oubliette_root\n");
+        out.push_str(
+            "        echo 'The image carries its own boot menu, and it could not be read.'\n",
+        );
+        out.push_str("    fi\n");
+        out.push_str("    echo 'Nothing was booted.'\n");
         out.push_str("    echo ''\n    echo 'Press a key to return to the menu.'\n");
         out.push_str("    read\n");
         out.push_str("}\n");

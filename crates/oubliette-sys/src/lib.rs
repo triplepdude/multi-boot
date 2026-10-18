@@ -1057,6 +1057,19 @@ impl<R: Runner> Sys<R> {
     ///   error page, which would otherwise fail the digest check with a confusing
     ///   message.
     /// - `--location` follows redirects, which mirrors and release-asset URLs need.
+    /// - `--connect-timeout` and `--speed-limit`/`--speed-time` bound a *stall*
+    ///   without bounding a slow transfer. There was no bound at all, and curl has no
+    ///   default one: a mirror that completes the TLS handshake and then stops sending
+    ///   -- a flaky uplink, a captive portal blackholing the flow, a hung CDN edge --
+    ///   left curl blocked on read for as long as the machine stayed up. `--retry`
+    ///   cannot help, because a stall curl is still waiting on is not a failure it can
+    ///   see. The install thread parks inside this call, there is no cancel, and the
+    ///   last thing on screen is `downloading <name> (3.2 GiB)` with no bar, so the
+    ///   operator cannot tell it from a slow download and the only way out is a reboot.
+    ///   `--max-time` would be the wrong flag: a legitimate multi-gigabyte image over a
+    ///   slow link must not be cut off. A floor on throughput over a window is the
+    ///   right shape, and it makes the failure one `--retry` can act on and
+    ///   `fetch_image` can report.
     ///
     /// The digest is checked by the caller afterwards. That is the real defense: these
     /// flags stop an *active* attacker downgrading the transport, and the recorded
@@ -1072,6 +1085,15 @@ impl<R: Runner> Sys<R> {
                     "--tlsv1.2",
                     "--fail",
                     "--location",
+                    // 30s to get connected, then at least 1 KiB/s averaged over a
+                    // minute. Far below anything that would finish an image download in
+                    // a usable time, and far above a transfer that has actually stopped.
+                    "--connect-timeout",
+                    "30",
+                    "--speed-limit",
+                    "1024",
+                    "--speed-time",
+                    "60",
                     "--silent",
                     "--show-error",
                     "--retry",
@@ -1147,6 +1169,37 @@ mod tests {
 
     fn dry() -> Sys<DryRun> {
         Sys::new(DryRun::default())
+    }
+
+    #[test]
+    fn a_download_is_bounded_against_a_stall_but_not_against_being_slow() {
+        /* curl has no default transfer timeout, and this had none either, so a mirror
+         * that completed the handshake and then stopped sending left it blocked on read
+         * for as long as the machine stayed up. `--retry` cannot help: a stall curl is
+         * still waiting on is not a failure it can see. The install thread parks in
+         * this call, there is no cancel, and the last thing on screen is "downloading
+         * <name> (3.2 GiB)" with no progress bar -- indistinguishable from a slow
+         * download, forever.
+         *
+         * The shape of the bound is the point, so it is what gets asserted. `--max-time`
+         * would cut off a legitimate multi-gigabyte image over a slow link; a floor on
+         * throughput over a window does not.
+         */
+        let mut sys = dry();
+        sys.fetch("https://example.invalid/x.iso", Path::new("/tmp/x.iso"))
+            .expect("dry run");
+        let line = sys.runner().recorded[0].redacted();
+        for flag in ["--connect-timeout", "--speed-limit", "--speed-time"] {
+            assert!(
+                line.contains(flag),
+                "the download has no {flag}, so a stalled mirror is unbounded: {line}"
+            );
+        }
+        assert!(
+            !line.contains("--max-time"),
+            "--max-time bounds the whole transfer, which cuts off a large image on a \
+             slow link: {line}"
+        );
     }
 
     #[test]

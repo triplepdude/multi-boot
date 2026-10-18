@@ -514,18 +514,42 @@ mod tests {
 
     #[test]
     fn the_hooks_in_the_archive_source_the_prompt_rather_than_reading_stdin() {
-        // The bug this feature started from: both hooks called `--open` with no input,
-        // so the helper read end-of-file under systemd, took it for an empty
-        // passphrase, and said persistence could not be unlocked.
+        /* The bug this feature started from: both hooks called `--open` with no input,
+         * so the helper read end-of-file under systemd, took it for an empty passphrase,
+         * and said persistence could not be unlocked.
+         *
+         * This searched the whole archive blob, which always embeds prompt.sh -- whose
+         * own line 4 reads "Installed as /usr/lib/oubliette/prompt.sh." and whose line
+         * 67 is "oubliette_unlock_loop() {". So both needles were satisfied by
+         * prompt.sh alone, whatever the hooks said. Measured: delete the source and the
+         * call from the dracut hook, put `return 0` in their place, and this test still
+         * passed. Nothing else covers that hook -- the sandbox test only ever runs the
+         * casper one, and the archive test only `sh -n`-checks the dracut file and
+         * stats its mode -- so the regression shipped on Fedora and RHEL with a green
+         * suite.
+         *
+         * Asserted on each hook's own source now, and on a call with an argument rather
+         * than the definition, which is the thing that was never being checked.
+         */
+        for (which, hook) in [("dracut", DRACUT_HOOK), ("casper", PREMOUNT_HOOK)] {
+            assert!(
+                hook.contains(". /usr/lib/oubliette/prompt.sh"),
+                "the {which} hook does not source the prompt, so it has no function to \
+                 call and the helper reads end-of-file"
+            );
+            assert!(
+                hook.contains("oubliette_unlock_loop /etc/oubliette/boot.conf"),
+                "the {which} hook does not call oubliette_unlock_loop with the config \
+                 it needs -- a call, which is the thing that was never checked, rather \
+                 than the definition in prompt.sh"
+            );
+        }
+        // And the file they source is in the archive, under the path they name.
         let bytes = archive(ELF, CONF).expect("archive");
         let text = String::from_utf8_lossy(&bytes);
         assert!(
-            text.contains("oubliette_unlock_loop"),
-            "hooks do not prompt"
-        );
-        assert!(
-            text.contains("/usr/lib/oubliette/prompt.sh"),
-            "hooks do not source the prompt"
+            text.contains("usr/lib/oubliette/prompt.sh"),
+            "the archive does not carry the prompt the hooks source"
         );
     }
 
