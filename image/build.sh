@@ -688,8 +688,14 @@ Build once without OUBLIETTE_REUSE_ROOT."
 fi
 overlay_files > "$OUBLIETTE_WORK/overlay.now"
 if ! cmp -s "$OVERLAY_MANIFEST" "$OUBLIETTE_WORK/overlay.now"; then
+    # `|| true` because `cmp -s` has already established that the files differ, so
+    # `diff` is certain to exit 1 -- and under `set -euo pipefail` that non-zero
+    # pipeline, in an if *body* rather than a condition, ends the script on this line.
+    # The `die` below never ran: the reader got two bare indented lines on stderr, no
+    # `error:` header, and never the one sentence that says what to do about it.
+    # Reproduced with a two-line fixture under the same flags.
     diff "$OVERLAY_MANIFEST" "$OUBLIETTE_WORK/overlay.now" \
-        | sed -n 's/^< /         gone: /p; s/^> /         new:  /p' >&2
+        | sed -n 's/^< /         gone: /p; s/^> /         new:  /p' >&2 || true
     die "the overlay's file list has changed since this root was built (above).
 A reused root cannot be corrected for added or removed files.
 Build once without OUBLIETTE_REUSE_ROOT."
@@ -805,18 +811,37 @@ fi
 # So the finished root filesystem is asked directly, by the name the loader will use,
 # rather than by package. ldconfig's own cache is the thing that answers at runtime,
 # which is why it is what gets consulted here.
-say "checking the libraries the browser loads by name"
-chroot "$ROOT" ldconfig
-missing_gl=()
-for lib in libEGL.so.1 libGLESv2.so.2 libgbm.so.1; do
-    chroot "$ROOT" /sbin/ldconfig -p 2> /dev/null | grep -q "	$lib " ||
-        missing_gl+=("$lib")
-done
-if [ ${#missing_gl[@]} -ne 0 ]; then
-    die "the image has no ${missing_gl[*]}, which WPE WebKit loads by name at runtime.
+#
+# Asked only of a root that has the browser in it. These libraries arrive with the @ui
+# group and nothing else needs them, so on `OUBLIETTE_SKIP_GROUPS=ui` -- a build this
+# script's own usage text and image/README.md both advertise, for an image with no
+# graphical stack and about 400 MB smaller -- all three were legitimately absent and
+# this check killed the build, after mmdebstrap had spent minutes bootstrapping a
+# multi-gigabyte chroot, with a message blaming apt for a dependency gap on an image
+# that deliberately installs no browser. `die` exits before the cleanup at the end of
+# this script, so the chroot was left behind too.
+#
+# Gated on `cog` being in the finished filesystem rather than on the group name, for the
+# same reason the check itself reads ldconfig's cache rather than a package list: what
+# the root contains is the question, and it is the only form of the gate that is also
+# right on the `OUBLIETTE_REUSE_ROOT=1` path, where `PACKAGES` is never handed to apt
+# and so says nothing about what the reused root has in it.
+if [ -x "$ROOT/usr/bin/cog" ]; then
+    say "checking the libraries the browser loads by name"
+    chroot "$ROOT" ldconfig
+    missing_gl=()
+    for lib in libEGL.so.1 libGLESv2.so.2 libgbm.so.1; do
+        chroot "$ROOT" /sbin/ldconfig -p 2> /dev/null | grep -q "	$lib " ||
+            missing_gl+=("$lib")
+    done
+    if [ ${#missing_gl[@]} -ne 0 ]; then
+        die "the image has no ${missing_gl[*]}, which WPE WebKit loads by name at runtime.
 Nothing in packages.list declares a dependency on them -- libepoxy dlopens them -- so
 apt will not pull them in on its own. libGLESv2.so.2 comes from libgles2,
 libEGL.so.1 from libegl1, libgbm.so.1 from libgbm1."
+    fi
+else
+    say "no browser in this root, so its dlopened libraries are not required"
 fi
 
 # What went in, recorded next to the image. Someone auditing a built image should not
