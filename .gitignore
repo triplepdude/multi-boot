@@ -10,3 +10,8 @@ target/
 # Python bytecode, from the checks under scripts/.
 __pycache__/
 *.pyc
+
+# Stray output from a tool run in the working tree. One of these -- a 256-byte
+# xorriso error log -- was committed and sat at the repository root for weeks,
+# referenced by nothing.
+*.log
