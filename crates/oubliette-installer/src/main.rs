@@ -60,6 +60,12 @@ fn run() -> Result<(), String> {
                 println!("{USAGE}");
                 return Ok(());
             }
+            // The same shape clap gives `oubliette --version`, so the two binaries answer
+            // the same question the same way; this one refused it as an unknown argument.
+            "--version" | "-V" => {
+                println!("oubliette-installer {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             other => return Err(format!("unknown argument {other:?}. Try --help.")),
         }
     }
@@ -224,7 +230,7 @@ oubliette-installer — the oubliette graphical installer
 
     oubliette-installer [--port N] [--scratch DIR] [--catalog FILE]
                         [--trust-catalog-key HEX] [--unsigned-catalog]
-                        [--print-token]
+                        [--print-token] [--version]
 
 Serves the installer UI on http://127.0.0.1:7865/ by default. Downloads are staged in
 the scratch directory, which must have room for every image selected; it is measured
