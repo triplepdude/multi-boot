@@ -43,8 +43,8 @@ its `drm` platform module to draw directly onto a KMS device. No X server, no de
 environment, no login manager — and no Wayland compositor where that backend works.
 Where it does not, there is one in reserve: `cage`, four megabytes with wlroots, which
 `oubliette-kiosk` falls back to as `cage -- cog --platform=wl` after cog's own DRM
-backend fails. It crashes on some GPUs, which is why the fallback exists. Plymouth covers the twenty
-seconds before it appears.
+backend fails. It crashes on some GPUs, which is why the fallback exists. Plymouth
+covers the twenty seconds before it appears.
 
 That last choice is also what keeps the installer's own dependency graph small: the
 interface is HTML and CSS rendered by the image's browser, so the rendering engine is
@@ -96,8 +96,13 @@ on laptops. Three things keep it from being quiet about it:
 | `OUBLIETTE_FREE_FIRMWARE_ONLY` | `0` | omit non-free firmware |
 | `OUBLIETTE_SKIP_GROUPS` | *(none)* | comma-separated groups from `packages.list` to leave out |
 | `OUBLIETTE_COMPRESSION` | `zstd` | squashfs compressor |
+| `OUBLIETTE_COMPRESSION_LEVEL` | `19` | its level; higher is a smaller image and a slower build |
 | `OUBLIETTE_KEEP_WORK` | `0` | keep the chroot and staging tree for inspection |
 | `OUBLIETTE_REUSE_ROOT` | `0` | rebuild from the previous root filesystem — see below |
+| `OUBLIETTE_OUT` | `out/` | where the image and its `.packages` and `.sha256` are written |
+| `OUBLIETTE_WORK` | `$OUBLIETTE_OUT/work` | the chroot and staging tree: what `KEEP_WORK` keeps and `REUSE_ROOT` reuses |
+| `OUBLIETTE_NAME` | `oubliette-installer` | basename of the image and the files beside it |
+| `OUBLIETTE_VOLID` | `OUBLIETTE` | ISO9660 volume id. live-boot finds the medium by it, so it must match the kernel command line: change both or neither |
 | `SOURCE_DATE_EPOCH` | last commit | every date recorded in the image: squashfs, ISO, ESP |
 
 ### Archive keys
