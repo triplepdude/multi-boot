@@ -63,6 +63,16 @@
 
 set -eu
 
+# --help prints the header above, as scripts/ci.sh does. The first argument is otherwise
+# the suite to run, read further down; before this, `--help` was taken for a suite name
+# and the script went on to build the test binaries and boot a machine to look for it.
+case "${1:-}" in
+    -h | --help)
+        sed -n '2,63p' "$0" | sed 's/^# \{0,1\}//'
+        exit 0
+        ;;
+esac
+
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 ISO="${OUBLIETTE_IMAGE:-$ROOT/out/oubliette-installer.iso}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
