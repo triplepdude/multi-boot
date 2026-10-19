@@ -42,7 +42,7 @@ The graphical installer is where that policy was most at risk, because a GUI too
 multiplies a graph like this several times over — the options surveyed ran from about
 200 extra crates for a pure-Rust toolkit upwards. It was resolved by not taking a
 toolkit at all: the interface is HTML and CSS rendered by a browser that comes from
-the installer image as a package, and the HTTP server that serves it is about 500
+the installer image as a package, and the HTTP server that serves it is about 750
 lines in `oubliette-installer`, written here precisely so that the one network-facing
 surface in a program that formats disks is readable in full. The whole installer added
 three crates: `serde_json`, `itoa` and `zmij`, all from serde's maintainers, with
@@ -269,8 +269,8 @@ Honest about what is not done:
 
 1. No *executable* binary artifacts in the repository. Enforced in CI, which rejects a
    committed `.efi`, `.exe`, `.dll`, `.so`, `.a`, `.o`, `.bin`, `.img`, `.iso` or `.ko`.
-   Test
-   fixtures needing binary input are generated at test time rather than committed. The
+   Test fixtures needing binary input are generated at test time rather than committed.
+   The
    one exception is the four PNGs in `docs/screenshots`, which are documentation rather
    than anything that runs, and which `scripts/screenshots.sh` regenerates byte for
    byte from the installer itself.

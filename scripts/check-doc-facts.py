@@ -35,6 +35,8 @@ OURS = "oubliette-"
 CATALOG = "crates/oubliette-installer/catalog.toml"
 PACKAGES_LOCK = "image/packages.lock"
 HTTP_SERVER = "crates/oubliette-installer/src/http.rs"
+BUILD_SCRIPT = "image/build.sh"
+IMAGE_README = "image/README.md"
 
 
 def lock_counts() -> tuple[int, int]:
@@ -78,26 +80,79 @@ def http_server_lines() -> int:
 
 
 def http_server_size_is_roughly_right() -> list[str]:
-    """README's "about N lines" for the HTTP server must be within 15% of the count.
+    """Every "about N lines" said of the HTTP server must be within 15% of the count.
 
     A tolerance rather than the exact figure, because an exact count changes with every
     edit to the file and a sentence that had to follow it would churn on every commit.
-    "About" is the honest word, and this holds it to meaning something: it was off by
-    half before anything checked it. The remedy names the count rounded to fifty.
+    "About" is the honest word, and this holds it to meaning something: both sentences
+    below said 500 when the file was 747, and nothing had checked either. The remedy
+    names the count rounded to fifty.
     """
     actual = http_server_lines()
-    text = (REPO / "README.md").read_text(encoding="utf-8")
-    found = re.search(r"\babout (\d+) lines written here\b", text)
-    if found is None:
-        return ["README.md: should say 'about N lines written here' of the HTTP server"]
-    stated = int(found.group(1))
-    if abs(stated - actual) > actual * 0.15:
-        nearest = int(round(actual / 50.0) * 50)
-        return [
-            f"README.md says the HTTP server is 'about {stated} lines'; {HTTP_SERVER} "
-            f"is {actual} lines before its tests -- say 'about {nearest} lines'"
-        ]
-    return []
+    nearest = int(round(actual / 50.0) * 50)
+    # The sentence in each document, anchored on its own wording so a reworded claim
+    # fails loudly rather than slipping past.
+    sentences = [
+        ("README.md", r"\babout (\d+) lines written here\b"),
+        ("docs/OPENNESS.md", r"\babout (\d+)\s+lines in `oubliette-installer`"),
+    ]
+    problems: list[str] = []
+    for name, pattern in sentences:
+        text = (REPO / name).read_text(encoding="utf-8")
+        found = re.search(pattern, text)
+        if found is None:
+            problems.append(f"{name}: no longer says 'about N lines' of the HTTP server")
+            continue
+        stated = int(found.group(1))
+        if abs(stated - actual) > actual * 0.15:
+            problems.append(
+                f"{name} says the HTTP server is 'about {stated} lines'; {HTTP_SERVER} "
+                f"is {actual} lines before its tests -- say 'about {nearest} lines'"
+            )
+    return problems
+
+
+def build_knobs_are_documented() -> list[str]:
+    """image/README.md's build-options table must list exactly what build.sh defaults.
+
+    The script gives a default to every OUBLIETTE_* variable a builder may set, in one
+    block at its top, each as `: "${NAME:=default}"`. The table is the only place a
+    reader is told those exist, and it listed nine of fourteen: the five it left out --
+    where the image is written, where the work tree goes, the image's name and volume
+    id, the compression level -- are the ones a person building somewhere other than
+    out/ needs first. Checked both ways, so a knob the script drops cannot linger in
+    the table either.
+
+    Only the top-of-script form counts. A variable read inline elsewhere with a
+    `${NAME:-}` default is the script talking to itself across a chroot boundary, not
+    something to document for a builder.
+    """
+    script = set(
+        re.findall(
+            r'^: "\$\{(OUBLIETTE_[A-Z0-9_]+):=',
+            (REPO / BUILD_SCRIPT).read_text(encoding="utf-8"),
+            re.M,
+        )
+    )
+    table = set(
+        re.findall(
+            r"^\| `(OUBLIETTE_[A-Z0-9_]+)` \|",
+            (REPO / IMAGE_README).read_text(encoding="utf-8"),
+            re.M,
+        )
+    )
+    problems: list[str] = []
+    for name in sorted(script - table):
+        problems.append(
+            f"{IMAGE_README}: build.sh reads {name} but the build-options table does "
+            f"not list it"
+        )
+    for name in sorted(table - script):
+        problems.append(
+            f"{IMAGE_README}: the build-options table lists {name}, which build.sh no "
+            f"longer gives a default to"
+        )
+    return problems
 
 
 def claims(
@@ -286,6 +341,7 @@ def main() -> int:
     problems.extend(duress_entries_say_what_they_open())
     problems.extend(initramfs_hooks_get_the_files_they_source())
     problems.extend(http_server_size_is_roughly_right())
+    problems.extend(build_knobs_are_documented())
 
     print(f"Cargo.lock: {third} third-party crates, {total} entries")
     print(f"{CATALOG}: {systems} operating systems")
@@ -303,7 +359,8 @@ def main() -> int:
     print(f"checked {len(claims(third, total, systems, debs))} counted claims")
     print("checked every duress and read-only container example")
     print("checked that every boot hook is installed with the files it sources")
-    print("checked the HTTP server's quoted size against the file")
+    print("checked the HTTP server's quoted size against the file, in both documents")
+    print("checked the image's build-options table against what build.sh defaults")
     print("the documentation agrees with the repository")
     return 0
 
