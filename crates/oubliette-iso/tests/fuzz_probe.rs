@@ -17,6 +17,13 @@
 //! that keep a malformed directory tree finite -- MAX_DEPTH, MAX_DIR_EXTENT,
 //! MAX_WALK_BYTES -- have their own tests in the crate.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+
 use oubliette_iso::{probe, PVD_SECTOR, SECTOR_SIZE};
 
 /// xorshift64*, so the sequence is fixed and needs no dependency.
@@ -60,16 +67,11 @@ fn rounds() -> usize {
 
 /// Lengths worth trying: the boundaries `probe` compares against, and a little past them.
 const LENGTHS: &[usize] = &[
-    0,
-    1,
-    2047,
-    2048,
-    32767,
+    0, 1, 2047, 2048, 32767,
     32768, // the PVD offset exactly, so the descriptor is one byte short
     34815, // one byte short of a complete PVD
     34816, // exactly enough for a complete PVD and nothing else
-    40960,
-    70000,
+    40960, 70000,
 ];
 
 /// Run one input and turn a panic into a failure that names the input.
@@ -88,9 +90,7 @@ fn must_not_panic(what: &str, seed: u64, round: usize, bytes: &[u8]) {
              of the PVD sector are {:02x?}",
             bytes.len(),
             round + 1,
-            bytes
-                .get(pvd_offset()..pvd_offset() + 64)
-                .unwrap_or(&[])
+            bytes.get(pvd_offset()..pvd_offset() + 64).unwrap_or(&[])
         );
     }
 }
@@ -123,7 +123,16 @@ fn random_bytes_never_panic() {
 fn a_well_formed_header_with_hostile_fields_never_panics() {
     let seed = 0x0fed_cba9_8765_4321;
     let mut rng = Rng::new(seed);
-    let extremes: [u32; 8] = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, 0xffff_ffff, 16];
+    let extremes: [u32; 8] = [
+        0,
+        1,
+        2,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_fffe,
+        0xffff_ffff,
+        16,
+    ];
 
     for round in 0..rounds() {
         let len = 32768 + 2048 + (rng.below(64) as usize) * 2048;
@@ -147,7 +156,11 @@ fn a_well_formed_header_with_hostile_fields_never_panics() {
         };
         buf[pvd + 80..pvd + 84].copy_from_slice(&blocks.to_le_bytes());
         // Mostly the only size that is accepted, so the walk below is reachable.
-        let bs: u16 = if rng.below(4) == 0 { rng.next_u64() as u16 } else { 2048 };
+        let bs: u16 = if rng.below(4) == 0 {
+            rng.next_u64() as u16
+        } else {
+            2048
+        };
         buf[pvd + 128..pvd + 130].copy_from_slice(&bs.to_le_bytes());
 
         // The root directory record, embedded at offset 156: extent at +2, size at +10.
