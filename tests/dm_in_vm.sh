@@ -147,8 +147,8 @@ if command -v xorriso >/dev/null 2>&1; then
         while IFS= read -r lib; do cp "$lib" "$PAY/lib/"; done
     cat > "$PAY/bin/xorriso" <<'WRAP'
 #!/bin/sh
-exec env LD_LIBRARY_PATH="/run/dmvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    /run/dmvm/bin/xorriso.real "$@"
+exec env LD_LIBRARY_PATH="/mnt/dmvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    /mnt/dmvm/bin/xorriso.real "$@"
 WRAP
     chmod +x "$PAY/bin/xorriso"
 fi
@@ -158,28 +158,36 @@ fi
 # output, kept on the console because a failure is unreadable without it.
 cat > "$PAY/run.sh" <<'RUNNER'
 #!/bin/sh
-# Runs as root in the booted live system. $1 is the suite to run.
+# Runs as root in the booted live system, from /mnt/dmvm, which the kernel command
+# line has already made: the scratch disk formatted, mounted there, and this payload
+# unpacked into it. $1 is the suite to run.
 set -u
 suite="$1"
-scratch=/dev/disk/by-id/virtio-oubscratch
+root=/mnt/dmvm
 
 echo "DMVM boot ok"
-for probe in /dev/mapper/control "$scratch"; do
-    [ -e "$probe" ] || { echo "DMVM fatal $probe is missing"; exit 1; }
-done
+# Printed because the one thing that broke here was a mount option: /run is noexec on
+# this image, so a payload unpacked there cannot execute -- not the scripts and not
+# the binaries they are carrying. Having the options on the console turns that from a
+# bisect into a glance.
+echo "DMVM diag $(awk '$2 == "/run" || $2 == "/mnt/dmvm" { print $2" ("$4")" }' \
+    /proc/mounts | tr '\n' ' ')"
+[ -e /dev/mapper/control ] ||
+    { echo "DMVM fatal /dev/mapper/control is missing"; exit 1; }
 dmsetup version >/dev/null 2>&1 || { echo "DMVM fatal device-mapper is unusable"; exit 1; }
 echo "DMVM dm ok"
 
-# A real filesystem for the suites to work in. They create disk images of up to 2 GiB
-# and mktemp honors TMPDIR; /tmp here is a tmpfs sized from RAM, so without this the
-# largest suite fails for memory in a way that looks like a bug.
-mkfs.ext4 -q -F "$scratch" || { echo "DMVM fatal mkfs.ext4 failed"; exit 1; }
-mkdir -p /run/dmvm/work
-mount "$scratch" /run/dmvm/work || { echo "DMVM fatal mount failed"; exit 1; }
-TMPDIR=/run/dmvm/work
+# The suites create disk images of up to 2 GiB and mktemp honors TMPDIR. /tmp here is
+# a tmpfs sized from RAM, so without this the largest suite fails for memory in a way
+# that looks like a bug.
+mkdir -p "$root/work" || { echo "DMVM fatal could not make $root/work"; exit 1; }
+TMPDIR="$root/work"
 export TMPDIR
-PATH="/run/dmvm/bin:$PATH"
+PATH="$root/bin:$PATH"
 export PATH
+# Belt to the mount's braces: tar preserves modes, but a payload that arrived without
+# them would fail as "no such suite" rather than as the packaging bug it is.
+chmod +x "$root"/run.sh "$root"/tests/*.sh "$root"/bin/* 2>/dev/null || true
 echo "DMVM scratch ok"
 
 # These turn a suite's own "skipping: ..." into the failure it is here: this machine
@@ -192,7 +200,7 @@ export OUBLIETTE_REQUIRE_E2E OUBLIETTE_REQUIRE_EXFAT
 
 case "$suite" in
     end_to_end)
-        bin=/run/dmvm/tests/end_to_end-bin
+        bin="$root/tests/end_to_end-bin"
         if [ ! -x "$bin" ]; then
             echo "DMVM result $suite skip 0 (no test binary in the payload)"
         else
@@ -206,7 +214,7 @@ case "$suite" in
         fi
         ;;
     *)
-        script="/run/dmvm/tests/$suite.sh"
+        script="$root/tests/$suite.sh"
         if [ ! -x "$script" ]; then
             echo "DMVM result $suite skip 0 (no $script)"
         else
@@ -221,7 +229,6 @@ case "$suite" in
         ;;
 esac
 
-umount /run/dmvm/work 2>/dev/null || true
 echo "DMVM done"
 RUNNER
 chmod +x "$PAY/run.sh"
@@ -269,9 +276,18 @@ run_suite() {
     # decode it, which costs a run to discover. The inner command does only enough to
     # reach the runner, so that everything else can be edited without touching a
     # kernel command line.
-    _inner="mkdir -p /run/dmvm;"
-    _inner="$_inner tar xf /dev/disk/by-id/virtio-oubpayload -C /run/dmvm;"
-    _inner="$_inner exec /run/dmvm/run.sh $_suite"
+    #
+    # The payload is unpacked onto the scratch disk rather than into /run, which was
+    # the obvious place and is wrong: /run is noexec on this image, so neither the test
+    # scripts nor the binaries they carry can be executed from it -- `exec: Permission
+    # denied`, which reads like a lost mode bit and is not one. The scratch disk is also
+    # where the suites need room anyway, so one filesystem serves both.
+    _scratch=/dev/disk/by-id/virtio-oubscratch
+    _inner="mkdir -p /mnt/dmvm;"
+    _inner="$_inner mkfs.ext4 -q -F $_scratch;"
+    _inner="$_inner mount $_scratch /mnt/dmvm;"
+    _inner="$_inner tar xf /dev/disk/by-id/virtio-oubpayload -C /mnt/dmvm;"
+    _inner="$_inner exec /mnt/dmvm/run.sh $_suite"
     _append="$(printf '%s' "$SHIPPED" | sed 's/\bquiet\b//; s/\bsplash\b//')"
     _append="$_append plymouth.enable=0 console=ttyS0,115200"
     _append="$_append systemd.run=\"/bin/sh -c '$_inner'\""
