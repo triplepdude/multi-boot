@@ -48,6 +48,22 @@
 
 set -euo pipefail
 
+# --help prints the header above, exactly as scripts/ci.sh does; any other argument is
+# refused rather than ignored. This script used to read none of its arguments at all,
+# so `--help` started the real run -- and a mistyped flag did the same, silently.
+for arg in "$@"; do
+    case "$arg" in
+        -h | --help)
+            sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "unknown argument: $arg (this script takes none; try --help)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 # ------------------------------------------------------------------ settings
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
