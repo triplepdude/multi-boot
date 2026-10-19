@@ -262,6 +262,27 @@ pub fn is_virtual(name: &str) -> bool {
     NEVER.iter().any(|p| name.starts_with(p))
 }
 
+/// Prefixes that name a volume the running system assembled out of other storage.
+///
+/// A strict subset of [`NEVER`] -- asserted below, so the two cannot drift -- carrying
+/// the ones that are dangerous to write rather than merely pointless. Each is a block
+/// device the kernel built on top of real disks, so writing it destroys whatever it was
+/// built from, and the system is almost certainly using it.
+///
+/// `loop` is deliberately absent. A loop device over an image file is a legitimate
+/// target: it is how provisioning is tested, and `tests/end_to_end.rs` and the
+/// device-mapper suites all provision one. So are `ram`, `sr` and `fd`, which are left
+/// out because refusing them buys no safety and would change behaviour for no reason.
+const ASSEMBLED: &[(&str, &str)] = &[
+    (
+        "dm-",
+        "a device-mapper volume -- LVM, dm-crypt, or an unlocked oubliette container",
+    ),
+    ("md", "a software RAID array"),
+    ("nbd", "a network block device"),
+    ("zd", "a ZFS volume"),
+];
+
 /// Enumerate disks, with `sys` as the root of a sysfs tree and `in_use` the contents
 /// of the `/proc` files that say what is already committed.
 ///
@@ -687,6 +708,31 @@ pub fn parent_disk(sys: &Path, dev: &str) -> Option<String> {
 pub fn why_not(sys: &Path, in_use: InUse<'_>, device: &Path) -> Option<String> {
     let given = device.file_name()?.to_string_lossy().into_owned();
     let disk = parent_disk(sys, &given)?;
+
+    // Answered here, because `enumerate` cannot answer it: it drops every name
+    // `is_virtual` matches, so looking one up below finds nothing and returns `None` --
+    // which this function's callers read as "not blocked". That silence was the gap. A
+    // device-mapper node reaches here as a canonical `/dev/dm-N` (provisioning resolves
+    // the path first, so `/dev/mapper/vg-root` and an unlocked oubliette container both
+    // arrive in that form), `parent_disk` finds it in sysfs because it genuinely is a
+    // kernel block device, and then nothing refused it. `oubliette provision --device
+    // /dev/mapper/vg-root --yes` would have repartitioned a logical volume holding a
+    // live filesystem without a word.
+    //
+    // `parent_disk` returning `None` is what keeps an image file allowed: /tmp/stick.img
+    // is not in sysfs at all, and provisioning one is ordinary. The distinction this
+    // draws is between a path the kernel has no block device for, and one it does and
+    // that `enumerate` will not describe.
+    if let Some((_, what)) = ASSEMBLED
+        .iter()
+        .find(|(prefix, _)| disk.starts_with(prefix))
+    {
+        return Some(format!(
+            "in use: {disk} is {what}, not a disk. Writing it would destroy whatever it \
+             is built from."
+        ));
+    }
+
     enumerate(sys, in_use)
         .into_iter()
         .find(|d| d.name == disk)
@@ -2127,6 +2173,85 @@ mod tests {
         for name in ["sda", "sdb", "nvme0n1", "mmcblk0", "vda"] {
             assert!(!is_virtual(name), "{name} should not be skipped");
         }
+    }
+
+    #[test]
+    fn every_assembled_prefix_is_also_one_enumerate_skips() {
+        // ASSEMBLED is documented as a subset of NEVER. If a prefix were added here and
+        // not there, `enumerate` would offer the device in the installer's disk list
+        // while `why_not` refused it on the command line -- the two paths disagreeing
+        // about which disk is off limits, which is what asking one module prevents.
+        for (prefix, _) in ASSEMBLED {
+            assert!(
+                NEVER.contains(prefix),
+                "{prefix} is refused by why_not but not skipped by enumerate"
+            );
+        }
+    }
+
+    #[test]
+    fn a_volume_the_system_assembled_is_refused_by_name() {
+        /* The gap: `enumerate` drops every virtual name, so looking one up there found
+         * nothing and `why_not` returned None -- read by provisioning as "not blocked".
+         * A device-mapper node arrives canonicalized (/dev/mapper/vg-root resolves to
+         * /dev/dm-0), sysfs has it because it is a real kernel block device, and
+         * nothing refused it. */
+        let root = std::env::temp_dir().join("oubliette-assembled-volumes");
+        let _ = std::fs::remove_dir_all(&root);
+        let node = |name: &str| {
+            let d = root.join("block").join(name);
+            std::fs::create_dir_all(d.join("queue")).unwrap();
+            std::fs::write(d.join("size"), "2097152\n").unwrap();
+            std::fs::write(d.join("removable"), "0\n").unwrap();
+            std::fs::write(d.join("queue/rotational"), "0\n").unwrap();
+            std::fs::create_dir_all(root.join("class/block")).unwrap();
+            let _ = std::os::unix::fs::symlink(&d, root.join("class/block").join(name));
+        };
+        for name in ["dm-0", "md0", "nbd0", "zd0", "loop0", "sdb"] {
+            node(name);
+        }
+        // Nothing mounted, nothing swapping, no pool imported: the point is that these
+        // devices are refused on what they *are*, without needing evidence of use.
+        let in_use = || InUse {
+            mounts: "",
+            swaps: "",
+            media: &[],
+            medium_free: false,
+            zfs_imported: false,
+        };
+
+        for (dev, expect) in [
+            ("/dev/dm-0", "device-mapper"),
+            ("/dev/md0", "RAID"),
+            ("/dev/nbd0", "network block device"),
+            ("/dev/zd0", "ZFS"),
+        ] {
+            let said = why_not(&root, in_use(), Path::new(dev))
+                .unwrap_or_else(|| panic!("{dev} must be refused"));
+            assert!(
+                said.contains(expect),
+                "the reason for {dev} should say what it is: {said}"
+            );
+        }
+
+        // A loop device stays allowed: provisioning one over an image file is how this
+        // tool is tested, and end_to_end.rs does exactly that.
+        assert!(
+            why_not(&root, in_use(), Path::new("/dev/loop0")).is_none(),
+            "a loop device is a legitimate target"
+        );
+        // An ordinary idle disk is still fine, or this would refuse everything.
+        assert!(
+            why_not(&root, in_use(), Path::new("/dev/sdb")).is_none(),
+            "an unused disk must not be refused"
+        );
+        // And a path the kernel has no block device for -- the image-file case.
+        assert!(
+            why_not(&root, in_use(), Path::new("/tmp/stick.img")).is_none(),
+            "an image file is not a block device the system assembled"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
