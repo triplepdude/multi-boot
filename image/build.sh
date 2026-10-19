@@ -881,11 +881,12 @@ fi
 # have to notice this by diffing four hundred lines by hand.
 if [ -r "$REPO/image/packages.lock" ]; then
     recorded=$(grep -v '^#' "$REPO/image/packages.lock" | grep -c '[^[:space:]]' || true)
-    # LC_ALL=C on both sides, for the reason given where the manifest is written:
-    # scripts/sbom.py writes the lock in codepoint order, and a UTF-8 locale's `sort`
-    # does not give that. Comparing a C-sorted file against a locale-sorted one would
-    # report drift on a build that installed exactly the recorded set, on nothing but
-    # the builder's environment.
+    # Both sides are re-sorted here, so neither file's on-disk order decides anything
+    # and this compares sets of lines. LC_ALL=C anyway, for the reason given where the
+    # manifest is written: it keeps the comparison the same comparison on any machine,
+    # and keeps it in the one order scripts/sbom.py also writes, so a future change
+    # that stops re-sorting one side does not quietly start reporting drift that is
+    # only the builder's locale.
     if ! grep -v '^#' "$REPO/image/packages.lock" \
         | grep '[^[:space:]]' \
         | LC_ALL=C sort \
@@ -895,8 +896,17 @@ if [ -r "$REPO/image/packages.lock" ]; then
         built=$(grep -c '[^[:space:]]' "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages" || true)
         warn "image/packages.lock is not what this build installed \
 ($recorded recorded, $built built)."
-        warn "the bill of materials still describes the old set. To update both:"
-        warn "    scripts/sbom.py --record $OUBLIETTE_OUT/$OUBLIETTE_NAME.packages"
+        if [ "$OUBLIETTE_FREE_FIRMWARE_ONLY" = "1" ] || [ -n "$OUBLIETTE_SKIP_GROUPS" ]; then
+            # Asked for less than a full image, so of course the sets differ, and
+            # recording this one would commit a partial package set as though it were
+            # what the project ships. Said here rather than left to the reader, because
+            # the advice below is wrong for exactly the builds that chose these options.
+            warn "this build left packages out on purpose, so do NOT record it:"
+            warn "    the lock describes a full build, which this is not."
+        else
+            warn "the bill of materials still describes the old set. To update both:"
+            warn "    scripts/sbom.py --record $OUBLIETTE_OUT/$OUBLIETTE_NAME.packages"
+        fi
     fi
 fi
 

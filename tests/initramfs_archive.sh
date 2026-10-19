@@ -33,6 +33,12 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUBLIETTE="${OUBLIETTE:-$ROOT/target/debug/oubliette}"
 UNLOCK="${UNLOCK:-$ROOT/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock}"
+# The archive builder, as a built binary rather than a `cargo run`. It is the only
+# thing here that used to need cargo at test time, which meant this suite could not run
+# anywhere the other two could -- tests/dm_in_vm.sh carries built binaries into a
+# machine that has device-mapper, and has no cargo in it. Overridable and defaulted the
+# same way as the two above, so a tree laid out like this one needs no environment.
+DUMP_ARCHIVE="${DUMP_ARCHIVE:-$ROOT/target/debug/examples/dump_archive}"
 
 require() {
     if [ "${OUBLIETTE_REQUIRE_E2E:-}" = "1" ]; then
@@ -62,6 +68,11 @@ if ! ensure_current "$UNLOCK" build -p oubliette-unlock --profile initramfs \
     echo "FAIL: $UNLOCK is missing or could not be rebuilt." >&2
     echo "      Run: cargo build -p oubliette-unlock --profile initramfs \\" >&2
     echo "             --target x86_64-unknown-linux-musl" >&2
+    exit 1
+fi
+if ! ensure_current "$DUMP_ARCHIVE" build -p oubliette-boot --example dump_archive; then
+    echo "FAIL: $DUMP_ARCHIVE is missing or could not be rebuilt." >&2
+    echo "      Run: cargo build -p oubliette-boot --example dump_archive" >&2
     exit 1
 fi
 
@@ -120,8 +131,7 @@ fail() {
 printf 'OUBLIETTE_PAYLOAD_UUID=1A2B-3C4D\n' > "$WORK/placeholder.conf"
 
 dump_archive() {
-    (cd "$ROOT" && cargo run --quiet -p oubliette-boot --example dump_archive -- \
-        "$UNLOCK" "$1") > "$2"
+    (cd "$ROOT" && "$DUMP_ARCHIVE" "$UNLOCK" "$1") > "$2"
 }
 
 dump_archive "$WORK/placeholder.conf" "$WORK/first.img" ||

@@ -82,7 +82,7 @@
 #   something a hostname tells you.
 
 format_version = 1
-updated = "2026-10-05"
+updated = "2026-10-19"
 
 [[os]]
 id = "ubuntu-26.04.1-desktop"

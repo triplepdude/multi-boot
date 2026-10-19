@@ -138,7 +138,7 @@ def read_packages_lock() -> tuple[str, list[tuple[str, str, str, str]]]:
     Tolerates a three-field row, which is what builds before architecture was recorded
     wrote: such a row gets an empty architecture and its purl simply carries no `arch`
     qualifier. Re-recording from a current build fills it in. Silently inventing
-    `amd64` would be a guess, and `all` packages are a third of the image.
+    `amd64` would be a guess, and `all` packages are a seventh of the image.
     """
     if not PACKAGES_LOCK.exists():
         print(
@@ -204,8 +204,16 @@ def deb_components() -> list[dict]:
         if arch:
             qualifiers.append(f"arch={quote(arch, safe='')}")
         qualifiers.append(f"distro={quote(f'debian-{suite}', safe='')}")
+        # `safe=":"`, because the colon is the one character the specification says
+        # must NOT be percent-encoded -- "whether used as a separator character or
+        # otherwise". Fifty-eight of these versions carry a Debian epoch, so encoding
+        # it as %3A made every one of them a string no conforming parser accepts, and
+        # one that a string match against advisory data could never hit. `+` is the
+        # opposite case: not in the permitted set, so it stays %2B. The specification's
+        # own test for this package type pins both halves of that, expecting
+        # `pkg:deb/debian/attr@1:2.4.47-2%2Bb1?arch=amd64`.
         purl = (
-            f"pkg:deb/debian/{quote(name, safe='')}@{quote(version, safe='')}"
+            f"pkg:deb/debian/{quote(name, safe='')}@{quote(version, safe=':')}"
             f"?{'&'.join(qualifiers)}"
         )
         comp: dict = {
@@ -245,7 +253,11 @@ def crate_components() -> list[dict]:
             "version": version,
         }
         if entry.get("source"):
-            comp["purl"] = f"pkg:cargo/{name}@{version}"
+            # Encoded on the same rule as the deb half, which this did not used to be:
+            # a crate version carrying build metadata put a literal `+` in the document
+            # (wasi 0.11.1+wasi-snapshot-preview1), and `+` is not a character the
+            # specification permits unencoded.
+            comp["purl"] = f"pkg:cargo/{quote(name, safe='')}@{quote(version, safe=':')}"
         else:
             # Built from this repository. No purl, because there is nowhere to fetch it
             # from, and no hash, because there is no published artifact to hash.
@@ -401,6 +413,7 @@ def main(argv: list[str]) -> int:
     check = "--check" in args
     manifest: Path | None = None
     suite = os.environ.get("OUBLIETTE_SUITE") or DEFAULT_SUITE
+    suite_given = False
     rest = [a for a in args if a != "--check"]
     while rest:
         flag = rest.pop(0)
@@ -413,6 +426,7 @@ def main(argv: list[str]) -> int:
                 manifest = Path(value)
             else:
                 suite = value
+                suite_given = True
             continue
         print(
             f"usage: {Path(argv[0]).name} [--check] "
@@ -422,6 +436,18 @@ def main(argv: list[str]) -> int:
         return 2
     if check and manifest is not None:
         print("--check and --record do opposite things", file=sys.stderr)
+        return 2
+    # --suite only reaches the document through the lock's header, which --record
+    # writes. On its own it parsed, exited 0 and changed nothing, which reads like a
+    # suite that was accepted. Refused instead: the suite of an already-recorded lock
+    # is a property of the build that produced it, not something to pass at generation
+    # time.
+    if suite_given and manifest is None:
+        print(
+            "--suite only has an effect with --record: the suite is read back from "
+            f"{PACKAGES_LOCK.relative_to(REPO)}, which --record writes.",
+            file=sys.stderr,
+        )
         return 2
 
     if manifest is not None:
@@ -463,9 +489,15 @@ def main(argv: list[str]) -> int:
         for name, version in sorted(had - now):
             print(f"  - {name} {version}", file=sys.stderr)
         if had == now:
+            # Keyed by (name, version), so this fires whenever something else moved:
+            # a crate's license or description, a package's architecture or section --
+            # which have no name or version of their own to show up above -- or this
+            # script. The Debian half has neither licenses nor descriptions, so naming
+            # only those would send a reader looking for something that cannot be there.
             print(
-                "  the component list is the same, so something else changed "
-                "(a license, a description, this script)",
+                "  the component list is the same, so something else changed: a "
+                "crate's license or description, a package's architecture or section, "
+                "or this script",
                 file=sys.stderr,
             )
         print("\nRun `python3 scripts/sbom.py` and commit the result.", file=sys.stderr)

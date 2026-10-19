@@ -63,6 +63,7 @@ OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 OUBLIETTE="${OUBLIETTE:-$ROOT/target/debug/oubliette}"
 UNLOCK="${UNLOCK:-$ROOT/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock}"
+DUMP="${DUMP_ARCHIVE:-$ROOT/target/debug/examples/dump_archive}"
 # Argon2id at the shipped cost wants 256 MiB per derivation and the live system wants
 # the rest. 4 GiB is where a run stops failing for memory and starts failing for bugs.
 MEMORY="${OUBLIETTE_DM_VM_MEMORY:-4096}"
@@ -93,6 +94,12 @@ done
 [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
 [ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p oubliette-unlock \
 --profile initramfs --target x86_64-unknown-linux-musl)"
+# tests/initramfs_archive.sh builds the concatenated initramfs with this, and used to
+# do it through `cargo run`, which is the one thing in these suites that needed a
+# toolchain at test time rather than a built binary. It takes DUMP_ARCHIVE the way the
+# other two take OUBLIETTE and UNLOCK, so carrying it is all that is needed.
+[ -x "$DUMP" ] || require "$DUMP is not built (cargo build -p oubliette-boot \
+--example dump_archive)"
 
 WORK=$(mktemp -d)
 cleanup() { rm -rf "$WORK"; }
@@ -127,7 +134,7 @@ say "booting the image's own kernel, on its own command line"
 # needing a filesystem the host can write -- mounting one would need a loop device, and
 # a loop device is the thing this machine is being booted to get.
 PAY="$WORK/payload"
-mkdir -p "$PAY/tests" "$PAY/target/debug" \
+mkdir -p "$PAY/tests" "$PAY/target/debug/examples" \
     "$PAY/target/x86_64-unknown-linux-musl/initramfs" "$PAY/bin" "$PAY/lib"
 cp "$ROOT"/tests/*.sh "$PAY/tests/"
 # The runner decides whether a suite exists by testing -x, so a lost execute bit would
@@ -135,6 +142,9 @@ cp "$ROOT"/tests/*.sh "$PAY/tests/"
 chmod +x "$PAY"/tests/*.sh
 cp "$OUBLIETTE" "$PAY/target/debug/oubliette"
 cp "$UNLOCK" "$PAY/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock"
+# Laid out at the path the suite defaults to, relative to its own $ROOT, so nothing in
+# the machine has to set DUMP_ARCHIVE.
+cp "$DUMP" "$PAY/target/debug/examples/dump_archive"
 
 # The one tool the suites need that the image does not carry: tests/payload_e2e.sh
 # builds two ISOs to copy onto the stick. Shipped with its own libraries rather than
@@ -259,6 +269,18 @@ fi
 
 truncate -s "$SCRATCH_SIZE" "$WORK/scratch.img"
 LOG="$WORK/serial.log"
+
+# Where the per-suite consoles go, decided now rather than after a suite has run: out/
+# is created by the image build, which runs as root, and this harness deliberately does
+# not -- so on a tree whose out/ a root build owns, writing there fails. Finding that
+# out an hour into emulation, with the console that would explain it in the file that
+# could not be written, is the one failure mode worth spending six lines on.
+LOGDIR="$ROOT/out"
+if ! mkdir -p "$LOGDIR" 2>/dev/null || ! : > "$LOGDIR/.dmvm-writable" 2>/dev/null; then
+    LOGDIR=$(mktemp -d)
+    say "$ROOT/out is not writable, so the consoles go to $LOGDIR"
+fi
+rm -f "$LOGDIR/.dmvm-writable" 2>/dev/null || true
 console() { sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\r//g' "$LOG" 2>/dev/null; }
 
 run_suite() {
@@ -335,8 +357,7 @@ for suite in $SUITES; do
     # Kept outside $WORK, which the exit trap deletes. A suite that fails after an hour
     # of emulation is not something anyone wants to reproduce to read the console, and
     # the 60 lines printed below are rarely the 60 that matter.
-    mkdir -p "$ROOT/out"
-    cp "$LOG" "$ROOT/out/dm_in_vm-$suite.log"
+    cp "$LOG" "$LOGDIR/dm_in_vm-$suite.log"
 
     # The verdict is the console's, never qemu's exit code: a timeout is how a good run
     # of tests/image_boot.sh ends too, and a machine that powered off cleanly after a
@@ -364,15 +385,24 @@ ${SUITE_TIMEOUT}s?)"
             echo "  ok    $suite"
             ;;
         skip)
+            # Counted as a failure, not reported and forgotten. A suite only reports
+            # skip from inside the machine when its script or binary is not in the
+            # payload, which is a packaging mistake here -- and the machine was booted
+            # precisely to supply what these suites ask for, so there is nothing left
+            # for a skip to legitimately mean. Letting one pass is how this harness
+            # would print its success sentence, and scripts/ci.sh print ok, for checks
+            # that never ran.
             skipped=$((skipped + 1))
-            echo "  skip  $suite ${line#skip }"
+            failed=$((failed + 1))
+            echo "  FAIL  $suite (reported skip, which inside the machine is a \
+packaging mistake: ${line#skip })"
             ;;
         *)
             failed=$((failed + 1))
             echo "  FAIL  $suite ($line)"
             echo "--- $suite, last 60 console lines ---" >&2
             console | tail -60 >&2
-            echo "--- the whole console: out/dm_in_vm-$suite.log ---" >&2
+            echo "--- the whole console: $LOGDIR/dm_in_vm-$suite.log ---" >&2
             ;;
     esac
 done
@@ -381,4 +411,5 @@ echo
 echo "$passed passed, $failed failed, $skipped skipped"
 [ "$failed" -eq 0 ] || exit 1
 [ "$passed" -gt 0 ] || require "no suite ran"
-echo "the device-mapper suites pass inside a machine that has device-mapper."
+echo "$passed of the device-mapper suites pass inside a machine that has \
+device-mapper."

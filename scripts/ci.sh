@@ -423,11 +423,14 @@ else
         as_root ./tests/image_boot.sh
     run_check 'the image is reproducible from the same root' "${NO_IMAGE:-$NO_ROOT}" \
         as_root ./scripts/check-reproducible.sh
-    # The five checks above gated on $NO_DM are the ones this recovers, by booting the
-    # image's kernel -- which has device-mapper, as tests/image_boot.sh establishes --
-    # and running them in there. Opt-in because without /dev/kvm it is hours: Argon2id
-    # at the shipped cost, per keyslot, under emulation. Needs no root, unlike every
-    # other check in this job: the tests are root inside the machine.
+    # Four of the five checks above that device-mapper gates -- three on $NO_DM
+    # directly and the exFAT one through it, since NO_EXFAT starts as NO_DM -- are
+    # recovered here, by booting the image's kernel, which has device-mapper as
+    # tests/image_boot.sh establishes, and running them in there. The fifth,
+    # tests/qemu_boot.sh, is not: it boots a stick under UEFI firmware, so running it
+    # in here would be QEMU inside QEMU. Opt-in because without /dev/kvm it is slow:
+    # Argon2id at the shipped cost, per keyslot, under emulation. Needs no root,
+    # unlike every other check in this job: the tests are root inside the machine.
     if [ "$WITH_DM_VM" = "0" ]; then
         say_skip 'the device-mapper suites in a virtual machine' \
             '--with-dm-vm (hours without /dev/kvm)'

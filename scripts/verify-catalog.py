@@ -511,9 +511,11 @@ def check(entry: dict, fetch: Fetcher) -> list[str]:
         problems.append(f"could not reach {recorded} after {ATTEMPTS} attempts")
     elif recorded:
         # Read, parsed, and it simply does not mention this image. Which is what
-        # happens to every publisher who keeps one "latest" file and moves it on: the
-        # Tails entry records `.../stable/latest.json`, that URL returns 200 and parses
-        # fine, and it now describes 7.15 while the entry pins 7.14. The old message
+        # happens to every publisher who keeps one "latest" file and moves it on. The
+        # Tails entry records `.../stable/latest.json`; when that file moved to 7.15
+        # and the entry still pinned 7.14, the URL returned 200 and parsed fine and
+        # simply did not mention the pinned image. (The entry pins 7.15 now, so this
+        # is how that was found rather than what is happening.) The old message
         # told the reader to record a `checksum_url` that was already recorded two lines
         # above it in the same file -- a remedy for a problem they did not have.
         problems.append(

@@ -677,8 +677,12 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
         BootRecipe::EfiChainload | BootRecipe::Unknown => {}
     }
     // Last of the real parameters, so an image's own can override a default the family
-    // line set earlier: the kernel takes the last occurrence of a repeated parameter,
-    // and live-boot and dracut both read their parameters the same way.
+    // line set earlier. What makes that work is how the consumers read them, not the
+    // kernel: the kernel hands every occurrence to userspace, and live-boot walks them
+    // in order in a `case` loop, assigning as it goes, so a later `key=value`
+    // overwrites an earlier one. dracut's parser resolves a repeated assignment the
+    // same way. A parameter that is a bare flag is a different matter and does not
+    // depend on this ordering -- see the note in the test below.
     //
     // Before `tail`, not after it. The kernel does not treat `---` specially, so a
     // parameter after it is still parsed and this is not what fixed the bug above --
@@ -1520,11 +1524,13 @@ mod tests {
 
     #[test]
     fn extra_kernel_parameters_land_after_the_family_line() {
-        // Order is the whole point: the kernel takes the last occurrence of a
-        // repeated parameter, so an image's own parameters have to come after the
-        // ones this generator chose or they cannot override anything. Tails is the
-        // case -- it passes `nopersistence` where the family line may have passed
-        // `persistence`.
+        // Order is the whole point: live-boot assigns `key=value` parameters in the
+        // order it reads them, so an image's own have to come after the ones this
+        // generator chose or they cannot override anything. What this asserts is that
+        // position. It is not what settles persistence, despite the parameters below:
+        // live-boot keeps `persistence` and `nopersistence` in two separate variables
+        // and enables persistence only on `[ -n "$PERSISTENCE" ] && [ -z
+        // "$NOPERSISTENCE" ]`, so `nopersistence` wins wherever it sits on the line.
         let mut e = iso("tails.iso", BootRecipe::LiveBoot);
         e.extra_cmdline = Some("module=Tails nopersistence mds=full,nosmt".into());
         let cfg = generate(&manifest(vec![e]), &opts()).expect("generate");

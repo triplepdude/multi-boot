@@ -496,15 +496,16 @@ sudo ./tests/initramfs_archive.sh                       # the boot-time unlock, 
 sudo ./tests/payload_e2e.sh                             # copy images on, read them back
 sudo ./tests/qemu_boot.sh                               # boots a stick under UEFI firmware
 sudo ./tests/image_boot.sh                              # boots the installer image
-./tests/dm_in_vm.sh                                     # the four above, in a machine
-                                                        # that has device-mapper
+./tests/dm_in_vm.sh                                     # four of the five above, in a
+                                                        # machine with device-mapper
 ```
 
 The tests that need root use loop devices, not your disks.
 
-`tests/dm_in_vm.sh` is for the machine that cannot run the rest. Four of those checks
-need device-mapper, and a container without `--privileged`, or a host whose kernel has
-no `dm_mod`, skips all four — which is most of what there is to test. The installer
+`tests/dm_in_vm.sh` is for the machine that cannot run the rest. Five of those checks
+need device-mapper — four directly, and the exFAT one because it needs a loop device
+too — and a container without `--privileged`, or a host whose kernel has no `dm_mod`,
+skips all five, which is most of what there is to test. The installer
 image's own kernel has device-mapper, though, as `tests/image_boot.sh` establishes by
 asking it. So this boots that kernel under QEMU, hands the booted system the test
 scripts and the binaries this host built, and runs them in there. It needs no root:
@@ -513,8 +514,10 @@ the tests are root inside the machine, and nothing it does touches your devices.
 It is not in the default run and `scripts/ci.sh --with-dm-vm` is how to ask for it,
 because the cost is emulation. Without `/dev/kvm` every Argon2id derivation — 256 MiB
 and four iterations, per keyslot, deliberately — runs under TCG, so budget tens of
-minutes per suite instead of the seconds these take on real hardware. The fifth
-dm-gated check, `tests/qemu_boot.sh`, stays skipped: it boots a provisioned stick under
-UEFI firmware, and running it here would mean QEMU inside QEMU with no hardware
+minutes per suite instead of the seconds these take on real hardware — measured, on a
+machine with no `/dev/kvm`: `duress_e2e` takes about seven minutes, `payload_e2e` ten,
+and `end_to_end` nineteen, nearly all of it Argon2id. It recovers four of the five:
+`tests/qemu_boot.sh` stays skipped, because it boots a provisioned stick under UEFI
+firmware, and running it here would mean QEMU inside QEMU with no hardware
 virtualization under either. [OPENNESS.md](OPENNESS.md)
 describes what is checked mechanically and what is still only written down.

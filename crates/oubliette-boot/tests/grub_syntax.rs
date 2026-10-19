@@ -219,12 +219,17 @@ fn an_images_own_kernel_parameters_produce_valid_grub_script() {
     let cfg = generate(&manifest(vec![e]), &opts(true)).expect("generate");
     assert_parses("extra-cmdline", &cfg);
     assert!(cfg.contains("module=Tails"), "{cfg}");
-    // Tails passes nopersistence; the recipe passed persistence. The kernel takes the
-    // last one, which is why the extra parameters are appended rather than prepended.
     // Tails passes nopersistence; the recipe passes persistence on the persistent
-    // entry. The kernel takes the last occurrence, which is why the image's own
-    // parameters are appended rather than prepended -- prepend them and Tails would
-    // come up with persistence enabled, which is the opposite of what it asks for.
+    // entry. This asserts the image's own parameters are appended rather than
+    // prepended, which is what lets an image override an assignment the generator
+    // made -- live-boot assigns `key=value` parameters in the order it reads them.
+    //
+    // It is deliberately not a claim about persistence itself. live-boot reads these
+    // two into separate variables (`PERSISTENCE` and `NOPERSISTENCE`, in
+    // usr/lib/live/boot/9990-cmdline-old) and turns persistence on only where
+    // `[ -n "${PERSISTENCE}" ] && [ -z "${NOPERSISTENCE}" ]` holds, so nopersistence
+    // wins whatever the order. Prepending would not give Tails persistence; it would
+    // break the images whose overrides are assignments.
     let persistent = cfg
         .lines()
         .find(|l| l.contains("linux (loop)") && l.contains(" persistence "))
