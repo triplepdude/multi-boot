@@ -334,9 +334,22 @@ confirmation, by design: a prompt that asked "are you sure?" would advertise the
 to whoever is watching you type.
 
 So test it on a stick provisioned for the purpose, not on the one carrying your data.
-The scrub happens *before* anything is opened, so interrupting it — pulling the stick,
-cutting the power — does not save the slot; it only leaves the container unopened as
-well.
+The scrub happens *before* anything is opened, so there is no window in which the
+container is available and the other slots are not yet revoked.
+
+What interrupting it does is **not predictable**, and this used to say it did not save
+the slot. Every slot to be destroyed is overwritten in memory first, and the whole vault
+— eight slots, 16 MiB — is then written back in a single pass from its start and
+fsynced. Power cut partway through that pass leaves the slots it had not yet reached
+exactly as they were, which for a vault written in slot order means the later ones; cut
+before the fsync lands, and the rewrite may not have reached the medium at all. So
+pulling the stick is neither a reliable way to rescue a slot nor a reliable way to
+destroy one.
+
+Nor is a *completed* scrub a guarantee at the hardware level: on flash, wear levelling
+may leave the old blocks readable whatever the host writes, which is why `unlock` records
+only whether the write and fsync succeeded — the most a host can know — and reports
+nothing, since a duress unlock has to look exactly like an ordinary one.
 
 ## Status
 
