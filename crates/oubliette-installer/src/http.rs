@@ -637,7 +637,21 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
         let counted = Counted::new(Arc::clone(&live));
         // A panicking handler takes down only its own connection. Spawning can fail
         // under resource pressure; dropping that connection is the right answer.
-        let spawned = std::thread::Builder::new()
+        //
+        // The slot is released by `counted`, which this closure owns. When
+        // `pthread_create` fails the closure never runs and is dropped instead -- std's
+        // unix implementation reconstructs the box to do it, precisely because "the
+        // thread failed to start and as a result p was not consumed" -- so
+        // `Counted::drop` has already given the slot back by the time `spawn` returns
+        // the error. There is deliberately no compensating decrement after this call.
+        // One used to sit there, and it was a second release of the same slot: `live`
+        // wrapped past zero on the first spawn failure, which made
+        // `live >= MAX_CONNECTIONS` true for every connection afterwards, and the
+        // installer refused all of them until it was restarted. A single transient
+        // EAGAIN from the thread spawner -- what resource pressure produces, on an
+        // image where RAM is also the scratch space -- was enough to make the UI
+        // permanently unreachable.
+        let _ = std::thread::Builder::new()
             .name("oubliette-http".into())
             .spawn(move || {
                 // Decremented when this thread ends, by whichever path -- a panicking
@@ -668,10 +682,6 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
                 let _ = write_response(&mut stream, res);
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             });
-        if spawned.is_err() {
-            // The guard never reached the thread, so release the slot here.
-            live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        }
     }
 }
 
@@ -722,7 +732,16 @@ impl Counted {
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        // Saturating, where `fetch_sub` wraps. Releasing a slot twice is a bug wherever
+        // it comes from, but the cost of one should be a miscounted slot, not a count of
+        // `usize::MAX` -- which makes `live >= MAX_CONNECTIONS` true for the life of the
+        // process and refuses every connection from then on. That is what the removed
+        // decrement in `serve` did on its first spawn failure.
+        let _ = self.0.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| Some(n.saturating_sub(1)),
+        );
     }
 }
 
@@ -735,6 +754,59 @@ impl Drop for Counted {
 )]
 mod tests {
     use super::*;
+
+    /// The failed-spawn path must release a connection slot exactly once.
+    ///
+    /// `serve` takes the slot on the accept loop and hands the guard to the closure the
+    /// new thread will own. When `pthread_create` fails, that closure is dropped rather
+    /// than run, so the guard's `Drop` is what gives the slot back -- and a second,
+    /// compensating release is what used to wrap the count past zero and leave the
+    /// server refusing every connection for the rest of the process's life.
+    #[test]
+    fn a_connection_slot_is_released_once_when_the_thread_never_starts() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Counted::new(Arc::clone(&live));
+        assert_eq!(live.load(SeqCst), 1, "the slot is taken before the spawn");
+
+        // The closure `serve` builds, as far as the slot is concerned.
+        let closure = move || {
+            let _counted = counted;
+        };
+        // And what std does with it when the thread cannot start.
+        drop(closure);
+
+        assert_eq!(
+            live.load(SeqCst),
+            0,
+            "the guard's Drop released the slot, so serve must not release it again"
+        );
+    }
+
+    /// Releasing one slot too many must clamp, not wrap.
+    #[test]
+    fn a_slot_released_twice_clamps_at_zero_rather_than_wrapping() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = Counted::new(Arc::clone(&live));
+        let second = Counted::new(Arc::clone(&live));
+        assert_eq!(live.load(SeqCst), 2);
+        drop(first);
+        drop(second);
+        assert_eq!(live.load(SeqCst), 0);
+
+        // A release with no matching take. `fetch_sub` would leave `usize::MAX` here,
+        // and `live >= MAX_CONNECTIONS` would be true for every later connection.
+        drop(Counted(Arc::clone(&live)));
+        assert_eq!(
+            live.load(SeqCst),
+            0,
+            "clamped at zero; a wrapped count locks the server out permanently"
+        );
+        assert!(live.load(SeqCst) < MAX_CONNECTIONS);
+    }
 
     fn req(headers: &[(&str, &str)]) -> Request {
         Request {
