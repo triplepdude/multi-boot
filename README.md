@@ -251,7 +251,7 @@ Documentation: [INSTALLING](docs/INSTALLING.md) to use it,
 [THREAT-MODEL](docs/THREAT-MODEL.md) and [DURESS](docs/DURESS.md) for what it does and
 does not protect, [ARCHITECTURE](docs/ARCHITECTURE.md) and
 [BOOT-CHAIN](docs/BOOT-CHAIN.md) for how, [OPENNESS](docs/OPENNESS.md) for what is
-auditable.
+auditable, and [SECURITY](SECURITY.md) for how to report a vulnerability.
 
 ## License
 
