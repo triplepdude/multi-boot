@@ -227,6 +227,23 @@ export async function open(reply) {
         },
         /** The passphrase inputs, in the order the plan lists the containers. */
         passphraseInputs: () => document.querySelectorAll("#passphrase-rows input"),
+        /**
+         * Every element on the page, for assertions about the whole tree rather than
+         * about one selector -- "nothing anywhere was built as raw HTML" needs to look
+         * at all of it, including nodes a passing test would never name.
+         */
+        everyNode: () => {
+            const out = [];
+            const walk = (e) => {
+                for (const c of e.children) {
+                    if (typeof c === "string") continue;
+                    out.push(c);
+                    walk(c);
+                }
+            };
+            walk(root);
+            return out;
+        },
         /** Text of an element, whitespace collapsed; null when it is hidden. */
         shown(sel) {
             const node = q(sel);
