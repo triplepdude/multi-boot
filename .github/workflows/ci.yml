@@ -129,6 +129,8 @@ jobs:
         run: cargo test -p oubliette-iso --test real_images
       - name: probe hostile ISO images
         run: cargo test -p oubliette-iso --test fuzz_probe
+      - name: planned layouts hold their invariants
+        run: cargo test -p oubliette-layout --test fuzz_plan
       - name: cryptsetup interop
         run: cargo test -p oubliette-vault --test cryptsetup_interop
       - name: end to end on a loop device

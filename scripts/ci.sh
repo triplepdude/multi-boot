@@ -387,6 +387,11 @@ run_check 'probe real ISO images' "${NO_CARGO:-$NO_XORRISO}" \
 # xorriso like the check above it.
 run_check 'probe hostile ISO images' "$NO_CARGO" \
     cargo test -p oubliette-iso --test fuzz_probe
+# The planner's own assert_consistent is the oracle; this drives it across a wide input
+# space and adds the properties it cannot see, which are the ones comparing a layout
+# against the request that produced it -- Layout does not keep the device size.
+run_check 'planned layouts hold their invariants' "$NO_CARGO" \
+    cargo test -p oubliette-layout --test fuzz_plan
 run_check 'cryptsetup interop' "${NO_CARGO:-$NO_CRYPTSETUP}" \
     cargo test -p oubliette-vault --test cryptsetup_interop
 run_check 'end to end on a loop device' "${NO_CARGO:-$NO_DM}" \

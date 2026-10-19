@@ -121,11 +121,13 @@ So each container's detached header is sealed into a fixed-size slot of a **vaul
 
 ```
 persistence partition (no filesystem, uniformly random to an observer)
-┌──────────────────────────┬────────────────────┬────────────────────┬─────────┐
-│ vault: N × 2 MiB slots   │ container 0        │ container 1        │ slack   │
-│ each either a sealed     │ LUKS2 ciphertext   │ LUKS2 ciphertext   │ random  │
-│ header or random fill    │                    │                    │         │
-└──────────────────────────┴────────────────────┴────────────────────┴─────────┘
+┌──────────────────────────┬────────────────────┬────────────────────┐
+│ vault: N × 2 MiB slots   │ container 0        │ container 1        │
+│ each either a sealed     │ LUKS2 ciphertext   │ LUKS2 ciphertext   │
+│ header or random fill    │                    │                    │
+└──────────────────────────┴────────────────────┴────────────────────┘
+        the partition is exactly this long: the vault plus the containers,
+        each rounded up to the alignment, and nothing after them
 
 slot i = [ nonce, 24 B ][ tag, 32 B ][ XChaCha20 keystream ⊕ sealed plaintext ]
          keys: one Argon2id over the public vault salt, then HKDF per slot

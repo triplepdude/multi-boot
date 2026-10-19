@@ -1086,12 +1086,21 @@ fn plan_report(recipe: &Recipe, layout: &oubliette_layout::Layout) -> Result<Str
             .ok();
         }
     }
-    writeln!(
-        out,
-        "  slack: {} (filled with random bytes, not usable space)",
-        human(layout.persistence_slack)
-    )
-    .ok();
+    // Only when there is some. The layout sizes persistence to exactly the vault plus
+    // the containers, all of them aligned, so this is zero for every recipe that can be
+    // written today -- and a line reading "slack: 0 B" on every plan, indented into the
+    // container table as though it were another container, told the reader nothing while
+    // looking like something. It stays in the code because the field can become nonzero
+    // if persistence is ever sized from the device rather than from its contents, and
+    // then it is worth saying.
+    if layout.persistence_slack > 0 {
+        writeln!(
+            out,
+            "  slack: {} (filled with random bytes, not usable space)",
+            human(layout.persistence_slack)
+        )
+        .ok();
+    }
 
     // What the next command will ask for. One passphrase per entry, including the ones
     // with no volume, in recipe order -- which is what `provision` prompts for and what
