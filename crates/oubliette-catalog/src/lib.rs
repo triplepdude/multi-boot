@@ -781,9 +781,22 @@ pub fn plan(
         // puts on the kernel command line. A separator would also mean a copy outside
         // `isos/`. `name_from_url` can no longer produce such a name, which is not a
         // reason to leave the funnel unguarded.
+        //
+        // The character set is exFAT's, not this parser's taste. The payload partition
+        // is exFAT, which rejects `" * / : < > ? \ |` and every control character, and
+        // a name carrying one of those got all the way through planning: the disk was
+        // repartitioned, the persistence region filled with random bytes -- minutes on
+        // USB 3 and the better part of an hour on USB 2 -- and only then did the copy
+        // onto the payload fail, with the images still to write. A name is a thing this
+        // can check before touching anything, so it is checked here.
+        //
+        // Reachable from both sources. `/home/me/ubuntu:24.04.iso` is a perfectly
+        // ordinary file on ext4 and the "use an image you already have" step takes its
+        // basename; a catalog URL can end in one just as easily.
+        const EXFAT_FORBIDS: &[char] = &['"', '*', '/', ':', '<', '>', '?', '\\', '|'];
         if name.is_empty()
-            || name.contains('/')
-            || name.contains('\\')
+            || name.contains(EXFAT_FORBIDS)
+            || name.contains(char::is_control)
             || name == "."
             || name == ".."
         {
@@ -1613,7 +1626,28 @@ mod tests {
         // The funnel every install passes through. A local selection names its own
         // file, so this is the one place a name that cannot be written, copied or put
         // on a command line can be stopped for good.
-        for bad in ["", "a/b.iso", "..", ".", "sub\\dir.iso"] {
+        //
+        // The list past the separators is exFAT's forbidden set. Each of these is a
+        // legal filename on ext4, so the "use an image you already have" step can be
+        // pointed at one, and each was accepted here and then failed in the copy --
+        // after the partition table was rewritten and the persistence region filled
+        // with random bytes. A control character is in the list for the same reason.
+        for bad in [
+            "",
+            "a/b.iso",
+            "..",
+            ".",
+            "sub\\dir.iso",
+            "ubuntu:24.04.iso",
+            "what?.iso",
+            "star*.iso",
+            "less<than.iso",
+            "more>than.iso",
+            "pipe|d.iso",
+            "quo\"te.iso",
+            "new\nline.iso",
+            "tab\tbed.iso",
+        ] {
             let local = Selection {
                 source: ImageSource::Local {
                     name: bad.to_string(),
