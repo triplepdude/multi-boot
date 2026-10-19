@@ -90,7 +90,23 @@ SUITE_TIMEOUT="${OUBLIETTE_DM_VM_TIMEOUT:-5400}"
 SCRATCH_SIZE="${OUBLIETTE_DM_VM_SCRATCH:-8G}"
 
 # Default: every dm-gated suite but qemu_boot.sh. Override by naming them as arguments.
-SUITES=${*:-"end_to_end duress_e2e initramfs_archive payload_e2e"}
+# The suites that exist, named once: the default when none is asked for, the list a
+# request is checked against, and the list the refusal prints.
+KNOWN="end_to_end duress_e2e initramfs_archive payload_e2e"
+SUITES=${*:-$KNOWN}
+
+# Every requested name checked here, before anything is built or booted. A misspelled
+# one used to be discovered inside the machine, where the runner reports it as a skip
+# and the host counts that skip as a failure: the test binaries were built and a kernel
+# booted to learn that payload_e2e had been typed with a hyphen. A name is the one
+# thing this script can check for free, so it is checked first.
+for s in $SUITES; do
+    ok=0
+    for k in $KNOWN; do
+        [ "$s" = "$k" ] && ok=1
+    done
+    [ "$ok" = 1 ] || { echo "FAIL: no suite named '$s'. The suites are: $KNOWN" >&2; exit 2; }
+done
 
 require() {
     if [ "${OUBLIETTE_REQUIRE_DM_VM:-}" = "1" ]; then
