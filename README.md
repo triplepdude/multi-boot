@@ -3,12 +3,7 @@
 A multi-boot USB tool with encrypted, multi-container persistence, a duress
 passphrase, and portability of one encrypted workload across many x86_64 machines.
 
-The working name for the tool is **oubliette**. It is a placeholder; the crate prefix
-`oubliette-` and the binary name are where a reader meets it, but not the only places
-it appears: it is also the on-disk slot magic `OUBLSLOT` and the vault's two HKDF
-labels — change either and every existing slot stops being readable — the GRUB prefix
-`/EFI/oubliette`, the initramfs paths under `/usr/lib/oubliette/`, and the thirty-six
-`OUBLIETTE_*` environment variables the tooling reads. Renaming it is a real change.
+The tool is called **oubliette**: that is the crate prefix and the name of the binary.
 
 > **Status: early, but it builds a bootable stick and has a graphical installer.**
 >
@@ -68,9 +63,11 @@ digest prefixes on screen come straight from
 [`catalog.toml`](crates/oubliette-installer/catalog.toml). The only staged part is the
 list of disks, which is three invented devices in a throwaway `/sys` — a real capture
 would otherwise be a photograph of somebody's hardware. `scripts/screenshots.sh`
-regenerates them, byte for byte, and says what it stages and why. Per-OS encryption is a first-class choice — one container per operating system, so
-a passphrase surrendered for one reveals nothing about the others — as is a single
-shared container, or none.
+regenerates them, byte for byte, and says what it stages and why.
+
+Per-OS encryption is a first-class choice — one container per operating system, so a
+passphrase surrendered for one reveals nothing about the others — as is a single shared
+container, or none.
 
 The list is 72 systems, 505 MB to 8.7 GB, grouped by initramfs family and filterable by
 what they are for. Ubuntu and its flavors, Linux Mint, Zorin, Trisquel, PureOS; Debian's
@@ -97,8 +94,9 @@ every tool gets the user the same result and keeps that code as one implementati
 The image is built from Debian, carries full device firmware so it finds drivers on
 unfamiliar hardware, brings up ethernet or WiFi by itself, and renders its interface
 with a kiosk browser drawing straight onto a KMS device — no X server, no desktop, and
-a compositor only in reserve, for the GPUs whose drivers make that backend crash. [image/README.md](image/README.md) explains what is in it and why, and
-what the one non-free part is.
+a compositor only in reserve, for the GPUs whose drivers make that backend crash.
+[image/README.md](image/README.md) explains what is in it and why, and what the one
+non-free part is.
 
 ## How the encryption is put together
 
@@ -213,7 +211,7 @@ which `scripts/screenshots.sh` regenerates byte for byte.
 The dependency graph is deliberately small enough to read — 78 third-party crates,
 with the cryptography from RustCrypto and no C dependencies at all. The installer's
 interface is HTML and CSS rendered by the image's own browser, and its HTTP server is
-about 500 lines written here rather than taken from a crate, which is what keeps a
+about 750 lines written here rather than taken from a crate, which is what keeps a
 graphical installer from multiplying that graph several times over.
 
 [docs/OPENNESS.md](docs/OPENNESS.md) records what is enforced mechanically and what is
@@ -239,6 +237,15 @@ outstanding.
 
 `image/` builds the bootable installer image. `boot/` holds the initramfs hooks that
 run inside a booted distribution. `tests/` holds the harnesses that need root.
+`scripts/` holds the checks CI runs and the tools that maintain the catalog, the bill
+of materials and the screenshots.
+
+**On the name.** `oubliette` is a working name, and the crate prefix and the binary
+are not the only places it appears: it is also the on-disk slot magic `OUBLSLOT` and
+the vault's two HKDF labels — change either and every existing slot stops being
+readable — the GRUB prefix `/EFI/oubliette`, the initramfs paths under
+`/usr/lib/oubliette/`, and every `OUBLIETTE_*` environment variable the scripts and
+tests read. Renaming it is a real change, which is why it has not been done lightly.
 
 Documentation: [INSTALLING](docs/INSTALLING.md) to use it,
 [THREAT-MODEL](docs/THREAT-MODEL.md) and [DURESS](docs/DURESS.md) for what it does and

@@ -34,6 +34,7 @@ OURS = "oubliette-"
 
 CATALOG = "crates/oubliette-installer/catalog.toml"
 PACKAGES_LOCK = "image/packages.lock"
+HTTP_SERVER = "crates/oubliette-installer/src/http.rs"
 
 
 def lock_counts() -> tuple[int, int]:
@@ -61,6 +62,42 @@ def catalog_count() -> int:
     """How many operating systems the shipped catalog offers."""
     text = (REPO / CATALOG).read_text(encoding="utf-8")
     return len(re.findall(r"^\[\[os\]\]$", text, re.M))
+
+
+def http_server_lines() -> int:
+    """Lines of the hand-written HTTP server, with its tests excluded.
+
+    README quotes this as the reason a graphical installer does not multiply the
+    dependency graph, and quoted it as "about 500" when the file had reached 747: a
+    server that learns to refuse one more malformed request per bug grows with every
+    bug, and nothing re-counted it. Everything before the test module counts and the
+    module does not -- the claim is about what runs, not about what checks it.
+    """
+    text = (REPO / HTTP_SERVER).read_text(encoding="utf-8")
+    return text.split("#[cfg(test)]", 1)[0].count("\n")
+
+
+def http_server_size_is_roughly_right() -> list[str]:
+    """README's "about N lines" for the HTTP server must be within 15% of the count.
+
+    A tolerance rather than the exact figure, because an exact count changes with every
+    edit to the file and a sentence that had to follow it would churn on every commit.
+    "About" is the honest word, and this holds it to meaning something: it was off by
+    half before anything checked it. The remedy names the count rounded to fifty.
+    """
+    actual = http_server_lines()
+    text = (REPO / "README.md").read_text(encoding="utf-8")
+    found = re.search(r"\babout (\d+) lines written here\b", text)
+    if found is None:
+        return ["README.md: should say 'about N lines written here' of the HTTP server"]
+    stated = int(found.group(1))
+    if abs(stated - actual) > actual * 0.15:
+        nearest = int(round(actual / 50.0) * 50)
+        return [
+            f"README.md says the HTTP server is 'about {stated} lines'; {HTTP_SERVER} "
+            f"is {actual} lines before its tests -- say 'about {nearest} lines'"
+        ]
+    return []
 
 
 def claims(
@@ -248,10 +285,12 @@ def main() -> int:
 
     problems.extend(duress_entries_say_what_they_open())
     problems.extend(initramfs_hooks_get_the_files_they_source())
+    problems.extend(http_server_size_is_roughly_right())
 
     print(f"Cargo.lock: {third} third-party crates, {total} entries")
     print(f"{CATALOG}: {systems} operating systems")
     print(f"{PACKAGES_LOCK}: {debs} Debian packages in the image")
+    print(f"{HTTP_SERVER}: {http_server_lines()} lines before its tests")
     if problems:
         print("documentation disagrees with the repository:", file=sys.stderr)
         for item in problems:
@@ -264,6 +303,7 @@ def main() -> int:
     print(f"checked {len(claims(third, total, systems, debs))} counted claims")
     print("checked every duress and read-only container example")
     print("checked that every boot hook is installed with the files it sources")
+    print("checked the HTTP server's quoted size against the file")
     print("the documentation agrees with the repository")
     return 0
 

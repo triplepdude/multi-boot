@@ -274,9 +274,11 @@ jobs:
         # sbom.cdx.json is committed so it can be diffed in review, which is the only
         # reason to have one -- and a committed generated file goes stale. This
         # regenerates it from Cargo.lock and image/packages.lock and fails if the bytes
-        # differ, the same way the screenshots are checked. It is why the file carries no
-        # timestamp. Note it does not rebuild the image: packages.lock is committed so
-        # that this check needs neither root nor a mirror.
+        # differ, which is why the file carries no timestamp. Note it does not rebuild
+        # the image: packages.lock is committed so that this check needs neither root
+        # nor a mirror. (The screenshots are not checked this way, whatever this once
+        # said: scripts/screenshots.sh needs root, a browser and a mount namespace, and
+        # calls itself a documentation tool that is deliberately outside CI.)
         run: python3 scripts/sbom.py --check
       - name: shell functions are defined before they are called
         # bash resolves function names at call time, so a helper defined below its
