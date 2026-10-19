@@ -127,6 +127,30 @@ impl Job {
         }
     }
 
+    /// Clear what the previous run left behind, because this is a new one.
+    ///
+    /// `release_if_untouched` re-arms the install latch after a failure that wrote
+    /// nothing, deliberately, so an operator who fixes the cause can try again. Nothing
+    /// reset the rest of the run state, and the retry was therefore invisible:
+    /// `Progress::finish` had set a flag that `Progress::push` checks before appending,
+    /// so every event the second run emitted was dropped, and `error` still held the
+    /// first run's message. So the retry really ran -- partitioning and encrypting a
+    /// disk, as root -- while `/api/state` reported a live phase beside the previous
+    /// failure and the progress stream replayed that failure's `"wrote": false`. The
+    /// operator was told the install had failed and touched nothing, while it was in
+    /// fact under way.
+    ///
+    /// Called when the latch is taken rather than when it is released: after a refusal
+    /// the operator still has to be able to read why, so the old error is stale only
+    /// once a new run actually begins.
+    fn begin_run(&self) {
+        self.progress.restart();
+        if let Ok(mut e) = self.error.lock() {
+            *e = None;
+        }
+        self.set_phase(Phase::Idle);
+    }
+
     fn set_phase(&self, phase: Phase) {
         if let Ok(mut p) = self.phase.lock() {
             *p = phase;
@@ -241,7 +265,8 @@ fn check_scratch_space(
             scratch.display()
         )
     })?;
-    if free >= needed {
+    let reclaimable = reclaimable_bytes(scratch, downloads);
+    if free.saturating_add(reclaimable) >= needed {
         return Ok(());
     }
     Err(format!(
@@ -252,6 +277,33 @@ fn check_scratch_space(
         scratch.display(),
         human(free),
     ))
+}
+
+/// Bytes already held by the exact files this run is about to overwrite.
+///
+/// Credited to the free space, because they are not a cost this install has to pay
+/// twice: `Sys::fetch` runs `curl --output <dest>`, which truncates the destination as
+/// it begins writing it, so each of these files is released immediately before its
+/// replacement is downloaded.
+///
+/// This exists because of the retry path. A run refused above the point of no return --
+/// the disk vanishing, the guard rejecting it, a passphrase collision -- leaves every
+/// image it already staged on disk, and `release_if_untouched` invites the operator to
+/// try again. Without this, that retry was refused for want of space it was already
+/// holding: a 6 GiB image downloaded, the install refused on the next check, and the
+/// second attempt told there was not enough room to download the file sitting in the
+/// directory it just named.
+///
+/// Only the files named by *this* plan are counted. Something staged by an earlier run
+/// and no longer selected is not going to be truncated by this one, so its bytes stay a
+/// real cost.
+fn reclaimable_bytes(scratch: &Path, downloads: &[oubliette_catalog::Download]) -> u64 {
+    downloads
+        .iter()
+        .filter_map(|d| std::fs::metadata(scratch.join(&d.name)).ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| m.len())
+        .fold(0u64, |total, len| total.saturating_add(len))
 }
 
 /// Fetch one image, leaving nothing behind if the transfer fails.
@@ -427,6 +479,10 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
     {
         return Err("an install is already running".to_string());
     }
+
+    // The latch is ours, so any error, phase and progress still on the job belong to a
+    // run that has ended. See `Job::begin_run`.
+    app.job.begin_run();
 
     let app = Arc::clone(app);
     let job = Arc::clone(&app.job);
@@ -838,6 +894,110 @@ mod tests {
         assert!(
             job.started.load(Ordering::SeqCst),
             "a run that reached the disk must not be restartable in the same process"
+        );
+    }
+
+    #[test]
+    fn a_staged_image_is_credited_to_the_space_a_retry_needs() {
+        /* The space half of the retry path. A run refused above the point of no return
+         * leaves its downloads staged, and `release_if_untouched` invites another
+         * attempt -- which used to be refused for want of room it was already holding,
+         * because the planned total was compared against free space with nothing
+         * credited for the files the download is about to truncate. */
+        let dir = std::env::temp_dir().join("oubliette-reclaimable");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let want = |name: &str, bytes: u64| oubliette_catalog::Download {
+            url: format!("https://example.invalid/{name}"),
+            name: name.to_string(),
+            bytes,
+            sha256: "0".repeat(64),
+        };
+        let downloads = vec![want("a.iso", 4096), want("b.iso", 4096)];
+
+        assert_eq!(
+            reclaimable_bytes(&dir, &downloads),
+            0,
+            "nothing staged yet, so nothing to credit"
+        );
+
+        // What the refused run left behind.
+        std::fs::write(dir.join("a.iso"), vec![0u8; 4096]).unwrap();
+        assert_eq!(
+            reclaimable_bytes(&dir, &downloads),
+            4096,
+            "the staged image will be truncated by its own re-download"
+        );
+
+        // Something an earlier, different plan staged. This run will not touch it, so
+        // its bytes are a real cost and must not be credited.
+        std::fs::write(dir.join("stale.iso"), vec![0u8; 100_000]).unwrap();
+        assert_eq!(
+            reclaimable_bytes(&dir, &downloads),
+            4096,
+            "only the files this plan names are going to be overwritten"
+        );
+
+        // A directory sitting where an image would go is not reclaimable space either.
+        std::fs::create_dir(dir.join("b.iso")).unwrap();
+        assert_eq!(
+            reclaimable_bytes(&dir, &downloads),
+            4096,
+            "a directory is not a file this download will truncate"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retry_after_a_refusal_is_a_run_the_page_can_actually_see() {
+        /* The other half of `release_if_untouched`. Re-arming the latch let a second
+         * install start; nothing reset the rest of the run, so the second one was
+         * invisible. `Progress::push` appends only while the log is unfinished and
+         * `fail` finishes it, so every event of the retry was dropped, and `error` still
+         * held the first failure -- a live phase reported next to the previous run's
+         * "nothing was written", for the whole of an install that was writing. */
+        let job = Job::new();
+
+        job.started.store(true, Ordering::SeqCst);
+        job.fail("refused before anything was written".to_string());
+        job.release_if_untouched();
+        assert!(job.progress.finished(), "a failed run ends its log");
+        assert!(
+            job.state().error.is_some(),
+            "and the operator can still read why"
+        );
+
+        // The second POST wins the latch, which is where the reset belongs.
+        assert!(
+            job.started
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok(),
+            "the latch must be free after a refusal that wrote nothing"
+        );
+        job.begin_run();
+
+        assert!(
+            !job.progress.finished(),
+            "the retry's log must accept events; while finished, push drops every one"
+        );
+        assert!(
+            job.state().error.is_none(),
+            "the previous run's error must not be reported during this one"
+        );
+        assert_eq!(job.state().phase, Phase::Idle, "the retry starts from Idle");
+
+        job.set_phase(Phase::Downloading);
+        job.emit(serde_json::json!({"t": "step", "text": "second run"}));
+        let seen = job.progress.snapshot();
+        assert!(
+            seen.iter().any(|e| e.contains("second run")),
+            "the retry's own events must reach the log: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|e| e.contains("refused before anything")),
+            "and the previous run's must not still be in it: {seen:?}"
         );
     }
 
