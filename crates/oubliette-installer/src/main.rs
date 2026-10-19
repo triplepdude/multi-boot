@@ -242,3 +242,209 @@ The built-in catalog needs no signature: it is already inside this binary.
 Installing needs root. Without it, everything up to the confirmation still works, which
 is the useful way to look around first.
 ";
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test that cannot assert is not a test"
+)]
+mod tests {
+    use super::*;
+
+    use oubliette_installer::signing::CatalogSigner;
+
+    /// Two entries, enough to parse and to tell one catalog from another.
+    const CATALOG: &str = r#"format_version = 1
+updated = "2026-10-19"
+
+[[os]]
+id = "one"
+name = "One"
+description = "the first"
+recipe = "casper"
+url = "https://example.invalid/one.iso"
+bytes = 1048576
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+released = "2026-01"
+tags = ["desktop"]
+"#;
+
+    /// A directory of this test's own, named for the case, cleaned on entry.
+    ///
+    /// `std::env::temp_dir()` with a per-case name, the way passphrase.rs does it: this
+    /// workspace carries no temp-file dependency, and these cases need a path with a
+    /// `.sig` beside it rather than an anonymous handle.
+    fn scratch(case: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oubliette-load-catalog-{case}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a writable temp directory");
+        dir
+    }
+
+    /// Write `text` as a catalog, and a detached signature beside it from `signer`.
+    fn signed(dir: &Path, text: &str, signer: &CatalogSigner) -> PathBuf {
+        let path = dir.join("cat.toml");
+        std::fs::write(&path, text).unwrap();
+        let sig = signer.sign(text.as_bytes()).render();
+        std::fs::write(dir.join("cat.toml.sig"), sig).unwrap();
+        path
+    }
+
+    #[test]
+    fn no_catalog_argument_loads_the_built_in_one() {
+        let catalog = load_catalog(None, &[], false).expect("the built-in catalog must load");
+        assert!(
+            !catalog.entries.is_empty(),
+            "the built-in catalog should have entries"
+        );
+    }
+
+    #[test]
+    fn a_signed_catalog_loads_when_its_signer_is_trusted() {
+        let dir = scratch("good");
+        let signer = CatalogSigner::generate();
+        let path = signed(&dir, CATALOG, &signer);
+
+        let catalog = load_catalog(Some(&path), &[signer.public().to_hex()], false)
+            .expect("a good signature from a trusted key must load");
+        assert_eq!(catalog.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_signed_catalog_is_refused_when_a_different_key_is_trusted() {
+        let dir = scratch("otherkey");
+        let signer = CatalogSigner::generate();
+        let other = CatalogSigner::generate();
+        let path = signed(&dir, CATALOG, &signer);
+
+        let err = load_catalog(Some(&path), &[other.public().to_hex()], false)
+            .expect_err("a signature from an untrusted key must be refused");
+        assert!(!err.is_empty(), "the refusal must say something");
+    }
+
+    /// The case that matters most: no key passed, and this build trusts none.
+    ///
+    /// `TRUSTED_CATALOG_KEYS` is empty, so `--catalog` without `--trust-catalog-key`
+    /// has nothing that could verify the file. It must refuse rather than fall through
+    /// to loading it -- an empty trust list is the one input where "verify against
+    /// every trusted key" and "do not verify" are easiest to confuse.
+    #[test]
+    fn a_signed_catalog_is_refused_when_no_key_is_trusted_at_all() {
+        let dir = scratch("nokey");
+        let signer = CatalogSigner::generate();
+        let path = signed(&dir, CATALOG, &signer);
+
+        load_catalog(Some(&path), &[], false)
+            .expect_err("with no trusted key, a catalog must not load");
+    }
+
+    #[test]
+    fn a_catalog_altered_after_signing_is_refused() {
+        let dir = scratch("tampered");
+        let signer = CatalogSigner::generate();
+        let path = signed(&dir, CATALOG, &signer);
+        // The attack the signature exists for: the digest now names a different image.
+        let altered = CATALOG.replace(
+            "sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"",
+            "sha256 = \"deadbeef00000000000000000000000000000000000000000000000000000000\"",
+        );
+        assert_ne!(
+            altered, CATALOG,
+            "the alteration must actually change the text"
+        );
+        std::fs::write(&path, &altered).unwrap();
+
+        load_catalog(Some(&path), &[signer.public().to_hex()], false)
+            .expect_err("an altered catalog must be refused");
+    }
+
+    /// The signature is looked for at `<catalog>.sig`, not at the stem plus `.sig`.
+    #[test]
+    fn the_signature_is_read_from_the_catalog_path_plus_sig() {
+        let dir = scratch("sigpath");
+        let signer = CatalogSigner::generate();
+        let path = signed(&dir, CATALOG, &signer);
+
+        // Move it to the name a stem-based derivation would look for.
+        std::fs::rename(dir.join("cat.toml.sig"), dir.join("cat.sig")).unwrap();
+        let err = load_catalog(Some(&path), &[signer.public().to_hex()], false)
+            .expect_err("with no cat.toml.sig there is nothing to verify against");
+        // The message has to name the ways out, since this is where someone lands who
+        // signed a catalog and moved it.
+        assert!(err.contains("catalog-sign"), "{err}");
+        assert!(err.contains("--trust-catalog-key"), "{err}");
+        assert!(err.contains("--unsigned-catalog"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_signature_is_refused_rather_than_ignored() {
+        let dir = scratch("nosig");
+        let path = dir.join("cat.toml");
+        std::fs::write(&path, CATALOG).unwrap();
+
+        load_catalog(Some(&path), &[], false)
+            .expect_err("a catalog with no signature beside it must not load");
+    }
+
+    #[test]
+    fn unsigned_catalog_loads_a_catalog_with_no_signature() {
+        let dir = scratch("unsigned");
+        let path = dir.join("cat.toml");
+        std::fs::write(&path, CATALOG).unwrap();
+
+        let catalog = load_catalog(Some(&path), &[], true)
+            .expect("--unsigned-catalog is the documented way to proceed without one");
+        assert_eq!(catalog.entries.len(), 1);
+    }
+
+    /// `--unsigned-catalog` skips the check rather than failing it.
+    ///
+    /// Deliberate, and worth pinning: a catalog with a *wrong* signature beside it still
+    /// loads under the flag, because the flag means "do not check" and not "check
+    /// leniently". Someone reading the code could reasonably implement either.
+    #[test]
+    fn unsigned_catalog_skips_verification_even_when_a_bad_signature_is_present() {
+        let dir = scratch("unsigned-badsig");
+        let signer = CatalogSigner::generate();
+        let path = signed(&dir, CATALOG, &signer);
+        let altered = CATALOG.replace("name = \"One\"", "name = \"Two\"");
+        std::fs::write(&path, &altered).unwrap();
+
+        // Refused without the flag...
+        load_catalog(Some(&path), &[signer.public().to_hex()], false)
+            .expect_err("the signature no longer matches, so this must be refused");
+        // ...and loaded with it.
+        load_catalog(Some(&path), &[signer.public().to_hex()], true)
+            .expect("--unsigned-catalog does not check the signature at all");
+    }
+
+    #[test]
+    fn a_malformed_trust_key_names_the_argument_rather_than_failing_later() {
+        let dir = scratch("badkey");
+        let signer = CatalogSigner::generate();
+        let path = signed(&dir, CATALOG, &signer);
+
+        let err = load_catalog(Some(&path), &["not-a-key".to_string()], false)
+            .expect_err("a key that is not 64 hex characters is a usage error");
+        assert!(err.contains("--trust-catalog-key"), "{err}");
+    }
+
+    #[test]
+    fn a_catalog_that_is_not_utf8_says_so() {
+        let dir = scratch("notutf8");
+        let path = dir.join("cat.toml");
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+
+        let err = load_catalog(Some(&path), &[], true).expect_err("invalid UTF-8 is not a catalog");
+        assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn a_catalog_that_does_not_exist_names_the_path() {
+        let missing = std::env::temp_dir().join("oubliette-load-catalog-absent/nope.toml");
+        let err = load_catalog(Some(&missing), &[], true).expect_err("there is no such file");
+        assert!(err.contains("nope.toml"), "{err}");
+    }
+}
