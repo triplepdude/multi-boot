@@ -204,7 +204,7 @@ fn an_images_own_kernel_parameters_produce_valid_grub_script() {
     if skip() {
         return;
     }
-    // Verbatim from Tails 7.14's /EFI/debian/grub/grub.cfg, which is what the catalog
+    // Verbatim from Tails 7.15's /EFI/debian/grub/grub.cfg, which is what the catalog
     // entry for it carries. Twenty parameters on one `linux` line, several with dots
     // and commas in them: the unit test asserts they are present, and this asserts
     // GRUB would actually parse the file they are in.

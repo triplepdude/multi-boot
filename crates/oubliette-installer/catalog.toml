@@ -576,18 +576,18 @@ released = "2025-09"
 tags = ["security", "forensics"]
 
 [[os]]
-id = "tails-7.14"
-name = "Tails 7.14"
+id = "tails-7.15"
+name = "Tails 7.15"
 description = "Amnesic and Tor-only: all traffic goes through Tor and nothing is written to disk. Boots with Tails' own kernel hardening parameters, copied from its own boot configuration. Tails discourages sharing a stick with other live systems, and its Persistent Storage cannot exist on this layout, so there is no persistence at all."
 recipe = "live-boot"
-url = "https://download.tails.net/tails/stable/tails-amd64-7.14/tails-amd64-7.14.iso"
-bytes = 1868761088
-sha256 = "a49ab6a82d03449f3f77b0c5cfe9a8b19d9eaf10b2177f35ffaca4a13bfdec54"
+url = "https://download.tails.net/tails/stable/tails-amd64-7.15/tails-amd64-7.15.iso"
+bytes = 1879158784
+sha256 = "48fc76cd04b92b0c7b91ff29d1cfd11569b7cd464ae0063b3eae4e5f96139825"
 website = "https://tails.net/install/"
-released = "2026-09"
+released = "2026-10"
 tags = ["privacy", "security", "desktop"]
 checksum_url = "https://tails.net/install/v2/Tails/amd64/stable/latest.json"
-openpgp = { signature = "https://tails.net/torrents/files/tails-amd64-7.14.iso.sig", key = "https://tails.net/tails-signing.key", fingerprint = "A490D0F4D311A4153E2BB7CADBB802B258ACD84F" }
+openpgp = { signature = "https://tails.net/torrents/files/tails-amd64-7.15.iso.sig", key = "https://tails.net/tails-signing.key", fingerprint = "A490D0F4D311A4153E2BB7CADBB802B258ACD84F" }
 extra_cmdline = "config nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace"
 
 [[os]]

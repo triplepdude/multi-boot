@@ -1572,7 +1572,7 @@ mod tests {
 
     #[test]
     fn the_parameters_a_real_image_needs_are_accepted() {
-        // Taken verbatim from Tails 7.14's own /EFI/debian/grub/grub.cfg. A character
+        // Taken verbatim from Tails 7.15's own /EFI/debian/grub/grub.cfg. A character
         // class that rejects what a real image passes is no use, so the set is pinned
         // against one.
         let tails = "config nopersistence noprompt timezone=Etc/UTC splash \
