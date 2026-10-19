@@ -43,7 +43,7 @@
 #   scripts/ci.sh                 every job but the image build
 #   scripts/ci.sh --with-image    and the image build, about half an hour
 #   scripts/ci.sh --with-dm-vm    and the device-mapper suites, inside a machine that
-#                                 has device-mapper -- hours without /dev/kvm
+#                                 has device-mapper -- about an hour without /dev/kvm
 #   scripts/ci.sh --require-all   a skipped check is a failure
 #   scripts/ci.sh --list          what would run, and what each needs
 #   scripts/ci.sh --manifest      the table, for check-ci-parity.py
@@ -428,12 +428,14 @@ else
     # recovered here, by booting the image's kernel, which has device-mapper as
     # tests/image_boot.sh establishes, and running them in there. The fifth,
     # tests/qemu_boot.sh, is not: it boots a stick under UEFI firmware, so running it
-    # in here would be QEMU inside QEMU. Opt-in because without /dev/kvm it is slow:
-    # Argon2id at the shipped cost, per keyslot, under emulation. Needs no root,
+    # in here would be QEMU inside QEMU. Opt-in because without /dev/kvm it is slow --
+    # measured at seven minutes for the duress chain, ten for the payload copy and
+    # nineteen for the loop-device suite, nearly all of it Argon2id at the shipped cost
+    # of 256 MiB and four iterations per keyslot. Needs no root,
     # unlike every other check in this job: the tests are root inside the machine.
     if [ "$WITH_DM_VM" = "0" ]; then
         say_skip 'the device-mapper suites in a virtual machine' \
-            '--with-dm-vm (hours without /dev/kvm)'
+            '--with-dm-vm (about an hour without /dev/kvm)'
     else
         run_check 'the device-mapper suites in a virtual machine' \
             "${NO_IMAGE:-$NO_QEMU}" env OUBLIETTE_REQUIRE_DM_VM=1 ./tests/dm_in_vm.sh
