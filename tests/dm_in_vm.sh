@@ -1,12 +1,16 @@
 #!/bin/bash
 # Run the suites that need device-mapper inside a virtual machine that has it.
 #
-# Four of this project's checks exercise the thing it is for -- provisioning a stick,
-# unlocking a container, running the duress chain, copying payloads -- and all four need
-# device-mapper. A machine without it skips all four, and `scripts/ci.sh` says so rather
-# than printing `ok`. That is honest but it is not a test run: on a container whose
-# kernel has no dm_mod there is no way to find out whether provisioning works, which is
-# most of what there is to find out.
+# Five of this project's checks exercise the thing it is for -- provisioning a stick,
+# unlocking a container, running the duress chain, copying payloads, booting a
+# provisioned stick -- and all five need device-mapper: four ask for it directly and the
+# exFAT one reaches it through NO_EXFAT, which starts as NO_DM. A machine without it
+# skips all five, and `scripts/ci.sh` says so rather than printing `ok`. That is honest
+# but it is not a test run: on a container whose kernel has no dm_mod there is no way to
+# find out whether provisioning works, which is most of what there is to find out.
+#
+# This recovers four of the five. All four pass, which is the claim worth making about a
+# harness like this one and was not true of the first two attempts at it.
 #
 # There is a kernel with device-mapper already in this repository's output, though:
 # the installer image's own. tests/image_boot.sh proves it, by asking the booted image
@@ -46,12 +50,14 @@
 #
 # Emulation is the cost. There is no /dev/kvm in the environment this was written for,
 # so everything runs under TCG, and Argon2id at the shipped cost -- 256 MiB and four
-# iterations, per keyslot, deliberately -- is the slowest thing in it. Budget tens of
-# minutes per suite rather than the seconds these take on real hardware. The timeout
-# below is per suite and generous for that reason.
+# iterations, per keyslot, deliberately -- is the slowest thing in it. Measured there:
+# about seven minutes for duress_e2e, nine for initramfs_archive, ten for payload_e2e
+# and nineteen for end_to_end, against seconds on real hardware. The timeout below is
+# per suite and generous against those.
 #
-# Needs qemu-system-x86_64, OVMF, xorriso, a built image, and the two binaries the
-# suites use. No root: the tests need to be root inside the machine, where they already
+# Needs qemu-system-x86_64, OVMF, xorriso, a built image, and the three binaries the
+# suites use: the command-line tool, the static musl unlock helper, and the archive
+# builder. No root: the tests need to be root inside the machine, where they already
 # are, and nothing here touches this host's devices. Skips unless
 # OUBLIETTE_REQUIRE_DM_VM=1.
 
