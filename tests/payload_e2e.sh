@@ -81,6 +81,14 @@ fi
 WORK=$(mktemp -d)
 LOOP=""
 cleanup() {
+    # The umount comes first, and it is not redundant with the one further down. Every
+    # `fail` between the mount of the payload and that umount -- ten of them, including
+    # every check on what is really on the filesystem -- exits through here with the
+    # payload still mounted. `losetup -d` then refuses, because the device still carries
+    # a mounted filesystem, and `rm -rf` unlinks the backing file from under a live
+    # mount: a stuck mountpoint over a deleted image and a leaked loop device, on the
+    # developer's machine, needing manual cleanup before the suite can be run again.
+    umount "$WORK/mnt" 2>/dev/null || true
     [ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null
     rm -rf "$WORK"
 }

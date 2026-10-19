@@ -179,8 +179,6 @@ if [ "$single_stick" = 1 ]; then
         echo "try-image: copying the image to $STICK (${image_mib} MiB, writable)"
         cp "$IMAGE" "$STICK"
     fi
-    disks="-drive file=$STICK,format=raw,if=none,id=stick \
-           -device usb-storage,bus=ehci.0,drive=stick,removable=on"
 else
     if [ "$keep" = 1 ] && [ -s "$TARGET" ]; then
         echo "try-image: reusing $TARGET"
@@ -192,15 +190,13 @@ else
     # The image read-only, exactly as a stick written with dd behaves, and the blank
     # one as a second USB device rather than a virtio disk -- so the installer sees two
     # removable sticks and its list looks like it will on real hardware.
-    disks="-drive file=$IMAGE,format=raw,if=none,id=stick,readonly=on \
-           -device usb-storage,bus=ehci.0,drive=stick,removable=on \
-           -drive file=$TARGET,format=raw,if=none,id=target \
-           -device usb-storage,bus=ehci.0,drive=target,removable=on"
 fi
 
 # -------------------------------------------------------------- boot it
 
-boot_args=""
+kernel=""
+initrd=""
+append=""
 if [ "$toram" = 1 ]; then
     command -v xorriso > /dev/null 2>&1 ||
         die "--toram reads the kernel out of the image, which needs xorriso.
@@ -221,8 +217,10 @@ if [ "$toram" = 1 ]; then
     cmdline=$(printf '%s' "$shipped" |
         sed 's/\([[:space:]]\)quiet\([[:space:]]\|$\)/\1\2/; s/\([[:space:]]\)splash\([[:space:]]\|$\)/\1\2/' |
         tr -s ' ' | sed 's/^ *//; s/ *$//')
-    boot_args="-kernel $WORK/vmlinuz -initrd $WORK/initrd.img -append \"$cmdline toram\""
-    echo "try-image: command line: $cmdline toram"
+    kernel="$WORK/vmlinuz"
+    initrd="$WORK/initrd.img"
+    append="$cmdline toram"
+    echo "try-image: command line: $append"
 fi
 
 echo "try-image: ${memory} MiB, ${accel}, $( [ "$single_stick" = 1 ] && echo "one writable stick" || echo "image plus a blank stick" )"
@@ -234,23 +232,64 @@ if [ "$single_stick" = 1 ] && [ "$toram" = 0 ]; then
     echo
 fi
 
-# shellcheck disable=SC2086
-# Word splitting is deliberate: $disks and $boot_args are argument lists built above.
-eval qemu-system-x86_64 \
+# Built as positional parameters and run without `eval`.
+#
+# `eval` re-parses the whole command line, which throws away the quoting it was given:
+# every path interpolated below -- the two OVMF files, the serial log, the sticks -- was
+# re-split on whitespace, so one with a space in it became two QEMU arguments and the
+# run failed with something unrecognizable. `set --` is the POSIX way to carry a list
+# of arguments without that, and `"$@"` hands them over exactly as built.
+#
+# The kernel command line is the case `eval` was really here for: one argument that
+# contains spaces. It is now simply quoted, which is both correct and shorter than the
+# escaping it replaced.
+set -- \
     -machine "q35,accel=$accel" \
     -cpu "$cpu" \
     -m "$memory" \
     -smp 2 \
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,format=raw,unit=1,file=$VARS" \
-    -device usb-ehci,id=ehci \
-    $disks \
+    -device usb-ehci,id=ehci
+
+# The disks, appended rather than built into a string first.
+#
+# A string cannot carry these: it bundles flags and paths together, and splitting it on
+# whitespace afterwards cannot tell one from the other, so a stick or an image whose
+# path contains a space came apart into two arguments. The comment above the two
+# branches that set $STICK, $IMAGE and $TARGET explains why each shape looks as it does;
+# this is the same choice, expressed where the arguments are actually assembled.
+if [ "$single_stick" = 1 ]; then
+    set -- "$@" \
+        -drive "file=$STICK,format=raw,if=none,id=stick" \
+        -device usb-storage,bus=ehci.0,drive=stick,removable=on
+else
+    set -- "$@" \
+        -drive "file=$IMAGE,format=raw,if=none,id=stick,readonly=on" \
+        -device usb-storage,bus=ehci.0,drive=stick,removable=on \
+        -drive "file=$TARGET,format=raw,if=none,id=target" \
+        -device usb-storage,bus=ehci.0,drive=target,removable=on
+fi
+
+set -- "$@" \
     -device virtio-gpu-pci \
     -netdev user,id=net0 \
     -device virtio-net-pci,netdev=net0 \
-    -serial "file:$WORK/serial.log" \
-    $display_args \
-    -no-reboot \
-    $boot_args
+    -serial "file:$WORK/serial.log"
+
+# shellcheck disable=SC2086
+# Split deliberately, and safe to split: $display_args is one of two fixed literals set
+# at the top -- `-display gtk,show-cursor=on` or `-vnc 127.0.0.1:0` -- with nothing from
+# the environment or the command line in it.
+for a in $display_args; do set -- "$@" "$a"; done
+
+set -- "$@" -no-reboot
+
+if [ -n "$kernel" ]; then
+    # `-append` takes the whole command line as one argument, spaces and all.
+    set -- "$@" -kernel "$kernel" -initrd "$initrd" -append "$append"
+fi
+
+qemu-system-x86_64 "$@"
 
 echo "try-image: the serial console is at $WORK/serial.log"
