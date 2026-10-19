@@ -57,12 +57,32 @@ Examples:
 USAGE
 }
 
+# `need_value FLAG REST...` dies unless FLAG is followed by a value that is not itself a
+# flag. The `${2:?message}` form it replaces refused a missing value, but took a
+# following flag as the value: `--memory --vnc` carried on with memory=--vnc, and
+# `--memory abc` reached a numeric comparison before failing, with the shell's "Illegal
+# number" followed by a sentence saying abc was below the 2048 MiB floor. Checked inline
+# rather than through a command substitution, because `die` inside $(...) exits only the
+# subshell and the assignment would quietly receive an empty string.
+need_value() {
+    [ $# -ge 2 ] || die "$1 needs a value. Try --help."
+    case "$2" in
+        -?*) die "$1 needs a value, and $2 looks like another flag" ;;
+    esac
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --single-stick) single_stick=1 ;;
         --toram) toram=1; single_stick=1 ;;
-        --memory) memory="${2:?--memory needs a number of MB}"; shift ;;
-        --target-size) target_size="${2:?--target-size needs a size}"; shift ;;
+        --memory)
+            need_value "$@"
+            memory="$2"
+            case "$memory" in
+                *[!0-9]* | '') die "--memory needs a whole number of MB, not $memory" ;;
+            esac
+            shift ;;
+        --target-size) need_value "$@"; target_size="$2"; shift ;;
         --vnc) display="vnc" ;;
         --keep) keep=1 ;;
         --help | -h) usage; exit 0 ;;
