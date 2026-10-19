@@ -1551,6 +1551,42 @@ mod tests {
         scrub_slot(&mut vault, 1).expect("scrub");
         assert!(probe(&vault, &unlock(b"kill", &salt)).unwrap().is_none());
         assert!(probe(&vault, &unlock(b"keep", &salt)).unwrap().is_some());
+
+        /* And it must look like fill, not like an erasure. Probing failing is satisfied
+         * by any overwrite at all -- `vault[base..].fill(0)` in place of the CSPRNG
+         * passes every test in this workspace, which is how this assertion came to be
+         * written. A zeroed slot is the one outcome the vault's whole shape exists to
+         * avoid: an empty slot is random fill and a sealed slot is ciphertext, so
+         * neither can be told from the other and the number of containers cannot be
+         * counted. A run of two million zeroes can be told from both at a glance, and
+         * says "a slot was destroyed here" to anyone who looks.
+         *
+         * Checked by distinct byte values rather than a statistical test. Over 2 MiB of
+         * uniform bytes the chance that any of the 256 values is missing is around
+         * 256 * (255/256)^(2^21), which is far below any rate this suite could ever
+         * notice; a zero fill or any constant has exactly one. */
+        let mut seen = [false; 256];
+        for b in &vault[SLOT_SIZE..2 * SLOT_SIZE] {
+            seen[*b as usize] = true;
+        }
+        let distinct = seen.iter().filter(|s| **s).count();
+        assert_eq!(
+            distinct, 256,
+            "a scrubbed slot holds only {distinct} distinct byte values, so it does not \
+             look like the random fill an unused slot holds"
+        );
+
+        // Two scrubs of the same slot must differ, which no constant fill can manage.
+        let first = vault[SLOT_SIZE..2 * SLOT_SIZE].to_vec();
+        scrub_slot(&mut vault, 1).expect("scrub again");
+        assert_ne!(
+            first,
+            vault[SLOT_SIZE..2 * SLOT_SIZE],
+            "two scrubs produced identical bytes, so they are not random"
+        );
+
+        // Neighbours are still intact after both, which is the other half of the name.
+        assert!(probe(&vault, &unlock(b"keep", &salt)).unwrap().is_some());
     }
 
     #[test]

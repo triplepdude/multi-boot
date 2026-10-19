@@ -433,13 +433,38 @@ mod tests {
         let guard = scratch.reserve("half.hdr", 4096);
         let path = guard.path().to_path_buf();
         // Ten bytes where the guard was promised four thousand.
-        std::fs::write(&path, b"LUKS\xba\xbe\x00\x00\x00\x00").unwrap();
+        let partial: &[u8] = b"LUKS\xba\xbe\x00\x00\x00\x00";
+        std::fs::write(&path, partial).unwrap();
         assert!(path.exists());
+
+        /* A second name for the same inode, so the overwrite can be observed at all.
+         * Unlinking makes the content unreachable through `path`, so a test that only
+         * checks `!path.exists()` -- which is all this one did -- says nothing about
+         * whether the bytes were zeroed first. The whole `write_all` loop in
+         * `TransientFile::drop` could be deleted and this file's three drop tests, the
+         * only ones in the workspace that touch a `TransientFile`, all stayed green.
+         * What that loop protects is a recovered detached LUKS2 header and a
+         * container's second passphrase in cleartext, in a directory `discover` admits
+         * is sometimes an ordinary on-disk one. */
+        let observer = dir.join("half.hdr.observer");
+        std::fs::hard_link(&path, &observer).expect("a second link to the same inode");
+
         drop(guard);
         assert!(
             !path.exists(),
             "a partial file survived the guard that exists to remove it: {}",
             path.display()
+        );
+
+        let left = std::fs::read(&observer).expect("the inode outlives the unlink");
+        assert_eq!(
+            left,
+            vec![0u8; partial.len()],
+            "the guard unlinked the file without overwriting it first"
+        );
+        assert!(
+            !left.starts_with(b"LUKS"),
+            "the LUKS magic is still readable after the scrub: {left:02x?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
