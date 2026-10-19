@@ -89,6 +89,26 @@ SUITE_TIMEOUT="${OUBLIETTE_DM_VM_TIMEOUT:-5400}"
 # Sparse, so this costs what it uses.
 SCRATCH_SIZE="${OUBLIETTE_DM_VM_SCRATCH:-8G}"
 
+# All three checked here, before anything is built. A bad one used to surface only when
+# QEMU was launched -- after the test binaries were compiled and the payload packed --
+# as QEMU's own complaint about `-m abc`, naming neither the variable nor what it wanted.
+case "$MEMORY" in
+    *[!0-9]* | '')
+        echo "FAIL: OUBLIETTE_DM_VM_MEMORY must be a whole number of MiB, not '$MEMORY'" >&2
+        exit 2 ;;
+esac
+case "$SUITE_TIMEOUT" in
+    *[!0-9]* | '')
+        echo "FAIL: OUBLIETTE_DM_VM_TIMEOUT must be a whole number of seconds, not '$SUITE_TIMEOUT'" >&2
+        exit 2 ;;
+esac
+# Digits with one optional K, M, G or T, which is what truncate -s is given.
+case "${SCRATCH_SIZE%[KMGT]}" in
+    *[!0-9]* | '')
+        echo "FAIL: OUBLIETTE_DM_VM_SCRATCH must be a size like 8G, not '$SCRATCH_SIZE'" >&2
+        exit 2 ;;
+esac
+
 # Default: every dm-gated suite but qemu_boot.sh. Override by naming them as arguments.
 # The suites that exist, named once: the default when none is asked for, the list a
 # request is checked against, and the list the refusal prints.
