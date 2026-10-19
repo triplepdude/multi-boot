@@ -127,6 +127,8 @@ jobs:
         run: cargo test -p oubliette-boot --test grub_syntax
       - name: probe real ISO images
         run: cargo test -p oubliette-iso --test real_images
+      - name: probe hostile ISO images
+        run: cargo test -p oubliette-iso --test fuzz_probe
       - name: cryptsetup interop
         run: cargo test -p oubliette-vault --test cryptsetup_interop
       - name: end to end on a loop device

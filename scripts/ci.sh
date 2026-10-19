@@ -382,6 +382,11 @@ run_check 'generated GRUB configs parse' "${NO_CARGO:-$NO_GRUB}" \
     cargo test -p oubliette-boot --test grub_syntax
 run_check 'probe real ISO images' "${NO_CARGO:-$NO_XORRISO}" \
     cargo test -p oubliette-iso --test real_images
+# Needs nothing but cargo, and takes about a second at the default round count. The
+# images here are generated rather than downloaded, which is why this is not gated on
+# xorriso like the check above it.
+run_check 'probe hostile ISO images' "$NO_CARGO" \
+    cargo test -p oubliette-iso --test fuzz_probe
 run_check 'cryptsetup interop' "${NO_CARGO:-$NO_CRYPTSETUP}" \
     cargo test -p oubliette-vault --test cryptsetup_interop
 run_check 'end to end on a loop device' "${NO_CARGO:-$NO_DM}" \
