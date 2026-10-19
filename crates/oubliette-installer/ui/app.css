@@ -404,14 +404,28 @@ output {
 
 .opt .body { flex: 1; min-width: 0; }
 .opt .title { font-weight: 550; }
-.opt .sub, .opt .why {
+.opt .sub {
   font-size: 13px;
   color: var(--text-dim);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.opt .why { color: var(--warn); }
+
+/* Wraps, where .sub does not, because this one is the only text on the row that the
+   reader has to finish. A .sub is two words ("removable", "fixed disk") and an ellipsis
+   costs nothing; a .why is either why a disk is refused or what writing it will cost,
+   and the longest is the caution on the installer's own medium: 277 characters, of
+   which a nowrap row showed 521 pixels out of 1705 -- measured in Chromium against this
+   stylesheet. What fell off the end was the half that matters, that writing the disk
+   overwrites the installer and a failed install then leaves neither an installer nor a
+   finished stick. */
+.opt .why {
+  font-size: 13px;
+  color: var(--warn);
+  white-space: normal;
+  overflow-wrap: break-word;
+}
 
 .opt .size {
   flex: none;

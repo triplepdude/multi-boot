@@ -978,12 +978,27 @@ async function main() {
         renderProgress(lastProgress);
       }
       renderPhases(st.phase);
+      /* The subtitle is set on both outcomes here, not just the title. It defaults, in
+         index.html, to "Leave the stick plugged in. This takes a while" -- which is
+         right while an install runs and wrong the moment one ends. The live path
+         replaces it (see the `done` and `error` arms above); the resume path did not,
+         so a page reloaded onto a finished install read "Finished" above "Leave the
+         stick plugged in. This takes a while", and someone who had just reconnected to
+         check on it was told to keep waiting for something that was already over. On a
+         failed one it kept promising a wait for an install that had stopped. */
       if (st.phase === "failed") {
         $("#install-error").hidden = false;
         $("#install-error").textContent = st.error || "the install stopped";
         $("#install-title").textContent = "Stopped";
+        $("#install-sub").hidden = false;
+        /* `wrote` travels with the error event, which a resumed page has not seen, so
+           this cannot repeat the live path's "nothing was written" either way. What it
+           can say is where to look, which is the log the resume has just replayed. */
+        $("#install-sub").textContent = "The install stopped. The log below is what it \
+got through.";
       } else if (st.phase === "done") {
         $("#install-title").textContent = "Finished";
+        $("#install-sub").textContent = "The stick is ready.";
         $("#done-card").hidden = false;
       } else {
         follow();

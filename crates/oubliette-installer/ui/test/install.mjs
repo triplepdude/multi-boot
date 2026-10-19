@@ -436,6 +436,48 @@ test("a failure during the install offers no way back", async () => {
     );
 });
 
+test("a page resumed onto a finished install stops telling the reader to wait", async () => {
+    /* index.html's subtitle is "Leave the stick plugged in. This takes a while -- most
+     * of it is filling the encrypted region with random bytes." That is right while an
+     * install runs and wrong the moment one ends. The live path replaces it on both
+     * outcomes; the resume path set only the title, so a page reloaded onto a finished
+     * install read "Finished" directly above an instruction to keep waiting -- to
+     * someone who had just reconnected to find out whether they still had to. */
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/state": {
+                phase: "done",
+                events: [{ t: "log", text: "copying images" }],
+            },
+        }),
+    );
+    assert.equal(page.step(), "install");
+    assert.equal(page.shown("#install-title"), "Finished");
+    assert.equal(page.shown("#install-sub"), "The stick is ready.");
+});
+
+test("a page resumed onto a failed install says so in the subtitle too", async () => {
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/state": {
+                phase: "failed",
+                error: "the disk went away",
+                events: [{ t: "log", text: "creating partitions" }],
+            },
+        }),
+    );
+    assert.equal(page.shown("#install-title"), "Stopped");
+    const sub = page.shown("#install-sub");
+    assert.ok(sub, "the subtitle must not be left hidden on a resumed failure");
+    assert.ok(
+        !/takes a while/.test(sub),
+        `a stopped install must not still promise a wait: ${sub}`,
+    );
+    assert.match(page.shown("#install-error"), /the disk went away/);
+});
+
 test("an install already in flight is resumed rather than offered again", async () => {
     /* This test used to pass for the wrong reason, which is worth recording because it
      * is the hazard of every substitute: `renderProgress` assigns to
