@@ -233,7 +233,8 @@ Lifted directly from the research, because the distinction is the point.
   have a hidden partition" is no more plausible than "I forgot my key".
 - "Undetectable", or "they cannot prove a hidden volume exists" — contradicted by arXiv
   2203.16349 on exactly this hardware class.
-- "Safe at borders" — contradicted by the Tunick prosecution and by RIPA §53.
+- "Safe at borders" — contradicted by the Atlanta prosecution described above and by
+  RIPA §53.
 - Any claim of multi-snapshot security.
 
 ## If you actually need this
