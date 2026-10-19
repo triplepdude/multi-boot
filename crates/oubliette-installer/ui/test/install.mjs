@@ -21,7 +21,7 @@
  *   - That the passphrases are dropped after a successful install. `state` is a
  *     top-level const in a classic script, so it is not reachable from here, and there
  *     is no second path that posts -- the install panel has no way forward and its way
- *     back is only offered when the install never started. It is defence in depth
+ *     back is only offered when the install never started. It is defense in depth
  *     against a future path, not behavior.
  */
 

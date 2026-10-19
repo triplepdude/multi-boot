@@ -272,7 +272,7 @@ pub fn is_virtual(name: &str) -> bool {
 /// `loop` is deliberately absent. A loop device over an image file is a legitimate
 /// target: it is how provisioning is tested, and `tests/end_to_end.rs` and the
 /// device-mapper suites all provision one. So are `ram`, `sr` and `fd`, which are left
-/// out because refusing them buys no safety and would change behaviour for no reason.
+/// out because refusing them buys no safety and would change behavior for no reason.
 const ASSEMBLED: &[(&str, &str)] = &[
     (
         "dm-",
@@ -697,7 +697,7 @@ pub fn parent_disk(sys: &Path, dev: &str) -> Option<String> {
 /// Why `device` must not be written to, if it must not be.
 ///
 /// The rule `enumerate` applies to the whole list, asked about one device. Both ways
-/// into provisioning need it and only one had it: the interface greys the row out and
+/// into provisioning need it and only one had it: the interface grays the row out and
 /// says why, while `oubliette provision --device /dev/sdX --yes` wrote whatever it was
 /// pointed at -- including the stick it was running from, which the text shown on a
 /// machine whose interface failed to start tells the reader to type.
@@ -1565,7 +1565,7 @@ mod tests {
     fn asking_about_one_device_gives_the_same_answer_as_the_list() {
         // What the command line asks. It used to ask nobody: `oubliette provision
         // --device /dev/sdX --yes` wrote whatever it was pointed at, the live medium
-        // included, while the graphical installer greyed that same disk out. Asked of
+        // included, while the graphical installer grayed that same disk out. Asked of
         // this module rather than reimplemented, so the two cannot drift.
         let f = Fixture::new("whynot");
         f.disk("sda", 1 << 21, false, "SSD");

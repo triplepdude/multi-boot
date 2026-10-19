@@ -18,7 +18,7 @@ it is itself an offense.
 
 **Two sticks is the easy way.** One to run the installer from, one to install onto.
 Neither path will write the disk it booted from while it is still reading it: the
-graphical installer greys that row out and says why, and `oubliette provision` refuses
+graphical installer grays that row out and says why, and `oubliette provision` refuses
 the device and says which of the two sticks to name instead.
 
 **One stick works too, with a step.** Boot the menu's second entry, *"Install with

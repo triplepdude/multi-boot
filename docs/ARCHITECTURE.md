@@ -297,7 +297,7 @@ Ordering matters and is asserted: the fill happens before the vault is written, 
 would erase it. And because a LUKS2 container with a detached header writes *nothing* to
 its data device at format time, each container's ciphertext region stays exactly as the
 fill left it — uniformly random, and indistinguishable from the random fill in the
-unused vault slots and from a neighbouring container's ciphertext. (Not from "slack":
+unused vault slots and from a neighboring container's ciphertext. (Not from "slack":
 `oubliette-layout` sizes persistence to exactly the vault plus the containers, so there
 is no leftover region, and `Layout::persistence_slack` is always zero. What a container
 sits next to is another container, or the vault.) That property is free, but only if the

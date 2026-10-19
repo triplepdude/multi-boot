@@ -1585,7 +1585,7 @@ mod tests {
             "two scrubs produced identical bytes, so they are not random"
         );
 
-        // Neighbours are still intact after both, which is the other half of the name.
+        // Neighbors are still intact after both, which is the other half of the name.
         assert!(probe(&vault, &unlock(b"keep", &salt)).unwrap().is_some());
     }
 

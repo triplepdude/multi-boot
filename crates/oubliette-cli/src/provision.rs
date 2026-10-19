@@ -330,7 +330,7 @@ pub fn partition_path(device: &Path, number: u32) -> PathBuf {
 /// A separate function with its roots as parameters, so the refusal itself is tested
 /// over a fixture rather than only on a machine that happens to have a live medium
 /// attached. The rule is [`crate::disks::why_not`]: one module, shared with the
-/// graphical installer, which greys the same disk out of the list it offers.
+/// graphical installer, which grays the same disk out of the list it offers.
 ///
 /// `allow_the_medium` is the one-stick case. When the installer's medium has been
 /// copied into RAM and unmounted it is a legitimate target -- nothing is reading it --
@@ -655,7 +655,7 @@ pub fn run<R: Runner>(
 
     // Refuse the disk the running system is using. On a live boot that is the stick
     // this is running from, and nothing here checked for it: the graphical installer
-    // greys that row out and says why, while this path wrote whatever it was pointed
+    // grays that row out and says why, while this path wrote whatever it was pointed
     // at. Which matters most on exactly the machine where the graphical installer did
     // not start, because the text it falls back to tells the reader to run
     // `oubliette provision --device /dev/sdX --yes` -- and two identical sticks in two
@@ -1947,7 +1947,7 @@ mod tests {
 
     #[test]
     fn the_disk_the_installer_is_running_from_is_refused() {
-        /* The graphical installer has always greyed that disk out of the list it
+        /* The graphical installer has always grayed that disk out of the list it
          * offers. This path had no such check at all, so `oubliette provision --device
          * /dev/sdX --yes` wrote whatever it was pointed at -- and it is the path the
          * text on a machine whose interface failed to start tells the reader to use,
