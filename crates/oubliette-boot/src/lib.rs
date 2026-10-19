@@ -1256,9 +1256,29 @@ mod tests {
         );
         // The parameters that make it persistent, and the second initrd carrying the
         // helper that recovers the header from the vault.
+        //
+        // As a whitespace-delimited argument of the kernel line, not as a substring of
+        // the block. `contains("persistent")` was satisfied by the entry's own
+        // `(persistent)` title -- the very string this block was *found* by, two
+        // assertions above -- so it held however the command line was built. Deleting
+        // `args.push("persistent")` from `cmdline` left all 59 tests in this crate
+        // green, and left an entry titled "(persistent)" that boots an ordinary live
+        // session: the container never opened, the user's changes gone at power-off,
+        // and nothing anywhere saying so.
+        let kernel_args: Vec<&str> = persistent_block
+            .lines()
+            .find(|l| l.trim_start().starts_with("linux (loop)"))
+            .expect("the persistence entry must have a kernel line")
+            .split_whitespace()
+            .collect();
         assert!(
-            persistent_block.contains("persistent"),
-            "{persistent_block}"
+            kernel_args.contains(&"persistent"),
+            "the persistence entry's kernel line does not pass casper's `persistent`, \
+             so it would boot a plain live session: {persistent_block}"
+        );
+        assert!(
+            !kernel_args.contains(&"nopersistent"),
+            "the persistence entry passes casper's `nopersistent`: {persistent_block}"
         );
         assert!(
             persistent_block.contains(initramfs::ARCHIVE_ESP_PATH),
@@ -1801,7 +1821,15 @@ mod tests {
         )
         .expect("generate");
         assert_eq!(cfg.matches("(persistent)").count(), 1, "{cfg}");
-        assert!(cfg.contains("persistent"), "{cfg}");
+        // The argument, not the title. `cfg.contains("persistent")` was already true
+        // from the `(persistent)` the line above counts, so it asserted nothing about
+        // the command line -- see the longer note in the generate test above.
+        assert!(
+            cfg.lines()
+                .filter(|l| l.trim_start().starts_with("linux "))
+                .any(|l| l.split_whitespace().any(|a| a == "persistent")),
+            "no kernel line passes casper's `persistent`: {cfg}"
+        );
     }
 
     #[test]
