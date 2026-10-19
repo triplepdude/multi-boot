@@ -7,6 +7,9 @@ the screen in a window, and gives it virtual disks to install onto.
 This is for trying things. [tests/image_boot.sh](../tests/image_boot.sh) boots the same
 image headless and asks it questions; that is what CI runs, and it is the thing to
 extend if you want a check rather than a look.
+[tests/dm_in_vm.sh](../tests/dm_in_vm.sh) boots it for a third reason: to borrow its
+kernel's device-mapper and run the test suites that need one, on a host that has none.
+See [INSTALLING.md](INSTALLING.md) for when that is worth the emulation.
 
 ```sh
 sudo ./image/build.sh       # once, about 9 GiB of disk and twenty-odd minutes

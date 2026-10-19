@@ -42,6 +42,8 @@
 # Usage:
 #   scripts/ci.sh                 every job but the image build
 #   scripts/ci.sh --with-image    and the image build, about half an hour
+#   scripts/ci.sh --with-dm-vm    and the device-mapper suites, inside a machine that
+#                                 has device-mapper -- hours without /dev/kvm
 #   scripts/ci.sh --require-all   a skipped check is a failure
 #   scripts/ci.sh --list          what would run, and what each needs
 #   scripts/ci.sh --manifest      the table, for check-ci-parity.py
@@ -52,6 +54,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 WITH_IMAGE=0
+WITH_DM_VM=0
 REQUIRE_ALL=0
 MODE=run
 
@@ -258,6 +261,7 @@ run_check() {
 for arg in "$@"; do
     case "$arg" in
         --with-image) WITH_IMAGE=1 ;;
+        --with-dm-vm) WITH_IMAGE=1; WITH_DM_VM=1 ;;
         --require-all) REQUIRE_ALL=1 ;;
         --list) MODE=list ;;
         --manifest) MODE=manifest; WITH_IMAGE=1 ;;
@@ -419,6 +423,18 @@ else
         as_root ./tests/image_boot.sh
     run_check 'the image is reproducible from the same root' "${NO_IMAGE:-$NO_ROOT}" \
         as_root ./scripts/check-reproducible.sh
+    # The five checks above gated on $NO_DM are the ones this recovers, by booting the
+    # image's kernel -- which has device-mapper, as tests/image_boot.sh establishes --
+    # and running them in there. Opt-in because without /dev/kvm it is hours: Argon2id
+    # at the shipped cost, per keyslot, under emulation. Needs no root, unlike every
+    # other check in this job: the tests are root inside the machine.
+    if [ "$WITH_DM_VM" = "0" ]; then
+        say_skip 'the device-mapper suites in a virtual machine' \
+            '--with-dm-vm (hours without /dev/kvm)'
+    else
+        run_check 'the device-mapper suites in a virtual machine' \
+            "${NO_IMAGE:-$NO_QEMU}" env OUBLIETTE_REQUIRE_DM_VM=1 ./tests/dm_in_vm.sh
+    fi
 fi
 
 # --- what happened -----------------------------------------------------------------------------
