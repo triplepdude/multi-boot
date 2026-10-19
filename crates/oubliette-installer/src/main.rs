@@ -39,22 +39,17 @@ fn run() -> Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" => {
-                port = args
-                    .next()
-                    .ok_or("--port needs a number")?
+                let given = value(&mut args, "--port")?;
+                // The parser's own wording -- "number too large to fit in target type",
+                // "invalid digit found in string" -- names a Rust type, not a port.
+                port = given
                     .parse()
-                    .map_err(|e| format!("--port: {e}"))?;
+                    .map_err(|_| format!("--port: {given:?} is not a port number (0 to 65535)"))?;
             }
-            "--scratch" => {
-                scratch = PathBuf::from(args.next().ok_or("--scratch needs a path")?);
-            }
-            "--catalog" => {
-                catalog_path = Some(PathBuf::from(args.next().ok_or("--catalog needs a path")?));
-            }
+            "--scratch" => scratch = PathBuf::from(value(&mut args, "--scratch")?),
+            "--catalog" => catalog_path = Some(PathBuf::from(value(&mut args, "--catalog")?)),
             "--print-token" => print_token = true,
-            "--trust-catalog-key" => {
-                trust_keys.push(args.next().ok_or("--trust-catalog-key needs a key")?);
-            }
+            "--trust-catalog-key" => trust_keys.push(value(&mut args, "--trust-catalog-key")?),
             "--unsigned-catalog" => unsigned_catalog = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -83,7 +78,10 @@ fn run() -> Result<(), String> {
     })?;
 
     let app = Arc::new(api::App::new(catalog, scratch));
-    println!("oubliette installer: http://{addr}/");
+    // The address the listener actually has, not the one asked for: `--port 0` means
+    // "any free port", and the URL printed with a literal :0 in it reached nothing.
+    let bound = listener.local_addr().unwrap_or(addr);
+    println!("oubliette installer: http://{bound}/");
     if print_token {
         // For driving it from a script or a test. Not printed by default, because the
         // page gets the token directly and anything else reading it is a second
@@ -207,6 +205,24 @@ fn load_catalog(
     Ok(catalog)
 }
 
+/// The value after a flag that takes one, or an error naming the flag.
+///
+/// Refuses a value that begins with `-`, because the next argument is then almost
+/// certainly another flag, not a value. Without that, `--scratch --print-token` took
+/// `--print-token` as the scratch directory and started a server that would have
+/// created a directory of that name on its first download, printing no token; and
+/// `--port --print-token` reported "invalid digit found in string" rather than the
+/// missing number.
+fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    match args.next() {
+        None => Err(format!("{flag} needs a value")),
+        Some(next) if next.starts_with('-') && next != "-" => Err(format!(
+            "{flag} needs a value, and {next:?} looks like another flag"
+        )),
+        Some(next) => Ok(next),
+    }
+}
+
 /// Whether this process can do the privileged half of its job.
 ///
 /// Read from `/proc/self/status` rather than through a `libc` call, because the
@@ -296,6 +312,40 @@ tags = ["desktop"]
         let sig = signer.sign(text.as_bytes()).render();
         std::fs::write(dir.join("cat.toml.sig"), sig).unwrap();
         path
+    }
+
+    #[test]
+    fn a_flag_that_takes_a_value_refuses_a_following_flag_as_that_value() {
+        let mut args = ["--print-token".to_string()].into_iter();
+        let err = value(&mut args, "--scratch").expect_err("a flag is not a path");
+        assert!(err.contains("--scratch"), "{err}");
+        assert!(
+            err.contains("--print-token"),
+            "the refusal should name what it saw: {err}"
+        );
+        assert_eq!(
+            args.next(),
+            None,
+            "the flag must be consumed, or the loop would see it twice"
+        );
+
+        let mut none = std::iter::empty::<String>();
+        let err = value(&mut none, "--port").expect_err("nothing after the flag");
+        assert_eq!(err, "--port needs a value");
+    }
+
+    #[test]
+    fn a_flag_that_takes_a_value_takes_an_ordinary_one() {
+        let mut args = ["/var/tmp/stage".to_string(), "--print-token".to_string()].into_iter();
+        assert_eq!(value(&mut args, "--scratch").unwrap(), "/var/tmp/stage");
+        assert_eq!(
+            args.next().as_deref(),
+            Some("--print-token"),
+            "only one value is taken"
+        );
+        // A lone "-" is a value by convention (stdin), not a flag.
+        let mut dash = ["-".to_string()].into_iter();
+        assert_eq!(value(&mut dash, "--catalog").unwrap(), "-");
     }
 
     #[test]
