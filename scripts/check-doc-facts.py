@@ -33,6 +33,7 @@ REPO = Path(__file__).resolve().parent.parent
 OURS = "oubliette-"
 
 CATALOG = "crates/oubliette-installer/catalog.toml"
+PACKAGES_LOCK = "image/packages.lock"
 
 
 def lock_counts() -> tuple[int, int]:
@@ -43,13 +44,28 @@ def lock_counts() -> tuple[int, int]:
     return len(third), len(names)
 
 
+def package_count() -> int:
+    """How many Debian packages the recorded image manifest holds.
+
+    The same rows `scripts/sbom.py` turns into the Debian half of the bill of
+    materials, counted here so the figures in the prose cannot drift from it. Comment
+    and blank lines are the header that file carries.
+    """
+    text = (REPO / PACKAGES_LOCK).read_text(encoding="utf-8")
+    return sum(
+        1 for line in text.splitlines() if line.strip() and not line.startswith("#")
+    )
+
+
 def catalog_count() -> int:
     """How many operating systems the shipped catalog offers."""
     text = (REPO / CATALOG).read_text(encoding="utf-8")
     return len(re.findall(r"^\[\[os\]\]$", text, re.M))
 
 
-def claims(third: int, total: int, systems: int) -> list[tuple[str, re.Pattern[str], str]]:
+def claims(
+    third: int, total: int, systems: int, debs: int
+) -> list[tuple[str, re.Pattern[str], str]]:
     """Each claim: the file, a pattern that must match, and what to do if it does not.
 
     The patterns deliberately anchor on the surrounding words rather than matching any
@@ -77,6 +93,29 @@ def claims(third: int, total: int, systems: int) -> list[tuple[str, re.Pattern[s
             "docs/INSTALLING.md",
             re.compile(rf"\b{systems} systems are on offer\b"),
             f"docs/INSTALLING.md should say '{systems} systems are on offer'",
+        ),
+        # The bill of materials is generated and checked, so its own numbers cannot go
+        # stale -- but the sentences *about* it can, and have: the dependency count in
+        # OPENNESS.md went stale three times before anything checked it.
+        (
+            "docs/OPENNESS.md",
+            re.compile(
+                rf"\b{total + debs} components, {total} from `Cargo\.lock` and\s+"
+                rf"{debs} from `image/packages\.lock`"
+            ),
+            f"docs/OPENNESS.md should say '{total + debs} components, {total} from "
+            f"`Cargo.lock` and {debs} from `image/packages.lock`'",
+        ),
+        (
+            "docs/OPENNESS.md",
+            re.compile(rf"\b{debs} for a\s+full build with firmware\b"),
+            f"docs/OPENNESS.md should say '{debs} for a full build with firmware'",
+        ),
+        (
+            "docs/OPENNESS.md",
+            re.compile(rf"\bThe {debs} packages\b"),
+            f"docs/OPENNESS.md should say 'The {debs} packages' where it says what the "
+            f"Debian half of the bill of materials still lacks",
         ),
     ]
 
@@ -196,9 +235,10 @@ def initramfs_hooks_get_the_files_they_source() -> list[str]:
 def main() -> int:
     third, total = lock_counts()
     systems = catalog_count()
+    debs = package_count()
     problems: list[str] = []
 
-    for name, pattern, remedy in claims(third, total, systems):
+    for name, pattern, remedy in claims(third, total, systems, debs):
         path = REPO / name
         if not path.exists():
             problems.append(f"{name}: missing")
@@ -211,6 +251,7 @@ def main() -> int:
 
     print(f"Cargo.lock: {third} third-party crates, {total} entries")
     print(f"{CATALOG}: {systems} operating systems")
+    print(f"{PACKAGES_LOCK}: {debs} Debian packages in the image")
     if problems:
         print("documentation disagrees with the repository:", file=sys.stderr)
         for item in problems:
@@ -220,7 +261,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"checked {len(claims(third, total, systems))} counted claims")
+    print(f"checked {len(claims(third, total, systems, debs))} counted claims")
     print("checked every duress and read-only container example")
     print("checked that every boot hook is installed with the files it sources")
     print("the documentation agrees with the repository")

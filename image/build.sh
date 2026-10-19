@@ -116,7 +116,11 @@ chroot_fs_down() {
 # same work tree anyway, since that is where the root it is reusing lives.
 OVERLAY_MANIFEST="$OUBLIETTE_WORK/overlay.manifest"
 overlay_files() {
-    ( cd "$HERE/overlay" && find . \( -type f -o -type l \) | sed 's|^\./||' | sort )
+    # LC_ALL=C so that the list this produces is the same list on any machine: it is
+    # compared against the copy a previous run left in the work tree, and that work tree
+    # outlives the environment that wrote it.
+    ( cd "$HERE/overlay" && find . \( -type f -o -type l \) | sed 's|^\./||' \
+        | LC_ALL=C sort )
 }
 
 # ------------------------------------------------------------------ preflight
@@ -847,9 +851,20 @@ fi
 # What went in, recorded next to the image. Someone auditing a built image should not
 # have to unpack it to find out.
 say "recording the manifest"
+# Architecture is last so that the section stays field 3, which the non-free check
+# below and the one in CI both read. It is here because a package URL that does not
+# say `arch=all` or `arch=amd64` does not identify a Debian package: both exist under
+# the same name and version. scripts/sbom.py turns these four fields into the deb
+# half of sbom.cdx.json.
+# LC_ALL=C, because this file is copied into the image and so its order is part of the
+# image's bytes. glibc's collation ignores `-` and `.`, which is a different order from
+# the byte order C gives: under en_US.UTF-8 `init-system-helpers` sorts after
+# `initramfs-tools-core`, under C it sorts before. Two builders would produce two
+# different images from identical inputs, and check-reproducible.sh could never see it,
+# because it builds twice on one machine and so always in one locale.
 # shellcheck disable=SC2016  # ${Package} is dpkg-query's own format syntax.
-chroot "$ROOT" dpkg-query -W -f='${Package}\t${Version}\t${Section}\n' \
-    | sort > "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages"
+chroot "$ROOT" dpkg-query -W -f='${Package}\t${Version}\t${Section}\t${Architecture}\n' \
+    | LC_ALL=C sort > "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages"
 nonfree=$(awk -F'\t' '$3 ~ /non-free/ {print $1"="$2}' "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages")
 if [ -n "$nonfree" ]; then
     # Printed, not just filed. The one place this project is not fully free software
@@ -858,9 +873,36 @@ if [ -n "$nonfree" ]; then
     printf '%s\n' "$nonfree" | sed 's/^/           /' >&2
 fi
 
+# The bill of materials describes image/packages.lock, not this file, so that checking
+# it needs neither root nor a mirror. That split is only honest if drift is visible:
+# Debian's archive moves, so an unpinned build legitimately resolves different versions
+# than the last recorded one, and the lock is what review sees. A warning rather than a
+# failure, because a build is not wrong for having newer packages -- but nobody should
+# have to notice this by diffing four hundred lines by hand.
+if [ -r "$REPO/image/packages.lock" ]; then
+    recorded=$(grep -v '^#' "$REPO/image/packages.lock" | grep -c '[^[:space:]]' || true)
+    # LC_ALL=C on both sides, for the reason given where the manifest is written:
+    # scripts/sbom.py writes the lock in codepoint order, and a UTF-8 locale's `sort`
+    # does not give that. Comparing a C-sorted file against a locale-sorted one would
+    # report drift on a build that installed exactly the recorded set, on nothing but
+    # the builder's environment.
+    if ! grep -v '^#' "$REPO/image/packages.lock" \
+        | grep '[^[:space:]]' \
+        | LC_ALL=C sort \
+        | diff -q - <(LC_ALL=C sort "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages") \
+            >/dev/null 2>&1
+    then
+        built=$(grep -c '[^[:space:]]' "$OUBLIETTE_OUT/$OUBLIETTE_NAME.packages" || true)
+        warn "image/packages.lock is not what this build installed \
+($recorded recorded, $built built)."
+        warn "the bill of materials still describes the old set. To update both:"
+        warn "    scripts/sbom.py --record $OUBLIETTE_OUT/$OUBLIETTE_NAME.packages"
+    fi
+fi
+
 # Newest by version, in case a package upgrade left two kernels installed.
 newest() {
-    find "$ROOT/boot" -maxdepth 1 -name "$1" -printf '%f\n' | sort -V | tail -1
+    find "$ROOT/boot" -maxdepth 1 -name "$1" -printf '%f\n' | LC_ALL=C sort -V | tail -1
 }
 KERNEL="$(newest 'vmlinuz-*')"
 INITRD="$(newest 'initrd.img-*')"

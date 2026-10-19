@@ -75,13 +75,30 @@ find out later.
 **Advisories and yanked crates fail the build**, via `cargo-deny` with `yanked = "deny"`.
 
 **A bill of materials that cannot go stale.** `sbom.cdx.json` is CycloneDX 1.5, generated
-from `Cargo.lock` by `scripts/sbom.py`, and a CI step regenerates it and fails if the
-committed file differs. It carries all 88 components with their licenses and, for the 78
-that come from crates.io, the SHA-256 of the exact `.crate` file Cargo would fetch — so a
-downstream can verify those bytes without taking this repository's word for them. Our own
-ten appear with no hash and no package URL, because there is no published artifact to hash
-and nowhere to fetch them from; saying so is more useful than leaving them out of a
-document someone is comparing against the lockfile.
+by `scripts/sbom.py`, and a CI step regenerates it and fails if the committed file differs.
+It describes the whole artifact in one document: 490 components, 88 from `Cargo.lock` and
+402 from `image/packages.lock`.
+
+The Rust half carries each crate's license and, for the 78 that come from crates.io, the
+SHA-256 of the exact `.crate` file Cargo would fetch — so a downstream can verify those
+bytes without taking this repository's word for them. Our own ten appear with no hash and
+no package URL, because there is no published artifact to hash and nowhere to fetch them
+from; saying so is more useful than leaving them out of a document someone is comparing
+against the lockfile.
+
+The Debian half carries a `pkg:deb` package URL per package in the installer image —
+name, version, architecture and release, which is what advisory tooling matches against —
+and the archive section, which is where the one fact worth knowing lives: a section under
+`non-free` is the only place this project is not free software. It carries no hashes,
+because the `.deb` files are installed and discarded during the build and a digest
+fetched from the archive afterwards would describe what the archive serves now rather
+than what went into the image. It carries no licenses, because Debian ships those as
+`copyright` files that are machine readable only when a package happens to use DEP-5, and
+guessing an SPDX expression for the rest would put unread claims in a document whose
+point is that its claims have been checked. `image/packages.lock` is committed and
+written by `scripts/sbom.py --record` from the manifest a build leaves beside the image,
+so regenerating and checking the document needs no root, no mirror and no nine-minute
+build.
 
 It has no timestamp and no serial number, both of which CycloneDX makes optional. A file
 whose bytes change on every run cannot be diffed and cannot be checked for staleness,
@@ -170,9 +187,10 @@ What is true of it:
   every package and says, per group, why it is there. Nothing arrives because it
   happened to be in a base image.
 - **Every build records what went into it.** A `*.packages` file is written next to
-  the image with the exact name, version and section of every one of them — 402 for a
-  full build with firmware — so an
-  image can be audited without being unpacked.
+  the image with the exact name, version, section and architecture of every one of
+  them — 402 for a full build with firmware — so an image can be audited without being
+  unpacked. `scripts/sbom.py --record` turns that file into `image/packages.lock`, which
+  is what the bill of materials describes.
 - **The image is byte-for-byte reproducible from the same root filesystem, and this
   is measured.** `scripts/check-reproducible.sh` builds it twice and compares digests;
   CI fails if they differ. Getting there meant finding the places `SOURCE_DATE_EPOCH`
@@ -227,12 +245,13 @@ Honest about what is not done:
 - **`cargo-vet` review records.** `cargo-deny` checks licenses, sources and advisories;
   it does not establish that a human has *read* anything. `cargo-vet` tracks exactly
   that, and importing the Mozilla and Google audit sets would cover much of this graph.
-- **A bill of materials for the image, not just the Rust graph.** `sbom.cdx.json` covers
-  the 88 crates. The installer image is just over four hundred Debian packages, and every build
-  already writes their exact names and versions beside it — but as a `*.packages` file in
-  dpkg's own format rather than as something a downstream's tooling reads. Folding that
-  into the same CycloneDX document would make the whole artifact describable in one file,
-  and it is the larger half by package count.
+- **Hashes and licenses for the Debian half of the bill of materials.** The 402 packages
+  are described by package URL and section but by neither, for the reasons given above.
+  Both are recoverable, and neither cheaply: the digests would mean capturing them from
+  apt during the build, before the `.deb` files are discarded, and the licenses would mean
+  reading four hundred `copyright` files rather than guessing from them. A build pinned at
+  a `snapshot.debian.org` timestamp is the cheaper half of the first, since it makes the
+  exact bytes fetchable again from the archive.
 - **Vendored dependencies.** `cargo vendor` committed would make the graph auditable
   without network access, at the cost of a much larger tree.
 - **Signed releases**, once there are releases.

@@ -81,7 +81,9 @@ on laptops. Three things keep it from being quiet about it:
 
 - Every build prints the non-free packages it included, with versions, at the end.
 - The full package list is written next to the image as `*.packages`, so an image can
-  be audited without unpacking it.
+  be audited without unpacking it. [`packages.lock`](packages.lock) is that file as a
+  build last recorded it, committed so that the bill of materials can be regenerated
+  and checked without building an image; `scripts/sbom.py --record` updates it.
 - `OUBLIETTE_FREE_FIRMWARE_ONLY=1` omits the lot, and warns about what will stop working.
 
 ## Build options

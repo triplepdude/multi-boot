@@ -8,7 +8,7 @@
 stronger and did not exist. This is it. What it is for is the thing that document keeps
 coming back to: a reviewer being able to get from the published artifact back to source
 they have seen. A dependency graph small enough to read is only auditable if you can
-*see* it change, and 88 lockfile entries are not something anyone diffs by eye.
+*see* it change, and five hundred entries are not something anyone diffs by eye.
 
 # Why it is a committed file and not a build step
 
@@ -30,31 +30,67 @@ which is a better record anyway because it also says who and why.
 
 # What it is a function of
 
-`Cargo.lock`, for the component list, the versions and the SHA-256 of each published
-`.crate` file -- so this file alone is enough for a downstream to verify the exact
-bytes Cargo would have fetched. Licenses and descriptions come from `cargo metadata`,
-which reads the crates' own manifests; those are immutable on crates.io for a given
-name and version, so the output is stable for a given lockfile.
+Two committed files, one per half of the artifact.
+
+`Cargo.lock` gives the Rust half: the component list, the versions and the SHA-256 of
+each published `.crate` file -- so this file alone is enough for a downstream to verify
+the exact bytes Cargo would have fetched. Licenses and descriptions come from
+`cargo metadata`, which reads the crates' own manifests; those are immutable on
+crates.io for a given name and version, so the output is stable for a given lockfile.
 
 Our own ten crates appear with no hash and no purl, because there is no published
 artifact to hash and nothing to fetch them from: they are built from this tree. Saying
 so is more useful than leaving them out, since a reader comparing this against
 `Cargo.lock` would otherwise find ten entries missing and have to work out why.
+
+`image/packages.lock` gives the Debian half: every package in the installer image's
+root filesystem, which is the larger half by count. It is written by
+
+    scripts/sbom.py --record out/oubliette-installer.packages
+
+from the manifest `image/build.sh` leaves beside a built image, and committed for the
+same reason the SBOM itself is -- so that regenerating needs no root, no mirror and no
+nine-minute build, and so that a change to the image's package set shows up as a diff
+rather than as a number someone has to re-derive.
+
+# What the Debian half does not carry, and why
+
+No hashes. The `.deb` files are installed and discarded during the build, so there is
+nothing left to hash by the time the manifest is written; recording a digest fetched
+from the archive afterwards would describe whatever the archive serves now rather than
+what went into the image, which is worse than saying nothing. A build pinned with
+`OUBLIETTE_MIRROR` at a `snapshot.debian.org` timestamp is the honest way to make
+those bytes recoverable, and `docs/OPENNESS.md` says so.
+
+No licenses. Debian ships them as `/usr/share/doc/*/copyright`, which is machine
+readable only when a package happens to use DEP-5, and guessing an SPDX expression
+for the rest would put unread claims in a document whose purpose is that its claims
+have been checked. What is recorded instead is the archive section, which is where
+the one thing worth knowing lives: a section under `non-free` is the only place this
+project is not free software, and the build already refuses to produce an image
+containing one without saying so out loud.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parent.parent
 LOCKFILE = REPO / "Cargo.lock"
+PACKAGES_LOCK = REPO / "image" / "packages.lock"
 SBOM = REPO / "sbom.cdx.json"
 
 SPEC_VERSION = "1.5"
+# The Debian release the image is built from. image/build.sh's OUBLIETTE_SUITE default,
+# recorded in packages.lock by --record and read back from there, so the purls name the
+# distribution the versions actually came from instead of whatever this script assumes.
+DEFAULT_SUITE = "trixie"
 # The workspace version, which every crate here shares via workspace.package.
 PROJECT = "oubliette"
 
@@ -96,7 +132,107 @@ def licenses_of(pkg: dict | None) -> list[dict]:
     return []
 
 
-def components() -> list[dict]:
+def read_packages_lock() -> tuple[str, list[tuple[str, str, str, str]]]:
+    """The recorded suite and the (name, version, section, arch) rows of packages.lock.
+
+    Tolerates a three-field row, which is what builds before architecture was recorded
+    wrote: such a row gets an empty architecture and its purl simply carries no `arch`
+    qualifier. Re-recording from a current build fills it in. Silently inventing
+    `amd64` would be a guess, and `all` packages are a third of the image.
+    """
+    if not PACKAGES_LOCK.exists():
+        print(
+            f"{PACKAGES_LOCK.relative_to(REPO)} does not exist, so the image's Debian\n"
+            "packages cannot be described. Build the image and record its manifest:\n"
+            "    sudo ./image/build.sh\n"
+            "    scripts/sbom.py --record out/oubliette-installer.packages",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    suite = DEFAULT_SUITE
+    rows: list[tuple[str, str, str, str]] = []
+    for lineno, line in enumerate(
+        PACKAGES_LOCK.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if line.startswith("#"):
+            key, _, value = line.lstrip("# ").partition(":")
+            if key.strip() == "suite" and value.strip():
+                suite = value.strip()
+            continue
+        if not line.strip():
+            continue
+        fields = line.split("\t")
+        if len(fields) not in (3, 4):
+            print(
+                f"{PACKAGES_LOCK.relative_to(REPO)}:{lineno}: expected 3 or 4 "
+                f"tab-separated fields, found {len(fields)}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        name, version, section = (f.strip() for f in fields[:3])
+        arch = fields[3].strip() if len(fields) == 4 else ""
+        if not name or not version:
+            print(
+                f"{PACKAGES_LOCK.relative_to(REPO)}:{lineno}: a row with no name "
+                "or no version",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        rows.append((name, version, section, arch))
+    if not rows:
+        print(
+            f"{PACKAGES_LOCK.relative_to(REPO)} holds no package rows",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return suite, rows
+
+
+def deb_components() -> list[dict]:
+    """A CycloneDX component per Debian package in the installer image.
+
+    No hashes and no licenses; see this file's header for why. The purl is the
+    identifier a downstream's tooling matches against advisory data, which is the one
+    thing this half is for, so it carries everything needed to be unambiguous: the
+    `debian` namespace, the exact version including its epoch and Debian revision, the
+    architecture, and the release the version is from.
+    """
+    suite, rows = read_packages_lock()
+    out = []
+    for name, version, section, arch in rows:
+        qualifiers = []
+        if arch:
+            qualifiers.append(f"arch={quote(arch, safe='')}")
+        qualifiers.append(f"distro={quote(f'debian-{suite}', safe='')}")
+        purl = (
+            f"pkg:deb/debian/{quote(name, safe='')}@{quote(version, safe='')}"
+            f"?{'&'.join(qualifiers)}"
+        )
+        comp: dict = {
+            "type": "library",
+            "name": name,
+            "version": version,
+            "purl": purl,
+            "properties": [
+                {
+                    "name": "oubliette:origin",
+                    "value": "installed in the installer image's root filesystem",
+                }
+            ],
+        }
+        if section:
+            comp["properties"].append(
+                {"name": "oubliette:debian-section", "value": section}
+            )
+        out.append(comp)
+    # dpkg-query already sorts by name, but a package can be installed for two
+    # architectures at once, so the architecture has to break the tie for the order to
+    # be total.
+    out.sort(key=lambda c: (c["name"], c["version"], c["purl"]))
+    return out
+
+
+def crate_components() -> list[dict]:
     lock = tomllib.loads(LOCKFILE.read_text(encoding="utf-8"))
     meta = metadata()
     out = []
@@ -133,11 +269,61 @@ def components() -> list[dict]:
     return out
 
 
+def components() -> list[dict]:
+    """Both halves: the Rust graph first, then the image's Debian packages.
+
+    Kept in that order rather than interleaved by name, because the two halves answer
+    different questions and a reader looking at one does not want the other spliced
+    through it. Within each half the order is total, which is what makes the file
+    diffable.
+    """
+    return crate_components() + deb_components()
+
+
+def check_invariants(comps: list[dict]) -> None:
+    """The three ways this generator could produce a document that looks finished.
+
+    Checked here rather than left to a schema, because none of them is a schema
+    violation: a document with one half missing, or with a component repeated, or with
+    a component carrying no version, validates against CycloneDX perfectly well. The
+    published 1.5 schema is what `sbom.cdx.json` is validated against, and it passes;
+    these are the things it cannot see. Offline, because a check that needs the network
+    is a check that gets skipped.
+    """
+    problems = []
+
+    crates = [c for c in comps if not c.get("purl", "").startswith("pkg:deb/")]
+    debs = [c for c in comps if c.get("purl", "").startswith("pkg:deb/")]
+    # A half that silently became empty is the failure worth catching: the document
+    # would still be well formed, still validate, and describe half the artifact.
+    if not crates:
+        problems.append(f"no Rust components, so {LOCKFILE.name} was read as empty")
+    if not debs:
+        problems.append(
+            f"no Debian components, so {PACKAGES_LOCK.name} was read as empty"
+        )
+
+    seen: dict[tuple, int] = {}
+    for c in comps:
+        if not c.get("name") or not c.get("version"):
+            problems.append(f"a component with no name or no version: {c!r}")
+            continue
+        key = (c["name"], c["version"], c.get("purl", ""))
+        seen[key] = seen.get(key, 0) + 1
+    for key, n in sorted(seen.items()):
+        if n > 1:
+            problems.append(f"{key[0]} {key[1]} appears {n} times")
+
+    if problems:
+        print("the generated bill of materials is not sound:", file=sys.stderr)
+        for item in problems:
+            print(f"  {item}", file=sys.stderr)
+        sys.exit(1)
+
+
 def document() -> str:
     comps = components()
-    if not comps:
-        print(f"{LOCKFILE} listed no packages, so this would write an empty SBOM", file=sys.stderr)
-        sys.exit(1)
+    check_invariants(comps)
     ours = [c for c in comps if "purl" not in c]
     doc = {
         "bomFormat": "CycloneDX",
@@ -165,19 +351,91 @@ def document() -> str:
     return json.dumps(doc, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
 
 
+def record(manifest: Path, suite: str) -> None:
+    """Copy a build's `*.packages` manifest into the committed packages.lock.
+
+    Validated before it is written, so a truncated or wrong-format manifest fails here
+    rather than producing an SBOM that describes nothing. The suite is written into the
+    file because the manifest does not carry it: dpkg knows the versions, not which
+    release they came from.
+    """
+    if not manifest.exists():
+        print(f"{manifest} does not exist", file=sys.stderr)
+        sys.exit(1)
+    rows = []
+    for lineno, line in enumerate(
+        manifest.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if not line.strip():
+            continue
+        fields = line.split("\t")
+        if len(fields) not in (3, 4) or not fields[0].strip() or not fields[1].strip():
+            print(
+                f"{manifest}:{lineno}: not a dpkg-query manifest row: {line!r}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        rows.append("\t".join(f.strip() for f in fields))
+    if not rows:
+        print(f"{manifest} holds no packages", file=sys.stderr)
+        sys.exit(1)
+    rows.sort()
+    header = (
+        "# The Debian packages in the installer image, recorded from a build.\n"
+        "#\n"
+        "# Tab-separated: name, version, archive section, architecture. Regenerate with\n"
+        "#\n"
+        "#     scripts/sbom.py --record out/oubliette-installer.packages\n"
+        "#\n"
+        "# after `sudo ./image/build.sh`, and commit both this and sbom.cdx.json. This\n"
+        "# exists so that the Debian half of the bill of materials can be regenerated and\n"
+        "# checked without root, a mirror or a nine-minute build. See scripts/sbom.py.\n"
+        f"# suite: {suite}\n"
+    )
+    PACKAGES_LOCK.write_text(header + "\n".join(rows) + "\n", encoding="utf-8")
+    print(f"wrote {PACKAGES_LOCK.relative_to(REPO)}: {len(rows)} packages ({suite})")
+
+
 def main(argv: list[str]) -> int:
-    check = "--check" in argv[1:]
-    unknown = [a for a in argv[1:] if a != "--check"]
-    if unknown:
-        print(f"usage: {Path(argv[0]).name} [--check]", file=sys.stderr)
+    args = argv[1:]
+    check = "--check" in args
+    manifest: Path | None = None
+    suite = os.environ.get("OUBLIETTE_SUITE") or DEFAULT_SUITE
+    rest = [a for a in args if a != "--check"]
+    while rest:
+        flag = rest.pop(0)
+        if flag in ("--record", "--suite"):
+            if not rest:
+                print(f"{flag} needs a value", file=sys.stderr)
+                return 2
+            value = rest.pop(0)
+            if flag == "--record":
+                manifest = Path(value)
+            else:
+                suite = value
+            continue
+        print(
+            f"usage: {Path(argv[0]).name} [--check] "
+            "[--record <image.packages>] [--suite <codename>]",
+            file=sys.stderr,
+        )
+        return 2
+    if check and manifest is not None:
+        print("--check and --record do opposite things", file=sys.stderr)
         return 2
 
+    if manifest is not None:
+        record(manifest, suite)
+
     want = document()
-    count = len(json.loads(want)["components"])
+    comps = json.loads(want)["components"]
+    count = len(comps)
+    debs = sum(1 for c in comps if c.get("purl", "").startswith("pkg:deb/"))
+    tally = f"{count} components ({count - debs} Rust, {debs} Debian)"
 
     if not check:
         SBOM.write_text(want, encoding="utf-8")
-        print(f"wrote {SBOM.relative_to(REPO)}: {count} components")
+        print(f"wrote {SBOM.relative_to(REPO)}: {tally}")
         return 0
 
     if not SBOM.exists():
@@ -196,7 +454,8 @@ def main(argv: list[str]) -> int:
             had = set()
         now = {(c["name"], c["version"]) for c in json.loads(want)["components"]}
         print(
-            f"{SBOM.relative_to(REPO)} is not what Cargo.lock says any more.",
+            f"{SBOM.relative_to(REPO)} is not what Cargo.lock and "
+            f"{PACKAGES_LOCK.relative_to(REPO)} say any more.",
             file=sys.stderr,
         )
         for name, version in sorted(now - had):
@@ -211,7 +470,7 @@ def main(argv: list[str]) -> int:
             )
         print("\nRun `python3 scripts/sbom.py` and commit the result.", file=sys.stderr)
         return 1
-    print(f"sbom.cdx.json matches Cargo.lock: {count} components")
+    print(f"sbom.cdx.json matches its two lockfiles: {tally}")
     return 0
 
 

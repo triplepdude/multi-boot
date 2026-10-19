@@ -2129,6 +2129,6438 @@
           "url": "https://github.com/dtolnay/zmij"
         }
       ]
+    },
+    {
+      "type": "library",
+      "name": "adduser",
+      "version": "3.152",
+      "purl": "pkg:deb/debian/adduser@3.152?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "apt",
+      "version": "3.0.3",
+      "purl": "pkg:deb/debian/apt@3.0.3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "apt-utils",
+      "version": "3.0.3",
+      "purl": "pkg:deb/debian/apt-utils@3.0.3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "at-spi2-common",
+      "version": "2.56.2-1+deb13u2",
+      "purl": "pkg:deb/debian/at-spi2-common@2.56.2-1%2Bdeb13u2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "base-files",
+      "version": "13.8+deb13u7",
+      "purl": "pkg:deb/debian/base-files@13.8%2Bdeb13u7?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "base-passwd",
+      "version": "3.6.7",
+      "purl": "pkg:deb/debian/base-passwd@3.6.7?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "bash",
+      "version": "5.2.37-2+b10",
+      "purl": "pkg:deb/debian/bash@5.2.37-2%2Bb10?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "shells"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "bsdutils",
+      "version": "1:2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/bsdutils@1%3A2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "bubblewrap",
+      "version": "0.12.0-1~deb13u1",
+      "purl": "pkg:deb/debian/bubblewrap@0.12.0-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "busybox",
+      "version": "1:1.37.0-6+b9",
+      "purl": "pkg:deb/debian/busybox@1%3A1.37.0-6%2Bb9?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "ca-certificates",
+      "version": "20250419",
+      "purl": "pkg:deb/debian/ca-certificates@20250419?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cage",
+      "version": "0.2.0-2",
+      "purl": "pkg:deb/debian/cage@0.2.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "x11"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cog",
+      "version": "0.18.4-1",
+      "purl": "pkg:deb/debian/cog@0.18.4-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "web"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "coreutils",
+      "version": "9.7-3",
+      "purl": "pkg:deb/debian/coreutils@9.7-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cpio",
+      "version": "2.15+dfsg-2",
+      "purl": "pkg:deb/debian/cpio@2.15%2Bdfsg-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cron",
+      "version": "3.0pl1-197",
+      "purl": "pkg:deb/debian/cron@3.0pl1-197?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cron-daemon-common",
+      "version": "3.0pl1-197",
+      "purl": "pkg:deb/debian/cron-daemon-common@3.0pl1-197?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "cryptsetup-bin",
+      "version": "2:2.7.5-2",
+      "purl": "pkg:deb/debian/cryptsetup-bin@2%3A2.7.5-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "curl",
+      "version": "8.14.1-2+deb13u5",
+      "purl": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "web"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dash",
+      "version": "0.5.12-12",
+      "purl": "pkg:deb/debian/dash@0.5.12-12?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "shells"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dbus",
+      "version": "1.16.2-2",
+      "purl": "pkg:deb/debian/dbus@1.16.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dbus-bin",
+      "version": "1.16.2-2",
+      "purl": "pkg:deb/debian/dbus-bin@1.16.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dbus-daemon",
+      "version": "1.16.2-2",
+      "purl": "pkg:deb/debian/dbus-daemon@1.16.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dbus-session-bus-common",
+      "version": "1.16.2-2",
+      "purl": "pkg:deb/debian/dbus-session-bus-common@1.16.2-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dbus-system-bus-common",
+      "version": "1.16.2-2",
+      "purl": "pkg:deb/debian/dbus-system-bus-common@1.16.2-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dbus-user-session",
+      "version": "1.16.2-2",
+      "purl": "pkg:deb/debian/dbus-user-session@1.16.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dconf-gsettings-backend",
+      "version": "0.40.0-5",
+      "purl": "pkg:deb/debian/dconf-gsettings-backend@0.40.0-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dconf-service",
+      "version": "0.40.0-5",
+      "purl": "pkg:deb/debian/dconf-service@0.40.0-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "debconf",
+      "version": "1.5.91",
+      "purl": "pkg:deb/debian/debconf@1.5.91?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "debconf-i18n",
+      "version": "1.5.91",
+      "purl": "pkg:deb/debian/debconf-i18n@1.5.91?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "localization"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "debian-archive-keyring",
+      "version": "2025.1",
+      "purl": "pkg:deb/debian/debian-archive-keyring@2025.1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "debianutils",
+      "version": "5.23.2",
+      "purl": "pkg:deb/debian/debianutils@5.23.2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dhcpcd-base",
+      "version": "1:10.1.0-11+deb13u4",
+      "purl": "pkg:deb/debian/dhcpcd-base@1%3A10.1.0-11%2Bdeb13u4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "diffutils",
+      "version": "1:3.10-4",
+      "purl": "pkg:deb/debian/diffutils@1%3A3.10-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dmidecode",
+      "version": "3.6-2",
+      "purl": "pkg:deb/debian/dmidecode@3.6-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dmsetup",
+      "version": "2:1.02.205-2",
+      "purl": "pkg:deb/debian/dmsetup@2%3A1.02.205-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dosfstools",
+      "version": "4.2-1.2",
+      "purl": "pkg:deb/debian/dosfstools@4.2-1.2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "otherosfs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dpkg",
+      "version": "1.22.22",
+      "purl": "pkg:deb/debian/dpkg@1.22.22?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "dracut-install",
+      "version": "106-6",
+      "purl": "pkg:deb/debian/dracut-install@106-6?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "e2fsprogs",
+      "version": "1.47.2-3+b12",
+      "purl": "pkg:deb/debian/e2fsprogs@1.47.2-3%2Bb12?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "exfatprogs",
+      "version": "1.2.9-1+deb13u1",
+      "purl": "pkg:deb/debian/exfatprogs@1.2.9-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "otherosfs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "fdisk",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/fdisk@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "findutils",
+      "version": "4.10.0-3",
+      "purl": "pkg:deb/debian/findutils@4.10.0-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-amd-graphics",
+      "version": "20250410-2",
+      "purl": "pkg:deb/debian/firmware-amd-graphics@20250410-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "non-free-firmware/kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-atheros",
+      "version": "20250410-2",
+      "purl": "pkg:deb/debian/firmware-atheros@20250410-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "non-free-firmware/kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-brcm80211",
+      "version": "20250410-2",
+      "purl": "pkg:deb/debian/firmware-brcm80211@20250410-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "non-free-firmware/kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-iwlwifi",
+      "version": "20250410-2",
+      "purl": "pkg:deb/debian/firmware-iwlwifi@20250410-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "non-free-firmware/kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-linux",
+      "version": "20250410-2",
+      "purl": "pkg:deb/debian/firmware-linux@20250410-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "non-free-firmware/metapackages"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-linux-free",
+      "version": "20241210-2",
+      "purl": "pkg:deb/debian/firmware-linux-free@20241210-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-linux-nonfree",
+      "version": "20250410-2",
+      "purl": "pkg:deb/debian/firmware-linux-nonfree@20250410-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "non-free-firmware/metapackages"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-misc-nonfree",
+      "version": "20250410-2",
+      "purl": "pkg:deb/debian/firmware-misc-nonfree@20250410-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "non-free-firmware/kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "firmware-realtek",
+      "version": "20250410-2",
+      "purl": "pkg:deb/debian/firmware-realtek@20250410-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "non-free-firmware/kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "fontconfig",
+      "version": "2.15.0-2.3",
+      "purl": "pkg:deb/debian/fontconfig@2.15.0-2.3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "fonts"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "fontconfig-config",
+      "version": "2.15.0-2.3",
+      "purl": "pkg:deb/debian/fontconfig-config@2.15.0-2.3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "fonts"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "fonts-cantarell",
+      "version": "0.303.1-4",
+      "purl": "pkg:deb/debian/fonts-cantarell@0.303.1-4?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "fonts"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "fonts-dejavu-core",
+      "version": "2.37-8",
+      "purl": "pkg:deb/debian/fonts-dejavu-core@2.37-8?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "fonts"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "fonts-dejavu-mono",
+      "version": "2.37-8",
+      "purl": "pkg:deb/debian/fonts-dejavu-mono@2.37-8?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "fonts"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "fonts-inter",
+      "version": "4.1+ds-1",
+      "purl": "pkg:deb/debian/fonts-inter@4.1%2Bds-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "fonts"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "gcc-14-base",
+      "version": "14.2.0-19",
+      "purl": "pkg:deb/debian/gcc-14-base@14.2.0-19?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "gdisk",
+      "version": "1.0.10-2",
+      "purl": "pkg:deb/debian/gdisk@1.0.10-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "gettext-base",
+      "version": "0.23.1-2",
+      "purl": "pkg:deb/debian/gettext-base@0.23.1-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "glib-networking",
+      "version": "2.80.1-1",
+      "purl": "pkg:deb/debian/glib-networking@2.80.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "glib-networking-common",
+      "version": "2.80.1-1",
+      "purl": "pkg:deb/debian/glib-networking-common@2.80.1-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "glib-networking-services",
+      "version": "2.80.1-1",
+      "purl": "pkg:deb/debian/glib-networking-services@2.80.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "grep",
+      "version": "3.11-4",
+      "purl": "pkg:deb/debian/grep@3.11-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "grub-common",
+      "version": "2.12-9+deb13u2",
+      "purl": "pkg:deb/debian/grub-common@2.12-9%2Bdeb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "grub-efi-amd64-bin",
+      "version": "2.12-9+deb13u2",
+      "purl": "pkg:deb/debian/grub-efi-amd64-bin@2.12-9%2Bdeb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "grub-efi-amd64-unsigned",
+      "version": "2.12-9+deb13u2",
+      "purl": "pkg:deb/debian/grub-efi-amd64-unsigned@2.12-9%2Bdeb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "gsettings-desktop-schemas",
+      "version": "48.0-1",
+      "purl": "pkg:deb/debian/gsettings-desktop-schemas@48.0-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "gnome"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "gzip",
+      "version": "1.13-1+deb13u1",
+      "purl": "pkg:deb/debian/gzip@1.13-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "hostname",
+      "version": "3.25",
+      "purl": "pkg:deb/debian/hostname@3.25?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "ifupdown",
+      "version": "0.8.44+deb13u1",
+      "purl": "pkg:deb/debian/ifupdown@0.8.44%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "init",
+      "version": "1.69~deb13u1",
+      "purl": "pkg:deb/debian/init@1.69~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "metapackages"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "init-system-helpers",
+      "version": "1.69~deb13u1",
+      "purl": "pkg:deb/debian/init-system-helpers@1.69~deb13u1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "initramfs-tools",
+      "version": "0.148.4",
+      "purl": "pkg:deb/debian/initramfs-tools@0.148.4?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "initramfs-tools-bin",
+      "version": "0.148.4",
+      "purl": "pkg:deb/debian/initramfs-tools-bin@0.148.4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "initramfs-tools-core",
+      "version": "0.148.4",
+      "purl": "pkg:deb/debian/initramfs-tools-core@0.148.4?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "iproute2",
+      "version": "6.15.0-1",
+      "purl": "pkg:deb/debian/iproute2@6.15.0-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "iputils-ping",
+      "version": "3:20240905-3",
+      "purl": "pkg:deb/debian/iputils-ping@3%3A20240905-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "iso-codes",
+      "version": "4.18.0-1",
+      "purl": "pkg:deb/debian/iso-codes@4.18.0-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "iw",
+      "version": "6.9-1",
+      "purl": "pkg:deb/debian/iw@6.9-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "klibc-utils",
+      "version": "2.0.14-1",
+      "purl": "pkg:deb/debian/klibc-utils@2.0.14-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "kmod",
+      "version": "34.2-2",
+      "purl": "pkg:deb/debian/kmod@34.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "less",
+      "version": "668-1",
+      "purl": "pkg:deb/debian/less@668-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "text"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libabsl20240722",
+      "version": "20240722.0-4",
+      "purl": "pkg:deb/debian/libabsl20240722@20240722.0-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libacl1",
+      "version": "2.3.2-2+b1",
+      "purl": "pkg:deb/debian/libacl1@2.3.2-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libaom3",
+      "version": "3.12.1-1+deb13u1",
+      "purl": "pkg:deb/debian/libaom3@3.12.1-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libapparmor1",
+      "version": "4.1.0-1",
+      "purl": "pkg:deb/debian/libapparmor1@4.1.0-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libapt-pkg7.0",
+      "version": "3.0.3",
+      "purl": "pkg:deb/debian/libapt-pkg7.0@3.0.3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libasound2-data",
+      "version": "1.2.14-1+deb13u1",
+      "purl": "pkg:deb/debian/libasound2-data@1.2.14-1%2Bdeb13u1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libasound2t64",
+      "version": "1.2.14-1+deb13u1",
+      "purl": "pkg:deb/debian/libasound2t64@1.2.14-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libatk1.0-0t64",
+      "version": "2.56.2-1+deb13u2",
+      "purl": "pkg:deb/debian/libatk1.0-0t64@2.56.2-1%2Bdeb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libatomic1",
+      "version": "14.2.0-19",
+      "purl": "pkg:deb/debian/libatomic1@14.2.0-19?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libattr1",
+      "version": "1:2.5.2-3",
+      "purl": "pkg:deb/debian/libattr1@1%3A2.5.2-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libaudit-common",
+      "version": "1:4.0.2-2+deb13u1",
+      "purl": "pkg:deb/debian/libaudit-common@1%3A4.0.2-2%2Bdeb13u1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libaudit1",
+      "version": "1:4.0.2-2+deb13u1",
+      "purl": "pkg:deb/debian/libaudit1@1%3A4.0.2-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libavif16",
+      "version": "1.2.1-1.2",
+      "purl": "pkg:deb/debian/libavif16@1.2.1-1.2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libblkid1",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libbluetooth3",
+      "version": "5.82-1.1",
+      "purl": "pkg:deb/debian/libbluetooth3@5.82-1.1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libbpf1",
+      "version": "1:1.5.0-3",
+      "purl": "pkg:deb/debian/libbpf1@1%3A1.5.0-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libbrotli1",
+      "version": "1.1.0-2+b7",
+      "purl": "pkg:deb/debian/libbrotli1@1.1.0-2%2Bb7?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libbsd0",
+      "version": "0.12.2-2",
+      "purl": "pkg:deb/debian/libbsd0@0.12.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libbz2-1.0",
+      "version": "1.0.8-6",
+      "purl": "pkg:deb/debian/libbz2-1.0@1.0.8-6?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libc-bin",
+      "version": "2.41-12+deb13u4",
+      "purl": "pkg:deb/debian/libc-bin@2.41-12%2Bdeb13u4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libc-l10n",
+      "version": "2.41-12+deb13u4",
+      "purl": "pkg:deb/debian/libc-l10n@2.41-12%2Bdeb13u4?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "localization"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libc6",
+      "version": "2.41-12+deb13u4",
+      "purl": "pkg:deb/debian/libc6@2.41-12%2Bdeb13u4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcairo2",
+      "version": "1.18.4-1+b1",
+      "purl": "pkg:deb/debian/libcairo2@1.18.4-1%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcap-ng0",
+      "version": "0.8.5-4+b1",
+      "purl": "pkg:deb/debian/libcap-ng0@0.8.5-4%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcap2",
+      "version": "1:2.75-10+deb13u1+b3",
+      "purl": "pkg:deb/debian/libcap2@1%3A2.75-10%2Bdeb13u1%2Bb3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcap2-bin",
+      "version": "1:2.75-10+deb13u1+b3",
+      "purl": "pkg:deb/debian/libcap2-bin@1%3A2.75-10%2Bdeb13u1%2Bb3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcom-err2",
+      "version": "1.47.2-3+b12",
+      "purl": "pkg:deb/debian/libcom-err2@1.47.2-3%2Bb12?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcrypt1",
+      "version": "1:4.4.38-1",
+      "purl": "pkg:deb/debian/libcrypt1@1%3A4.4.38-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcryptsetup12",
+      "version": "2:2.7.5-2",
+      "purl": "pkg:deb/debian/libcryptsetup12@2%3A2.7.5-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcurl3t64-gnutls",
+      "version": "8.14.1-2+deb13u5",
+      "purl": "pkg:deb/debian/libcurl3t64-gnutls@8.14.1-2%2Bdeb13u5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libcurl4t64",
+      "version": "8.14.1-2+deb13u5",
+      "purl": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdatrie1",
+      "version": "0.2.13-3+b1",
+      "purl": "pkg:deb/debian/libdatrie1@0.2.13-3%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdav1d7",
+      "version": "1.5.1-1",
+      "purl": "pkg:deb/debian/libdav1d7@1.5.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdb5.3t64",
+      "version": "5.3.28+dfsg2-9",
+      "purl": "pkg:deb/debian/libdb5.3t64@5.3.28%2Bdfsg2-9?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdbus-1-3",
+      "version": "1.16.2-2",
+      "purl": "pkg:deb/debian/libdbus-1-3@1.16.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdconf1",
+      "version": "0.40.0-5",
+      "purl": "pkg:deb/debian/libdconf1@0.40.0-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdebconfclient0",
+      "version": "0.280",
+      "purl": "pkg:deb/debian/libdebconfclient0@0.280?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdecor-0-0",
+      "version": "0.2.2-2",
+      "purl": "pkg:deb/debian/libdecor-0-0@0.2.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdevmapper1.02.1",
+      "version": "2:1.02.205-2",
+      "purl": "pkg:deb/debian/libdevmapper1.02.1@2%3A1.02.205-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdisplay-info2",
+      "version": "0.2.0-2",
+      "purl": "pkg:deb/debian/libdisplay-info2@0.2.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdrm-amdgpu1",
+      "version": "2.4.124-2",
+      "purl": "pkg:deb/debian/libdrm-amdgpu1@2.4.124-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdrm-common",
+      "version": "2.4.124-2",
+      "purl": "pkg:deb/debian/libdrm-common@2.4.124-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdrm-intel1",
+      "version": "2.4.124-2",
+      "purl": "pkg:deb/debian/libdrm-intel1@2.4.124-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libdrm2",
+      "version": "2.4.124-2",
+      "purl": "pkg:deb/debian/libdrm2@2.4.124-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libduktape207",
+      "version": "2.7.0-2+b2",
+      "purl": "pkg:deb/debian/libduktape207@2.7.0-2%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libedit2",
+      "version": "3.1-20250104-1",
+      "purl": "pkg:deb/debian/libedit2@3.1-20250104-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libefiboot1t64",
+      "version": "38-3.1+b1",
+      "purl": "pkg:deb/debian/libefiboot1t64@38-3.1%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libefivar1t64",
+      "version": "38-3.1+b1",
+      "purl": "pkg:deb/debian/libefivar1t64@38-3.1%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libegl-mesa0",
+      "version": "25.0.7-2+deb13u1",
+      "purl": "pkg:deb/debian/libegl-mesa0@25.0.7-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libegl1",
+      "version": "1.7.0-1+b2",
+      "purl": "pkg:deb/debian/libegl1@1.7.0-1%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libelf1t64",
+      "version": "0.192-4",
+      "purl": "pkg:deb/debian/libelf1t64@0.192-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libepoxy0",
+      "version": "1.5.10-2",
+      "purl": "pkg:deb/debian/libepoxy0@1.5.10-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libevdev2",
+      "version": "1.13.4+dfsg-1",
+      "purl": "pkg:deb/debian/libevdev2@1.13.4%2Bdfsg-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libexpat1",
+      "version": "2.8.3-1~deb13u1",
+      "purl": "pkg:deb/debian/libexpat1@2.8.3-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libext2fs2t64",
+      "version": "1.47.2-3+b12",
+      "purl": "pkg:deb/debian/libext2fs2t64@1.47.2-3%2Bb12?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libfdisk1",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/libfdisk1@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libffi8",
+      "version": "3.4.8-2",
+      "purl": "pkg:deb/debian/libffi8@3.4.8-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libflite1",
+      "version": "2.2-7",
+      "purl": "pkg:deb/debian/libflite1@2.2-7?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libfontconfig1",
+      "version": "2.15.0-2.3",
+      "purl": "pkg:deb/debian/libfontconfig1@2.15.0-2.3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libfontenc1",
+      "version": "1:1.1.8-1+b2",
+      "purl": "pkg:deb/debian/libfontenc1@1%3A1.1.8-1%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libfreetype6",
+      "version": "2.13.3+dfsg-1+deb13u1",
+      "purl": "pkg:deb/debian/libfreetype6@2.13.3%2Bdfsg-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libfribidi0",
+      "version": "1.0.16-1",
+      "purl": "pkg:deb/debian/libfribidi0@1.0.16-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libfuse3-4",
+      "version": "3.17.2-3",
+      "purl": "pkg:deb/debian/libfuse3-4@3.17.2-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgav1-1",
+      "version": "0.19.0-3+b1",
+      "purl": "pkg:deb/debian/libgav1-1@0.19.0-3%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgbm1",
+      "version": "25.0.7-2+deb13u1",
+      "purl": "pkg:deb/debian/libgbm1@25.0.7-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgcc-s1",
+      "version": "14.2.0-19",
+      "purl": "pkg:deb/debian/libgcc-s1@14.2.0-19?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgcrypt20",
+      "version": "1.11.0-7+deb13u1",
+      "purl": "pkg:deb/debian/libgcrypt20@1.11.0-7%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgl1",
+      "version": "1.7.0-1+b2",
+      "purl": "pkg:deb/debian/libgl1@1.7.0-1%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgl1-mesa-dri",
+      "version": "25.0.7-2+deb13u1",
+      "purl": "pkg:deb/debian/libgl1-mesa-dri@25.0.7-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgles2",
+      "version": "1.7.0-1+b2",
+      "purl": "pkg:deb/debian/libgles2@1.7.0-1%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libglib2.0-0t64",
+      "version": "2.84.4-3~deb13u5",
+      "purl": "pkg:deb/debian/libglib2.0-0t64@2.84.4-3~deb13u5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libglvnd0",
+      "version": "1.7.0-1+b2",
+      "purl": "pkg:deb/debian/libglvnd0@1.7.0-1%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libglx-mesa0",
+      "version": "25.0.7-2+deb13u1",
+      "purl": "pkg:deb/debian/libglx-mesa0@25.0.7-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libglx0",
+      "version": "1.7.0-1+b2",
+      "purl": "pkg:deb/debian/libglx0@1.7.0-1%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgmp10",
+      "version": "2:6.3.0+dfsg-3",
+      "purl": "pkg:deb/debian/libgmp10@2%3A6.3.0%2Bdfsg-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgnutls30t64",
+      "version": "3.8.9-3+deb13u4",
+      "purl": "pkg:deb/debian/libgnutls30t64@3.8.9-3%2Bdeb13u4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgpg-error0",
+      "version": "1.51-4",
+      "purl": "pkg:deb/debian/libgpg-error0@1.51-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgraphite2-3",
+      "version": "1.3.14-2+deb13u1",
+      "purl": "pkg:deb/debian/libgraphite2-3@1.3.14-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgssapi-krb5-2",
+      "version": "1.21.3-5+deb13u1",
+      "purl": "pkg:deb/debian/libgssapi-krb5-2@1.21.3-5%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgssdp-1.6-0",
+      "version": "1.6.4-1~deb13u1",
+      "purl": "pkg:deb/debian/libgssdp-1.6-0@1.6.4-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgstreamer-gl1.0-0",
+      "version": "1.26.2-1+deb13u1",
+      "purl": "pkg:deb/debian/libgstreamer-gl1.0-0@1.26.2-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgstreamer-plugins-bad1.0-0",
+      "version": "1.26.2-3+deb13u3",
+      "purl": "pkg:deb/debian/libgstreamer-plugins-bad1.0-0@1.26.2-3%2Bdeb13u3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgstreamer-plugins-base1.0-0",
+      "version": "1.26.2-1+deb13u1",
+      "purl": "pkg:deb/debian/libgstreamer-plugins-base1.0-0@1.26.2-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgstreamer1.0-0",
+      "version": "1.26.2-2",
+      "purl": "pkg:deb/debian/libgstreamer1.0-0@1.26.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgudev-1.0-0",
+      "version": "238-6",
+      "purl": "pkg:deb/debian/libgudev-1.0-0@238-6?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgupnp-1.6-0",
+      "version": "1.6.8-2",
+      "purl": "pkg:deb/debian/libgupnp-1.6-0@1.6.8-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libgupnp-igd-1.6-0",
+      "version": "1.6.0-4+b1",
+      "purl": "pkg:deb/debian/libgupnp-igd-1.6-0@1.6.0-4%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libharfbuzz-icu0",
+      "version": "10.2.0-1+deb13u1",
+      "purl": "pkg:deb/debian/libharfbuzz-icu0@10.2.0-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libharfbuzz0b",
+      "version": "10.2.0-1+deb13u1",
+      "purl": "pkg:deb/debian/libharfbuzz0b@10.2.0-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libhidapi-hidraw0",
+      "version": "0.14.0-1+b2",
+      "purl": "pkg:deb/debian/libhidapi-hidraw0@0.14.0-1%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libhogweed6t64",
+      "version": "3.10.1-1",
+      "purl": "pkg:deb/debian/libhogweed6t64@3.10.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libhwy1t64",
+      "version": "1.2.0-2+b2",
+      "purl": "pkg:deb/debian/libhwy1t64@1.2.0-2%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libice6",
+      "version": "2:1.1.1-1",
+      "purl": "pkg:deb/debian/libice6@2%3A1.1.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libicu76",
+      "version": "76.1-4",
+      "purl": "pkg:deb/debian/libicu76@76.1-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libidn2-0",
+      "version": "2.3.8-2",
+      "purl": "pkg:deb/debian/libidn2-0@2.3.8-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libinput-bin",
+      "version": "1.28.1-1+deb13u1",
+      "purl": "pkg:deb/debian/libinput-bin@1.28.1-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libinput10",
+      "version": "1.28.1-1+deb13u1",
+      "purl": "pkg:deb/debian/libinput10@1.28.1-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libjansson4",
+      "version": "2.14-2+b3",
+      "purl": "pkg:deb/debian/libjansson4@2.14-2%2Bb3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libjpeg62-turbo",
+      "version": "1:2.1.5-4",
+      "purl": "pkg:deb/debian/libjpeg62-turbo@1%3A2.1.5-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libjson-c5",
+      "version": "0.18+ds-1",
+      "purl": "pkg:deb/debian/libjson-c5@0.18%2Bds-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libjxl0.11",
+      "version": "0.11.2-0.1~deb13u2",
+      "purl": "pkg:deb/debian/libjxl0.11@0.11.2-0.1~deb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libk5crypto3",
+      "version": "1.21.3-5+deb13u1",
+      "purl": "pkg:deb/debian/libk5crypto3@1.21.3-5%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libkeyutils1",
+      "version": "1.6.3-6",
+      "purl": "pkg:deb/debian/libkeyutils1@1.6.3-6?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libklibc",
+      "version": "2.0.14-1",
+      "purl": "pkg:deb/debian/libklibc@2.0.14-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libkmod2",
+      "version": "34.2-2",
+      "purl": "pkg:deb/debian/libkmod2@34.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libkrb5-3",
+      "version": "1.21.3-5+deb13u1",
+      "purl": "pkg:deb/debian/libkrb5-3@1.21.3-5%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libkrb5support0",
+      "version": "1.21.3-5+deb13u1",
+      "purl": "pkg:deb/debian/libkrb5support0@1.21.3-5%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "liblastlog2-2",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "liblcms2-2",
+      "version": "2.16-2+deb13u2",
+      "purl": "pkg:deb/debian/liblcms2-2@2.16-2%2Bdeb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libldap2",
+      "version": "2.6.10+dfsg-1",
+      "purl": "pkg:deb/debian/libldap2@2.6.10%2Bdfsg-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libliftoff0",
+      "version": "0.5.0-1.1",
+      "purl": "pkg:deb/debian/libliftoff0@0.5.0-1.1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libllvm19",
+      "version": "1:19.1.7-3+b1",
+      "purl": "pkg:deb/debian/libllvm19@1%3A19.1.7-3%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "liblocale-gettext-perl",
+      "version": "1.07-7+b1",
+      "purl": "pkg:deb/debian/liblocale-gettext-perl@1.07-7%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "perl"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "liblz4-1",
+      "version": "1.10.0-4",
+      "purl": "pkg:deb/debian/liblz4-1@1.10.0-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "liblzma5",
+      "version": "5.8.1-1+deb13u1",
+      "purl": "pkg:deb/debian/liblzma5@5.8.1-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libmanette-0.2-0",
+      "version": "0.2.12-1",
+      "purl": "pkg:deb/debian/libmanette-0.2-0@0.2.12-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libmd0",
+      "version": "1.1.0-2+b1",
+      "purl": "pkg:deb/debian/libmd0@1.1.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libmm-glib0",
+      "version": "1.24.0-1+deb13u1",
+      "purl": "pkg:deb/debian/libmm-glib0@1.24.0-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libmnl0",
+      "version": "1.0.5-3",
+      "purl": "pkg:deb/debian/libmnl0@1.0.5-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libmount1",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libmtdev1t64",
+      "version": "1.1.7-1",
+      "purl": "pkg:deb/debian/libmtdev1t64@1.1.7-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libncursesw6",
+      "version": "6.5+20250216-2",
+      "purl": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libndp0",
+      "version": "1.9-1+b1",
+      "purl": "pkg:deb/debian/libndp0@1.9-1%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnettle8t64",
+      "version": "3.10.1-1",
+      "purl": "pkg:deb/debian/libnettle8t64@3.10.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnewt0.52",
+      "version": "0.52.25-1",
+      "purl": "pkg:deb/debian/libnewt0.52@0.52.25-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnftables1",
+      "version": "1.1.3-1",
+      "purl": "pkg:deb/debian/libnftables1@1.1.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnftnl11",
+      "version": "1.2.9-1",
+      "purl": "pkg:deb/debian/libnftnl11@1.2.9-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnghttp2-14",
+      "version": "1.64.0-1.1+deb13u1",
+      "purl": "pkg:deb/debian/libnghttp2-14@1.64.0-1.1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnghttp3-9",
+      "version": "1.8.0-1",
+      "purl": "pkg:deb/debian/libnghttp3-9@1.8.0-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libngtcp2-16",
+      "version": "1.11.0-1+deb13u1",
+      "purl": "pkg:deb/debian/libngtcp2-16@1.11.0-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libngtcp2-crypto-gnutls8",
+      "version": "1.11.0-1+deb13u1",
+      "purl": "pkg:deb/debian/libngtcp2-crypto-gnutls8@1.11.0-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnice10",
+      "version": "0.1.22-1",
+      "purl": "pkg:deb/debian/libnice10@0.1.22-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnl-3-200",
+      "version": "3.7.0-2",
+      "purl": "pkg:deb/debian/libnl-3-200@3.7.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnl-genl-3-200",
+      "version": "3.7.0-2",
+      "purl": "pkg:deb/debian/libnl-genl-3-200@3.7.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnl-route-3-200",
+      "version": "3.7.0-2",
+      "purl": "pkg:deb/debian/libnl-route-3-200@3.7.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libnm0",
+      "version": "1.52.1-1",
+      "purl": "pkg:deb/debian/libnm0@1.52.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "liborc-0.4-0t64",
+      "version": "1:0.4.41-1",
+      "purl": "pkg:deb/debian/liborc-0.4-0t64@1%3A0.4.41-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libp11-kit0",
+      "version": "0.25.5-3",
+      "purl": "pkg:deb/debian/libp11-kit0@0.25.5-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpam-modules",
+      "version": "1.7.0-5",
+      "purl": "pkg:deb/debian/libpam-modules@1.7.0-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpam-modules-bin",
+      "version": "1.7.0-5",
+      "purl": "pkg:deb/debian/libpam-modules-bin@1.7.0-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpam-runtime",
+      "version": "1.7.0-5",
+      "purl": "pkg:deb/debian/libpam-runtime@1.7.0-5?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpam-systemd",
+      "version": "257.13-1~deb13u1",
+      "purl": "pkg:deb/debian/libpam-systemd@257.13-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpam0g",
+      "version": "1.7.0-5",
+      "purl": "pkg:deb/debian/libpam0g@1.7.0-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpango-1.0-0",
+      "version": "1.56.3-1",
+      "purl": "pkg:deb/debian/libpango-1.0-0@1.56.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpangocairo-1.0-0",
+      "version": "1.56.3-1",
+      "purl": "pkg:deb/debian/libpangocairo-1.0-0@1.56.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpangoft2-1.0-0",
+      "version": "1.56.3-1",
+      "purl": "pkg:deb/debian/libpangoft2-1.0-0@1.56.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libparted2t64",
+      "version": "3.6-5",
+      "purl": "pkg:deb/debian/libparted2t64@3.6-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpci3",
+      "version": "1:3.13.0-2",
+      "purl": "pkg:deb/debian/libpci3@1%3A3.13.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpciaccess0",
+      "version": "0.17-3+b3",
+      "purl": "pkg:deb/debian/libpciaccess0@0.17-3%2Bb3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpcre2-8-0",
+      "version": "10.46-1~deb13u2",
+      "purl": "pkg:deb/debian/libpcre2-8-0@10.46-1~deb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpcsclite1",
+      "version": "2.3.3-1",
+      "purl": "pkg:deb/debian/libpcsclite1@2.3.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpixman-1-0",
+      "version": "0.44.0-3",
+      "purl": "pkg:deb/debian/libpixman-1-0@0.44.0-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libplymouth5",
+      "version": "24.004.60-5",
+      "purl": "pkg:deb/debian/libplymouth5@24.004.60-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpng16-16t64",
+      "version": "1.6.48-1+deb13u5",
+      "purl": "pkg:deb/debian/libpng16-16t64@1.6.48-1%2Bdeb13u5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpopt0",
+      "version": "1.19+dfsg-2",
+      "purl": "pkg:deb/debian/libpopt0@1.19%2Bdfsg-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libproc2-0",
+      "version": "2:4.0.4-9",
+      "purl": "pkg:deb/debian/libproc2-0@2%3A4.0.4-9?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libproxy1v5",
+      "version": "0.5.9-1",
+      "purl": "pkg:deb/debian/libproxy1v5@0.5.9-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libpsl5t64",
+      "version": "0.21.2-1.1+b1",
+      "purl": "pkg:deb/debian/libpsl5t64@0.21.2-1.1%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "librav1e0.7",
+      "version": "0.7.1-9+b2",
+      "purl": "pkg:deb/debian/librav1e0.7@0.7.1-9%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libreadline8t64",
+      "version": "8.2-6",
+      "purl": "pkg:deb/debian/libreadline8t64@8.2-6?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "librtmp1",
+      "version": "2.4+20151223.gitfa8646d.1-2+b5",
+      "purl": "pkg:deb/debian/librtmp1@2.4%2B20151223.gitfa8646d.1-2%2Bb5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsasl2-2",
+      "version": "2.1.28+dfsg1-9",
+      "purl": "pkg:deb/debian/libsasl2-2@2.1.28%2Bdfsg1-9?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsasl2-modules-db",
+      "version": "2.1.28+dfsg1-9",
+      "purl": "pkg:deb/debian/libsasl2-modules-db@2.1.28%2Bdfsg1-9?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libseat1",
+      "version": "0.9.1-1",
+      "purl": "pkg:deb/debian/libseat1@0.9.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libseccomp2",
+      "version": "2.6.0-2",
+      "purl": "pkg:deb/debian/libseccomp2@2.6.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libselinux1",
+      "version": "3.8.1-1",
+      "purl": "pkg:deb/debian/libselinux1@3.8.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsemanage-common",
+      "version": "3.8.1-1",
+      "purl": "pkg:deb/debian/libsemanage-common@3.8.1-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsemanage2",
+      "version": "3.8.1-1",
+      "purl": "pkg:deb/debian/libsemanage2@3.8.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsensors-config",
+      "version": "1:3.6.2-2",
+      "purl": "pkg:deb/debian/libsensors-config@1%3A3.6.2-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsensors5",
+      "version": "1:3.6.2-2",
+      "purl": "pkg:deb/debian/libsensors5@1%3A3.6.2-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsepol2",
+      "version": "3.8.1-1",
+      "purl": "pkg:deb/debian/libsepol2@3.8.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsharpyuv0",
+      "version": "1.5.0-0.1",
+      "purl": "pkg:deb/debian/libsharpyuv0@1.5.0-0.1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libslang2",
+      "version": "2.3.3-5+b2",
+      "purl": "pkg:deb/debian/libslang2@2.3.3-5%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsm6",
+      "version": "2:1.2.6-1",
+      "purl": "pkg:deb/debian/libsm6@2%3A1.2.6-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsmartcols1",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsoup-3.0-0",
+      "version": "3.6.5-3",
+      "purl": "pkg:deb/debian/libsoup-3.0-0@3.6.5-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsoup-3.0-common",
+      "version": "3.6.5-3",
+      "purl": "pkg:deb/debian/libsoup-3.0-common@3.6.5-3?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "devel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsqlite3-0",
+      "version": "3.46.1-7+deb13u2",
+      "purl": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libss2",
+      "version": "1.47.2-3+b12",
+      "purl": "pkg:deb/debian/libss2@1.47.2-3%2Bb12?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libssh2-1t64",
+      "version": "1.11.1-1+deb13u2",
+      "purl": "pkg:deb/debian/libssh2-1t64@1.11.1-1%2Bdeb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libssl3t64",
+      "version": "3.5.7-1~deb13u2",
+      "purl": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libstdc++6",
+      "version": "14.2.0-19",
+      "purl": "pkg:deb/debian/libstdc%2B%2B6@14.2.0-19?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsvtav1enc2",
+      "version": "2.3.0+dfsg-1",
+      "purl": "pkg:deb/debian/libsvtav1enc2@2.3.0%2Bdfsg-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsystemd-shared",
+      "version": "257.13-1~deb13u1",
+      "purl": "pkg:deb/debian/libsystemd-shared@257.13-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libsystemd0",
+      "version": "257.13-1~deb13u1",
+      "purl": "pkg:deb/debian/libsystemd0@257.13-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libtasn1-6",
+      "version": "4.20.0-2+deb13u1",
+      "purl": "pkg:deb/debian/libtasn1-6@4.20.0-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libteamdctl0",
+      "version": "1.31-1+b2",
+      "purl": "pkg:deb/debian/libteamdctl0@1.31-1%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libtext-charwidth-perl",
+      "version": "0.04-11+b4",
+      "purl": "pkg:deb/debian/libtext-charwidth-perl@0.04-11%2Bb4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "perl"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libtext-iconv-perl",
+      "version": "1.7-8+b4",
+      "purl": "pkg:deb/debian/libtext-iconv-perl@1.7-8%2Bb4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "perl"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libtext-wrapi18n-perl",
+      "version": "0.06-10",
+      "purl": "pkg:deb/debian/libtext-wrapi18n-perl@0.06-10?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "perl"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libthai-data",
+      "version": "0.1.29-2",
+      "purl": "pkg:deb/debian/libthai-data@0.1.29-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libthai0",
+      "version": "0.1.29-2+b1",
+      "purl": "pkg:deb/debian/libthai0@0.1.29-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libtinfo6",
+      "version": "6.5+20250216-2",
+      "purl": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libtirpc-common",
+      "version": "1.3.6+ds-1",
+      "purl": "pkg:deb/debian/libtirpc-common@1.3.6%2Bds-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libtirpc3t64",
+      "version": "1.3.6+ds-1",
+      "purl": "pkg:deb/debian/libtirpc3t64@1.3.6%2Bds-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libudev1",
+      "version": "257.13-1~deb13u1",
+      "purl": "pkg:deb/debian/libudev1@257.13-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libunistring5",
+      "version": "1.3-2",
+      "purl": "pkg:deb/debian/libunistring5@1.3-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libusb-1.0-0",
+      "version": "2:1.0.28-1",
+      "purl": "pkg:deb/debian/libusb-1.0-0@2%3A1.0.28-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libuuid1",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libva-drm2",
+      "version": "2.22.0-3",
+      "purl": "pkg:deb/debian/libva-drm2@2.22.0-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libva2",
+      "version": "2.22.0-3",
+      "purl": "pkg:deb/debian/libva2@2.22.0-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libvulkan1",
+      "version": "1.4.309.0-1",
+      "purl": "pkg:deb/debian/libvulkan1@1.4.309.0-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwacom-common",
+      "version": "2.14.0-1",
+      "purl": "pkg:deb/debian/libwacom-common@2.14.0-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwacom9",
+      "version": "2.14.0-1",
+      "purl": "pkg:deb/debian/libwacom9@2.14.0-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwayland-client0",
+      "version": "1.23.1-3",
+      "purl": "pkg:deb/debian/libwayland-client0@1.23.1-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwayland-cursor0",
+      "version": "1.23.1-3",
+      "purl": "pkg:deb/debian/libwayland-cursor0@1.23.1-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwayland-egl1",
+      "version": "1.23.1-3",
+      "purl": "pkg:deb/debian/libwayland-egl1@1.23.1-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwayland-server0",
+      "version": "1.23.1-3",
+      "purl": "pkg:deb/debian/libwayland-server0@1.23.1-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwebp7",
+      "version": "1.5.0-0.1",
+      "purl": "pkg:deb/debian/libwebp7@1.5.0-0.1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwebpdemux2",
+      "version": "1.5.0-0.1",
+      "purl": "pkg:deb/debian/libwebpdemux2@1.5.0-0.1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwebpmux3",
+      "version": "1.5.0-0.1",
+      "purl": "pkg:deb/debian/libwebpmux3@1.5.0-0.1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwlroots-0.18",
+      "version": "0.18.2-3",
+      "purl": "pkg:deb/debian/libwlroots-0.18@0.18.2-3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwoff1",
+      "version": "1.0.2-2+b2",
+      "purl": "pkg:deb/debian/libwoff1@1.0.2-2%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwpe-1.0-1",
+      "version": "1.16.2-1",
+      "purl": "pkg:deb/debian/libwpe-1.0-1@1.16.2-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwpebackend-fdo-1.0-1",
+      "version": "1.16.0-1",
+      "purl": "pkg:deb/debian/libwpebackend-fdo-1.0-1@1.16.0-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libwpewebkit-2.0-1",
+      "version": "2.48.3-1",
+      "purl": "pkg:deb/debian/libwpewebkit-2.0-1@2.48.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libx11-6",
+      "version": "2:1.8.12-1",
+      "purl": "pkg:deb/debian/libx11-6@2%3A1.8.12-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libx11-data",
+      "version": "2:1.8.12-1",
+      "purl": "pkg:deb/debian/libx11-data@2%3A1.8.12-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "x11"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libx11-xcb1",
+      "version": "2:1.8.12-1",
+      "purl": "pkg:deb/debian/libx11-xcb1@2%3A1.8.12-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxau6",
+      "version": "1:1.0.11-1",
+      "purl": "pkg:deb/debian/libxau6@1%3A1.0.11-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxaw7",
+      "version": "2:1.0.16-1",
+      "purl": "pkg:deb/debian/libxaw7@2%3A1.0.16-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-composite0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-composite0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-dri3-0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-dri3-0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-errors0",
+      "version": "1.0.1-4",
+      "purl": "pkg:deb/debian/libxcb-errors0@1.0.1-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-ewmh2",
+      "version": "0.4.2-1",
+      "purl": "pkg:deb/debian/libxcb-ewmh2@0.4.2-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-glx0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-glx0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-icccm4",
+      "version": "0.4.2-1",
+      "purl": "pkg:deb/debian/libxcb-icccm4@0.4.2-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-present0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-present0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-randr0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-randr0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-render-util0",
+      "version": "0.3.10-1",
+      "purl": "pkg:deb/debian/libxcb-render-util0@0.3.10-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-render0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-render0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-res0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-res0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-shm0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-shm0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-sync1",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-sync1@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-xfixes0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-xfixes0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-xinput0",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-xinput0@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb-xkb1",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb-xkb1@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcb1",
+      "version": "1.17.0-2+b1",
+      "purl": "pkg:deb/debian/libxcb1@1.17.0-2%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxcvt0",
+      "version": "0.1.3-1",
+      "purl": "pkg:deb/debian/libxcvt0@0.1.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxdmcp6",
+      "version": "1:1.1.5-1",
+      "purl": "pkg:deb/debian/libxdmcp6@1%3A1.1.5-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxext6",
+      "version": "2:1.3.4-1+b3",
+      "purl": "pkg:deb/debian/libxext6@2%3A1.3.4-1%2Bb3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxfont2",
+      "version": "1:2.0.6-1+deb13u1",
+      "purl": "pkg:deb/debian/libxfont2@1%3A2.0.6-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxkbcommon-x11-0",
+      "version": "1.7.0-2",
+      "purl": "pkg:deb/debian/libxkbcommon-x11-0@1.7.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxkbcommon0",
+      "version": "1.7.0-2",
+      "purl": "pkg:deb/debian/libxkbcommon0@1.7.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxkbfile1",
+      "version": "1:1.1.0-1+b4",
+      "purl": "pkg:deb/debian/libxkbfile1@1%3A1.1.0-1%2Bb4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxml2",
+      "version": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+      "purl": "pkg:deb/debian/libxml2@2.12.7%2Bdfsg%2Breally2.9.14-2.1%2Bdeb13u3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxmu6",
+      "version": "2:1.1.3-3+b4",
+      "purl": "pkg:deb/debian/libxmu6@2%3A1.1.3-3%2Bb4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxpm4",
+      "version": "1:3.5.17-1+deb13u1",
+      "purl": "pkg:deb/debian/libxpm4@1%3A3.5.17-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxrandr2",
+      "version": "2:1.5.4-1+b3",
+      "purl": "pkg:deb/debian/libxrandr2@2%3A1.5.4-1%2Bb3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxrender1",
+      "version": "1:0.9.12-1",
+      "purl": "pkg:deb/debian/libxrender1@1%3A0.9.12-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxshmfence1",
+      "version": "1.3.3-1",
+      "purl": "pkg:deb/debian/libxshmfence1@1.3.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxslt1.1",
+      "version": "1.1.35-1.2+deb13u3",
+      "purl": "pkg:deb/debian/libxslt1.1@1.1.35-1.2%2Bdeb13u3?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxt6t64",
+      "version": "1:1.2.1-1.2+b2",
+      "purl": "pkg:deb/debian/libxt6t64@1%3A1.2.1-1.2%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxtables12",
+      "version": "1.8.11-2",
+      "purl": "pkg:deb/debian/libxtables12@1.8.11-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxxf86vm1",
+      "version": "1:1.1.4-1+b4",
+      "purl": "pkg:deb/debian/libxxf86vm1@1%3A1.1.4-1%2Bb4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libxxhash0",
+      "version": "0.8.3-2",
+      "purl": "pkg:deb/debian/libxxhash0@0.8.3-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libyuv0",
+      "version": "0.0.1904.20250204-1",
+      "purl": "pkg:deb/debian/libyuv0@0.0.1904.20250204-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libz3-4",
+      "version": "4.13.3-1",
+      "purl": "pkg:deb/debian/libz3-4@4.13.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "libzstd1",
+      "version": "1.5.7+dfsg-1",
+      "purl": "pkg:deb/debian/libzstd1@1.5.7%2Bdfsg-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "linux-base",
+      "version": "4.12.1",
+      "purl": "pkg:deb/debian/linux-base@4.12.1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "linux-image-6.12.107+deb13-amd64",
+      "version": "6.12.107-1",
+      "purl": "pkg:deb/debian/linux-image-6.12.107%2Bdeb13-amd64@6.12.107-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "linux-image-amd64",
+      "version": "6.12.107-1",
+      "purl": "pkg:deb/debian/linux-image-amd64@6.12.107-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "linux-sysctl-defaults",
+      "version": "4.12.1",
+      "purl": "pkg:deb/debian/linux-sysctl-defaults@4.12.1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "kernel"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "live-boot",
+      "version": "1:20250815~deb13u1",
+      "purl": "pkg:deb/debian/live-boot@1%3A20250815~deb13u1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "live-boot-initramfs-tools",
+      "version": "1:20250815~deb13u1",
+      "purl": "pkg:deb/debian/live-boot-initramfs-tools@1%3A20250815~deb13u1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "locales",
+      "version": "2.41-12+deb13u4",
+      "purl": "pkg:deb/debian/locales@2.41-12%2Bdeb13u4?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "localization"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "login",
+      "version": "1:4.16.0-2+really2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/login@1%3A4.16.0-2%2Breally2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "login.defs",
+      "version": "1:4.17.4-2",
+      "purl": "pkg:deb/debian/login.defs@1%3A4.17.4-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "logrotate",
+      "version": "3.22.0-1",
+      "purl": "pkg:deb/debian/logrotate@3.22.0-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "logsave",
+      "version": "1.47.2-3+b12",
+      "purl": "pkg:deb/debian/logsave@1.47.2-3%2Bb12?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "mawk",
+      "version": "1.3.4.20250131-1",
+      "purl": "pkg:deb/debian/mawk@1.3.4.20250131-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "interpreters"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "mesa-libgallium",
+      "version": "25.0.7-2+deb13u1",
+      "purl": "pkg:deb/debian/mesa-libgallium@25.0.7-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "mount",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/mount@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "mtools",
+      "version": "4.0.48-1",
+      "purl": "pkg:deb/debian/mtools@4.0.48-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "otherosfs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "nano",
+      "version": "8.4-1+deb13u1",
+      "purl": "pkg:deb/debian/nano@8.4-1%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "editors"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "ncurses-base",
+      "version": "6.5+20250216-2",
+      "purl": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "ncurses-bin",
+      "version": "6.5+20250216-2",
+      "purl": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "netbase",
+      "version": "6.5",
+      "purl": "pkg:deb/debian/netbase@6.5?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "network-manager",
+      "version": "1.52.1-1",
+      "purl": "pkg:deb/debian/network-manager@1.52.1-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "nftables",
+      "version": "1.1.3-1",
+      "purl": "pkg:deb/debian/nftables@1.1.3-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "openssl",
+      "version": "3.5.7-1~deb13u2",
+      "purl": "pkg:deb/debian/openssl@3.5.7-1~deb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "openssl-provider-legacy",
+      "version": "3.5.7-1~deb13u2",
+      "purl": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "parted",
+      "version": "3.6-5",
+      "purl": "pkg:deb/debian/parted@3.6-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "passwd",
+      "version": "1:4.17.4-2",
+      "purl": "pkg:deb/debian/passwd@1%3A4.17.4-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "pci.ids",
+      "version": "0.0~2025.06.09-1",
+      "purl": "pkg:deb/debian/pci.ids@0.0~2025.06.09-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "pciutils",
+      "version": "1:3.13.0-2",
+      "purl": "pkg:deb/debian/pciutils@1%3A3.13.0-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "perl-base",
+      "version": "5.40.1-6+deb13u1",
+      "purl": "pkg:deb/debian/perl-base@5.40.1-6%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "perl"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "plymouth",
+      "version": "24.004.60-5",
+      "purl": "pkg:deb/debian/plymouth@24.004.60-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "plymouth-label",
+      "version": "24.004.60-5",
+      "purl": "pkg:deb/debian/plymouth-label@24.004.60-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "plymouth-themes",
+      "version": "24.004.60-5",
+      "purl": "pkg:deb/debian/plymouth-themes@24.004.60-5?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "procps",
+      "version": "2:4.0.4-9",
+      "purl": "pkg:deb/debian/procps@2%3A4.0.4-9?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "readline-common",
+      "version": "8.2-6",
+      "purl": "pkg:deb/debian/readline-common@8.2-6?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "rfkill",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/rfkill@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "sed",
+      "version": "4.9-2+deb13u1",
+      "purl": "pkg:deb/debian/sed@4.9-2%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "sensible-utils",
+      "version": "0.0.25",
+      "purl": "pkg:deb/debian/sensible-utils@0.0.25?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "shared-mime-info",
+      "version": "2.4-5+b2",
+      "purl": "pkg:deb/debian/shared-mime-info@2.4-5%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "misc"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "sqv",
+      "version": "1.3.0-3+b2",
+      "purl": "pkg:deb/debian/sqv@1.3.0-3%2Bb2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "systemd",
+      "version": "257.13-1~deb13u1",
+      "purl": "pkg:deb/debian/systemd@257.13-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "systemd-resolved",
+      "version": "257.13-1~deb13u1",
+      "purl": "pkg:deb/debian/systemd-resolved@257.13-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "systemd-sysv",
+      "version": "257.13-1~deb13u1",
+      "purl": "pkg:deb/debian/systemd-sysv@257.13-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "sysvinit-utils",
+      "version": "3.14-4",
+      "purl": "pkg:deb/debian/sysvinit-utils@3.14-4?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "tar",
+      "version": "1.35+dfsg-3.1",
+      "purl": "pkg:deb/debian/tar@1.35%2Bdfsg-3.1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "tzdata",
+      "version": "2026c-0+deb13u1",
+      "purl": "pkg:deb/debian/tzdata@2026c-0%2Bdeb13u1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "localization"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "udev",
+      "version": "257.13-1~deb13u1",
+      "purl": "pkg:deb/debian/udev@257.13-1~deb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "usbutils",
+      "version": "1:018-2",
+      "purl": "pkg:deb/debian/usbutils@1%3A018-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "util-linux",
+      "version": "2.41.5-0+deb13u1",
+      "purl": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "vim-common",
+      "version": "2:9.1.1230-2",
+      "purl": "pkg:deb/debian/vim-common@2%3A9.1.1230-2?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "editors"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "vim-tiny",
+      "version": "2:9.1.1230-2",
+      "purl": "pkg:deb/debian/vim-tiny@2%3A9.1.1230-2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "editors"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "whiptail",
+      "version": "0.52.25-1",
+      "purl": "pkg:deb/debian/whiptail@0.52.25-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "utils"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "wireless-regdb",
+      "version": "2026.05.30-1~deb13u1",
+      "purl": "pkg:deb/debian/wireless-regdb@2026.05.30-1~deb13u1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "wpasupplicant",
+      "version": "2:2.10-24",
+      "purl": "pkg:deb/debian/wpasupplicant@2%3A2.10-24?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "net"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "x11-common",
+      "version": "1:7.7+24+deb13u1",
+      "purl": "pkg:deb/debian/x11-common@1%3A7.7%2B24%2Bdeb13u1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "x11"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "x11-xkb-utils",
+      "version": "7.7+9",
+      "purl": "pkg:deb/debian/x11-xkb-utils@7.7%2B9?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "x11"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "xdg-dbus-proxy",
+      "version": "0.1.6-1+deb13u2",
+      "purl": "pkg:deb/debian/xdg-dbus-proxy@0.1.6-1%2Bdeb13u2?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "admin"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "xkb-data",
+      "version": "2.42-1",
+      "purl": "pkg:deb/debian/xkb-data@2.42-1?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "x11"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "xserver-common",
+      "version": "2:21.1.16-1.3+deb13u3",
+      "purl": "pkg:deb/debian/xserver-common@2%3A21.1.16-1.3%2Bdeb13u3?arch=all&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "x11"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "xwayland",
+      "version": "2:24.1.6-1",
+      "purl": "pkg:deb/debian/xwayland@2%3A24.1.6-1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "x11"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "name": "zlib1g",
+      "version": "1:1.3.dfsg+really1.3.1-1+b1",
+      "purl": "pkg:deb/debian/zlib1g@1%3A1.3.dfsg%2Breally1.3.1-1%2Bb1?arch=amd64&distro=debian-trixie",
+      "properties": [
+        {
+          "name": "oubliette:origin",
+          "value": "installed in the installer image's root filesystem"
+        },
+        {
+          "name": "oubliette:debian-section",
+          "value": "libs"
+        }
+      ]
     }
   ]
 }
