@@ -177,6 +177,25 @@ GRUB_MODULES=(
 # nothing is lost where it is absent.
 GRUB_MODULES_OPTIONAL=(efi_uga)
 
+# Both compression knobs checked here, before the bootstrap. They are first used by
+# mksquashfs, which runs after twenty-odd minutes of installing a Debian system, and that
+# is when `-Xcompression-level abc` used to fail -- with mksquashfs's own message, naming
+# neither the variable nor what it accepts. zstd is the default and gets its real range;
+# the others get the one check that is cheap to be sure of.
+case "$OUBLIETTE_COMPRESSION" in
+    gzip | lzo | lz4 | xz | zstd) ;;
+    *) die "OUBLIETTE_COMPRESSION must be gzip, lzo, lz4, xz or zstd, \
+not '$OUBLIETTE_COMPRESSION'" ;;
+esac
+case "$OUBLIETTE_COMPRESSION_LEVEL" in
+    *[!0-9]* | '') die "OUBLIETTE_COMPRESSION_LEVEL must be a whole number, \
+not '$OUBLIETTE_COMPRESSION_LEVEL'" ;;
+esac
+if [ "$OUBLIETTE_COMPRESSION" = zstd ] &&
+    { [ "$OUBLIETTE_COMPRESSION_LEVEL" -lt 1 ] || [ "$OUBLIETTE_COMPRESSION_LEVEL" -gt 22 ]; }; then
+    die "OUBLIETTE_COMPRESSION_LEVEL for zstd is 1 to 22, not $OUBLIETTE_COMPRESSION_LEVEL"
+fi
+
 [ "$(id -u)" = 0 ] || die "this needs root: mmdebstrap installs packages into a chroot."
 
 missing=()
