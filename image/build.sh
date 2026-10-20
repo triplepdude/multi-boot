@@ -177,6 +177,41 @@ GRUB_MODULES=(
 # nothing is lost where it is absent.
 GRUB_MODULES_OPTIONAL=(efi_uga)
 
+# The three switches must be 0 or 1. Each is compared against "1" where it is used,
+# so OUBLIETTE_FREE_FIRMWARE_ONLY=yes meant *off*: a full image with the non-free
+# firmware in it, built without a word for someone who had asked for the opposite, and
+# the value nobody would read as off was the easiest one to type.
+for switch in OUBLIETTE_FREE_FIRMWARE_ONLY OUBLIETTE_KEEP_WORK OUBLIETTE_REUSE_ROOT; do
+    case "${!switch}" in
+        0 | 1) ;;
+        *) die "$switch must be 0 or 1, not '${!switch}'" ;;
+    esac
+done
+
+# The volume id goes to xorriso at the very end, which is where a lowercase or over-long
+# one used to be complained about. ISO9660 allows up to 32 of A-Z, 0-9 and underscore,
+# and live-boot finds the medium by exactly this string.
+case "$OUBLIETTE_VOLID" in
+    *[!A-Z0-9_]* | '' | ?????????????????????????????????*)
+        die "OUBLIETTE_VOLID must be 1 to 32 characters of A-Z, 0-9 and _, \
+not '$OUBLIETTE_VOLID'" ;;
+esac
+
+# Every group named in OUBLIETTE_SKIP_GROUPS must be one packages.list declares. The
+# parser matches each package's group against the list by name, so a misspelled group
+# -- gui for ui -- matched nothing, skipped nothing, and built the full image in
+# silence; the only check was that some package survived.
+if [ -n "$OUBLIETTE_SKIP_GROUPS" ]; then
+    declared=$(grep -oE '^@[A-Za-z0-9_-]+' "$HERE/packages.list" | cut -c2- | tr '\n' ' ')
+    for wanted in ${OUBLIETTE_SKIP_GROUPS//,/ }; do
+        case " $declared " in
+            *" $wanted "*) ;;
+            *) die "OUBLIETTE_SKIP_GROUPS names '$wanted', which packages.list does not \
+declare. The groups are: ${declared% }" ;;
+        esac
+    done
+fi
+
 # Both compression knobs checked here, before the bootstrap. They are first used by
 # mksquashfs, which runs after twenty-odd minutes of installing a Debian system, and that
 # is when `-Xcompression-level abc` used to fail -- with mksquashfs's own message, naming
