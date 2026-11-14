@@ -14,6 +14,33 @@
 //! Echo is restored even if reading fails: a tool that leaves the user's terminal
 //! silent after an error is its own small disaster.
 //!
+//! # What a passphrase may contain
+//!
+//! Whatever source it comes from here, a passphrase is the bytes somebody will have to
+//! type at the boot prompt later, and the boot prompt is the narrowest reader in the
+//! system. `boot/initramfs/prompt.sh` reads one line from the console with
+//! `IFS= read -r`, or takes plymouth's answer, and hands the helper the bytes with no
+//! line ending. The console is in canonical mode, so Enter ends the line, a carriage
+//! return is turned into one on the way in, and the other control characters are acted
+//! on -- end of input, erase -- rather than passed along. So the only passphrases that
+//! can ever be typed at boot are single lines of printable characters.
+//!
+//! [`check`] is that rule, and the places where a passphrase is *chosen* apply it:
+//! [`read_all`] and [`read_confirmed`], which `provision` uses, and the installer's
+//! `start`, whose passphrases come from a web page rather than through this module.
+//! Before the rule, the readers stripped one line ending and took the rest as given,
+//! so "secret\r\r\n" -- a Windows text file converted twice -- sealed a container with
+//! a carriage return in its passphrase that no boot prompt could reproduce, and the
+//! helper is deliberately silent about why a passphrase did not match. The person
+//! found out after the wipe and the fill, with nothing to go on.
+//!
+//! [`read`], which `unlock` uses, is the one place a passphrase is presented rather
+//! than chosen, and it applies only the emptiness part. A container sealed before the
+//! rule existed, or by anything else, has to stay openable from a host: either the
+//! bytes match a slot or they do not, and the probe is what decides. `unlock` warns
+//! when the bytes break the rule, so that a carriage return left behind by a converted
+//! file is named rather than silently probed.
+//!
 //! # Line endings, and which line of a file counts
 //!
 //! Every reader here turns what it was given into the same bytes before anything else
@@ -47,9 +74,19 @@ pub enum PassphraseError {
     /// Reading failed.
     #[error("could not read a passphrase: {0}")]
     Io(#[from] std::io::Error),
-    /// The passphrase was empty.
-    #[error("an empty passphrase is not accepted")]
-    Empty,
+    /// The bytes break the rule in [`check`]; the clause says which byte and why.
+    #[error("the passphrase {0}")]
+    Refused(Refusal),
+    /// One line of a passphrase file breaks the rule in [`check`].
+    #[error("{path}, line {line}: the passphrase {why}")]
+    RefusedLine {
+        /// The path.
+        path: String,
+        /// The line's position in the file, blank lines counted, as an editor shows it.
+        line: usize,
+        /// Which byte, and why the boot prompt could not deliver it.
+        why: Refusal,
+    },
     /// A passphrase file has no line that is not blank.
     #[error("{path} holds no passphrase: every line in it is blank")]
     NoLines {
@@ -78,6 +115,82 @@ pub enum Source {
     File(std::path::PathBuf),
     /// Read the first line of stdin.
     Stdin,
+}
+
+/// What is wrong with a passphrase's bytes: the one rule every place that chooses a
+/// passphrase applies, and the reason, in the words the person reads.
+///
+/// Displays as the clause after a subject -- "contains a line break, which ..." -- so
+/// that the command-line tool can say "the passphrase contains ..." and the installer
+/// "the passphrase for the work container contains ...": the same rule in the same
+/// words, and the one difference between them is whose passphrase it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Nothing was left once the line ending was stripped.
+    Empty,
+    /// A line feed. Only a pipe or a file can put one inside a passphrase; the line
+    /// readers stop at the first, so this is reached through `read_all` and the
+    /// installer.
+    LineFeed,
+    /// A carriage return, anywhere in the bytes. One left at the end by "secret\r\r\n",
+    /// a Windows text file converted twice, is the way this was first seen.
+    CarriageReturn,
+    /// Any other ASCII control character: 0x00 to 0x1F, or 0x7F. Carries the byte so
+    /// the message can say which, and name a tab, the likely one.
+    Control(u8),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("is empty"),
+            Self::LineFeed => f.write_str(concat!(
+                "contains a line break, which the boot prompt could never deliver: it ",
+                "reads one line from the console, and Enter is what ends it",
+            )),
+            Self::CarriageReturn => f.write_str(concat!(
+                "contains a carriage return, which the boot prompt could never deliver: ",
+                "the console turns Enter into the end of the line, so no keystroke puts ",
+                "one inside a passphrase (a file with Windows line endings that was ",
+                "converted twice is the usual source of one)",
+            )),
+            Self::Control(b'\t') => f.write_str(concat!(
+                "contains a tab, which the boot prompt cannot be relied on to deliver: ",
+                "the console acts on control characters -- end of line, end of input, ",
+                "erase -- rather than passing them on",
+            )),
+            Self::Control(b) => write!(
+                f,
+                concat!(
+                    "contains a control character (byte 0x{:02X}), which the boot prompt ",
+                    "cannot be relied on to deliver: the console acts on control ",
+                    "characters -- end of line, end of input, erase -- rather than ",
+                    "passing them on",
+                ),
+                b
+            ),
+        }
+    }
+}
+
+/// Check that `bytes`, with their line ending already stripped, are a passphrase the
+/// boot prompt could deliver: not empty, and no control character.
+///
+/// The first offending byte decides, in byte order, so a message names one problem.
+/// The module comment has why the rule exists and where it is applied.
+pub fn check(bytes: &[u8]) -> Result<(), Refusal> {
+    if bytes.is_empty() {
+        return Err(Refusal::Empty);
+    }
+    for &b in bytes {
+        match b {
+            b'\n' => return Err(Refusal::LineFeed),
+            b'\r' => return Err(Refusal::CarriageReturn),
+            0x00..=0x1F | 0x7F => return Err(Refusal::Control(b)),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Strip one line ending from the end of `v`: one line feed, then one carriage return.
@@ -128,10 +241,13 @@ fn lines(raw: &[u8]) -> impl Iterator<Item = (usize, Zeroizing<Vec<u8>>)> + '_ {
 }
 
 /// A passphrase that arrived as one line, from a pipe or the terminal.
+///
+/// Only emptiness is refused here: this is on the path `unlock` reads through, and the
+/// module comment says why an opener takes the rest of the bytes as given.
 fn one_line(line: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, PassphraseError> {
     let line = Zeroizing::new(strip_line_ending(line));
     if line.is_empty() {
-        return Err(PassphraseError::Empty);
+        return Err(PassphraseError::Refused(Refusal::Empty));
     }
     Ok(line)
 }
@@ -150,9 +266,21 @@ fn one_line(line: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, PassphraseError> {
 /// comment syntax is deliberately not supported: `#` is a perfectly good passphrase
 /// character and silently dropping a line that starts with one would be worse than
 /// having no comments.
+///
+/// Every line is held to [`check`], and a refusal names the line, counted as an editor
+/// counts them: this is where a passphrase is chosen, and the module comment says what
+/// a stick sealed with the wrong bytes costs.
 pub fn read_all(path: &Path) -> Result<Vec<Zeroizing<Vec<u8>>>, PassphraseError> {
     let raw = read_file(path)?;
-    let out: Vec<Zeroizing<Vec<u8>>> = lines(&raw).map(|(_, line)| line).collect();
+    let mut out = Vec::new();
+    for (number, line) in lines(&raw) {
+        check(&line).map_err(|why| PassphraseError::RefusedLine {
+            path: path.display().to_string(),
+            line: number,
+            why,
+        })?;
+        out.push(line);
+    }
     if out.is_empty() {
         return Err(PassphraseError::NoLines {
             path: path.display().to_string(),
@@ -161,7 +289,12 @@ pub fn read_all(path: &Path) -> Result<Vec<Zeroizing<Vec<u8>>>, PassphraseError>
     Ok(out)
 }
 
-/// Read a passphrase from `source`.
+/// Read a passphrase from `source`, to present to a container that exists.
+///
+/// The line ending is stripped and an empty passphrase is refused; the rest of
+/// [`check`] is not applied, because this is the opener's reader and a container sealed
+/// before the rule, or by anything else, must stay openable. `unlock` warns instead.
+/// [`read_confirmed`] is the chooser's reader and applies the whole rule.
 pub fn read(source: &Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, PassphraseError> {
     match source {
         Source::Prompt => one_line(prompt_no_echo(prompt)?),
@@ -183,12 +316,15 @@ pub fn read(source: &Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Passphr
     }
 }
 
-/// Read a passphrase twice and require the entries to match.
+/// Read a passphrase that is being chosen: twice, from a terminal, with the entries
+/// required to match, and held to [`check`] before the second entry is asked for, so
+/// that nobody retypes a passphrase that was going to be refused.
 pub fn read_confirmed(
     source: &Source,
     prompt: &str,
 ) -> Result<Zeroizing<Vec<u8>>, PassphraseError> {
     let first = read(source, prompt)?;
+    check(&first).map_err(PassphraseError::Refused)?;
     // Only a terminal prompt can be asked twice; a file or a pipe has one value.
     if !matches!(source, Source::Prompt) {
         return Ok(first);
@@ -405,11 +541,11 @@ mod tests {
         // From a pipe or the terminal, an empty line; from a file, no line at all.
         assert!(matches!(
             one_line(b"\n".to_vec()).expect_err("should reject"),
-            PassphraseError::Empty
+            PassphraseError::Refused(Refusal::Empty)
         ));
         assert!(matches!(
             one_line(b"\r\n".to_vec()).expect_err("should reject"),
-            PassphraseError::Empty
+            PassphraseError::Refused(Refusal::Empty)
         ));
         assert!(matches!(
             via_file("oubliette-pass-empty", b"\n").expect_err("should reject"),
@@ -500,6 +636,116 @@ mod tests {
             b"first"
         );
         assert_eq!(read_all(&p).expect("read_all").len(), 2);
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn the_rule_refuses_what_the_boot_prompt_cannot_deliver_and_names_it() {
+        // Each refusal names the byte class, and the first offending byte decides.
+        for (bytes, want) in [
+            (&b""[..], Refusal::Empty),
+            (b"pa\nss", Refusal::LineFeed),
+            (b"pa\rss", Refusal::CarriageReturn),
+            (b"secret\r", Refusal::CarriageReturn),
+            (b"a\tb", Refusal::Control(b'\t')),
+            (b"a\x01b", Refusal::Control(0x01)),
+            (b"a\x7fb", Refusal::Control(0x7f)),
+            (b"a\x01b\n", Refusal::Control(0x01)),
+        ] {
+            assert_eq!(check(bytes), Err(want), "{bytes:?}");
+        }
+        let said = |r: Refusal| r.to_string();
+        assert!(said(Refusal::LineFeed).contains("line break"));
+        assert!(said(Refusal::CarriageReturn).contains("carriage return"));
+        assert!(said(Refusal::Control(b'\t')).contains("a tab"));
+        assert!(said(Refusal::Control(0x01)).contains("control character (byte 0x01)"));
+        assert_eq!(said(Refusal::Empty), "is empty");
+    }
+
+    #[test]
+    fn an_ordinary_passphrase_passes_the_rule_unchanged() {
+        // Spaces, every printable ASCII character, a hash and quotes: all typeable at
+        // the prompt, all kept byte for byte.
+        let every_printable: Vec<u8> = (0x20..=0x7Eu8).collect();
+        assert_eq!(check(&every_printable), Ok(()));
+        let content = b"correct horse battery staple! #$%^&*()_+-=[]{};':\",./<>?~`|\\ \n";
+        let want = &content[..content.len() - 1];
+        assert_eq!(check(want), Ok(()));
+        assert_eq!(
+            via_read_all("oubliette-pass-ordinary", content).expect("accepted"),
+            vec![want.to_vec()]
+        );
+        assert_eq!(
+            via_file("oubliette-pass-ordinary-one", content).expect("accepted"),
+            want
+        );
+    }
+
+    #[test]
+    fn a_windows_file_converted_twice_is_refused_naming_the_carriage_return() {
+        // "secret\r\r\n": one CR is the line ending, the other is left over, and a
+        // stick sealed with it could never be opened at the boot prompt. Refused where
+        // the passphrase is chosen, with the line and the byte class named.
+        let err = via_read_all("oubliette-pass-crcrlf", b"secret\r\r\n")
+            .map(|_| ())
+            .expect_err("a leftover carriage return must be refused by provisioning");
+        assert!(
+            matches!(
+                err,
+                PassphraseError::RefusedLine {
+                    line: 1,
+                    why: Refusal::CarriageReturn,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let said = err.to_string();
+        assert!(said.contains("oubliette-pass-crcrlf, line 1"), "{said}");
+        assert!(said.contains("carriage return"), "{said}");
+    }
+
+    #[test]
+    fn an_interior_control_character_is_refused_by_the_choosers_and_passed_by_the_opener() {
+        // Chosen: refused, naming the line it is on -- counted as an editor counts,
+        // blank lines included -- and the byte. Presented to an existing container:
+        // taken as given, because that container may have been sealed before the rule.
+        let content = b"fine\n\nsec\rret\n";
+        let err = via_read_all("oubliette-pass-interior-cr", content)
+            .map(|_| ())
+            .expect_err("provisioning must refuse an interior carriage return");
+        assert!(
+            matches!(
+                err,
+                PassphraseError::RefusedLine {
+                    line: 3,
+                    why: Refusal::CarriageReturn,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        let p = std::env::temp_dir().join("oubliette-pass-interior-cr-confirm");
+        std::fs::write(&p, b"sec\x01ret\n").expect("write");
+        let err = read_confirmed(&Source::File(p.clone()), "x")
+            .expect_err("choosing a passphrase with a control character must be refused");
+        assert!(
+            matches!(err, PassphraseError::Refused(Refusal::Control(0x01))),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string()
+                .contains("the passphrase contains a control character (byte 0x01)"),
+            "{err}"
+        );
+        // The opener takes the same file's bytes as they are.
+        assert_eq!(
+            read(&Source::File(p.clone()), "x")
+                .expect("the opener takes the bytes as given")
+                .as_slice(),
+            b"sec\x01ret"
+        );
         std::fs::remove_file(&p).ok();
     }
 

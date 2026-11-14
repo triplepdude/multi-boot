@@ -452,20 +452,26 @@ fn same_disk(was: &crate::disks::Disk, now: &crate::disks::Disk) -> Result<(), S
 
 /// Start an install, if one is not already running.
 pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
-    // A passphrase with a line break in it could never be typed at the boot prompt,
-    // which reads one line -- and the two cryptsetup calls read it differently too:
-    // luksFormat is given `-` as a key file and takes the whole of stdin, newline
-    // included, while `open` reads stdin as a passphrase and stops at the first
-    // newline. So a passphrase "pa\nss" from the page formatted a container that no
-    // entry at the prompt, and not even the installer's own open, could unlock -- and
-    // provisioning found that out after the wipe and the fill. Refused before anything
-    // else, since it needs no plan to see.
+    // Every passphrase has to be one the boot prompt can deliver, and the rule for that
+    // is `oubliette_cli::passphrase::check`, shared with `provision`: not empty, no
+    // control character. The passphrases here come from a web page as strings rather
+    // than through that module's readers, so this is where the rule meets them. It is
+    // applied before anything else, since it needs no plan to see.
+    //
+    // The first form of this check was the installer's own and refused only a line
+    // break. That one had formatted a container nothing could open: luksFormat took
+    // the whole of stdin as a key file, newline included, while `open` was then reading
+    // stdin as a passphrase and stopping at the first newline, so "pa\nss" from the
+    // page sealed a container that no entry at the prompt -- which reads one line --
+    // and not even the installer's own open could unlock, and provisioning found that
+    // out after the wipe and the fill. Both cryptsetup calls read to end of file now,
+    // but the prompt still reads one line, and the same reasoning covers a carriage
+    // return or a tab: the prompt cannot deliver it, so the container must not be
+    // sealed with it. One rule in one place, so the installer and the command-line tool
+    // cannot drift apart again.
     for (name, p) in &req.passphrases {
-        if p.contains(['\n', '\r']) {
-            return Err(format!(
-                "the passphrase for the {name} container contains a line break, which the \
-                 boot prompt could never read: it takes one line"
-            ));
+        if let Err(why) = oubliette_cli::passphrase::check(p.as_bytes()) {
+            return Err(format!("the passphrase for the {name} container {why}"));
         }
     }
     if req.confirm_device != req.plan.device || req.plan.device.is_empty() {
@@ -492,18 +498,13 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
 
     let mut secrets = Vec::new();
     for container in &summary.containers {
+        // Present, and already held to the rule above, emptiness included.
         let p = req.passphrases.get(&container.name).ok_or_else(|| {
             format!(
                 "no passphrase was given for the {} container",
                 container.name
             )
         })?;
-        if p.is_empty() {
-            return Err(format!(
-                "the passphrase for the {} container is empty",
-                container.name
-            ));
-        }
         secrets.push(oubliette_cli::provision::ContainerSecret {
             name: container.name.clone(),
             passphrase: Zeroizing::new(p.as_bytes().to_vec()),
@@ -1301,36 +1302,61 @@ mod tests {
         assert_eq!(state.events[1]["text"], "downloading fedora.iso");
     }
 
-    /// A passphrase with a line break can never be typed at the boot prompt, and the
-    /// two cryptsetup calls read it differently, so it is refused before anything is
-    /// looked at -- here with a device that does not exist, which is the next refusal.
+    /// A passphrase the boot prompt could never deliver -- a line break, a carriage
+    /// return, a tab, nothing at all -- is refused before anything is looked at, here
+    /// with a device that does not exist, which is the next refusal. The rule is the
+    /// command-line tool's (`oubliette_cli::passphrase::check`), so what is pinned here
+    /// is that the installer goes through it, names the container, and says which byte
+    /// class in the same words `provision` would use.
     #[test]
-    fn a_passphrase_with_a_line_break_is_refused_before_anything_else() {
+    fn a_passphrase_the_boot_prompt_could_not_deliver_is_refused_before_anything_else() {
         let app = Arc::new(crate::api::App::new(
             oubliette_catalog::Catalog::from_toml(crate::BUILTIN_CATALOG)
                 .expect("the built-in catalog parses"),
             std::env::temp_dir().join("oubliette-linebreak-test"),
         ));
-        let mut passphrases = std::collections::HashMap::new();
-        passphrases.insert("work".to_string(), Zeroizing::new("pa\nss".to_string()));
-        let req = JobRequest {
-            plan: crate::api::PlanRequest {
-                device: "/dev/sdb".into(),
-                name: "test".into(),
-                selections: Vec::new(),
-                shared_persistence_bytes: 0,
-                include_duress: false,
-                decoy_bytes: 0,
-                vault_slots: 8,
-                device_bytes: 64 * 1024 * 1024 * 1024,
-            },
-            passphrases,
-            confirm_device: "/dev/sdb".into(),
-            overwrite_installer: false,
+        let request = |passphrase: &str| {
+            let mut passphrases = std::collections::HashMap::new();
+            passphrases.insert("work".to_string(), Zeroizing::new(passphrase.to_string()));
+            JobRequest {
+                plan: crate::api::PlanRequest {
+                    device: "/dev/sdb".into(),
+                    name: "test".into(),
+                    selections: Vec::new(),
+                    shared_persistence_bytes: 0,
+                    include_duress: false,
+                    decoy_bytes: 0,
+                    vault_slots: 8,
+                    device_bytes: 64 * 1024 * 1024 * 1024,
+                },
+                passphrases,
+                confirm_device: "/dev/sdb".into(),
+                overwrite_installer: false,
+            }
         };
-        let why = start(&app, req).expect_err("a line break in a passphrase must be refused");
-        assert!(why.contains("line break"), "{why}");
-        assert!(why.contains("work"), "it should name the container: {why}");
+        for (passphrase, names) in [
+            ("pa\nss", "line break"),
+            ("pa\rss", "carriage return"),
+            ("secret\r", "carriage return"),
+            ("pa\tss", "a tab"),
+            ("pa\u{1}ss", "control character (byte 0x01)"),
+            ("", "is empty"),
+        ] {
+            let why = start(&app, request(passphrase))
+                .expect_err(&format!("{passphrase:?} in a passphrase must be refused"));
+            assert!(
+                why.contains(names),
+                "{passphrase:?} should be refused naming {names:?}, got: {why}"
+            );
+            assert!(
+                why.starts_with("the passphrase for the work container "),
+                "it should name the container: {why}"
+            );
+            assert!(
+                !why.contains("not attached"),
+                "{passphrase:?} reached the disk check before the rule: {why}"
+            );
+        }
     }
 
     #[test]
@@ -1364,7 +1390,7 @@ mod tests {
          * make the whole confirmation decorative, and nothing here noticed.
          *
          * Reached without a disk, a catalog hit or device-mapper, because this is the
-         * first check in `start` after the passphrases' line breaks: everything
+         * first check in `start` after the passphrases' byte rule: everything
          * expensive is behind it.
          */
         let app = Arc::new(crate::api::App::new(

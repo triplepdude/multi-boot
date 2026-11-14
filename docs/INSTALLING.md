@@ -365,10 +365,16 @@ Provisioning asks for one passphrase per container, in recipe order. To script i
 them in a file one per line and pass `--passphrase-file`; it requires exactly as many
 passphrases as there are containers and refuses duplicates. Blank lines are skipped. A
 line may end in `\n`, `\r\n` or a bare `\r`: that one ending is stripped and nothing
-else is, so a passphrase may end in a space. `unlock --passphrase-file` reads the same
-kind of file and takes the first passphrase in it, and `unlock --passphrase-stdin` reads
-one line by the same rule, so the file that provisioned a stick opens its first
-container either way.
+else is, so a passphrase may end in a space. A passphrase may not contain a control
+character — a tab, or a carriage return left over from a file whose Windows line endings
+were converted twice — because the boot prompt could never deliver one: it reads a line
+from the console, and the console acts on control characters rather than passing them
+on. Provisioning refuses such a file naming the line and the character, before anything
+is written. `unlock --passphrase-file` reads the same kind of file and takes the first
+passphrase in it, and `unlock --passphrase-stdin` reads one line by the same rule, so the
+file that provisioned a stick opens its first container either way; `unlock` warns about
+a passphrase that breaks the rule but tries it, since a stick may have been written
+before the rule existed.
 
 ### Put the images on it
 

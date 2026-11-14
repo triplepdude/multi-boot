@@ -1435,6 +1435,16 @@ fn cmd_unlock(
 
     let source = passphrase::source_from_args(passphrase_file.as_deref(), passphrase_stdin);
     let pass = passphrase::read(&source, "Passphrase: ")?;
+    // Warned about, not refused. `provision` and the installer refuse a passphrase the
+    // boot prompt could not deliver (`passphrase::check`), but this is the opener, and
+    // a container sealed before that rule existed, or by anything else, has to stay
+    // openable from a host: either the bytes match a slot or they do not, and the
+    // probe decides. What the warning adds is the one thing the probe cannot say --
+    // that the bytes carry a carriage return a converted file left behind, say --
+    // before the vault is searched for them.
+    if let Err(why) = passphrase::check(&pass) {
+        eprintln!("warning: the passphrase {why}; trying it as it is");
+    }
 
     let scratch = scratch::Scratch::namespaced(&mapper_name).map_err(CliError::Scratch)?;
     let mut say = |s: &str| eprintln!("{s}");
