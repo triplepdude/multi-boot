@@ -102,6 +102,19 @@ pub enum ProvisionError {
         /// Why it must not be written, as the disk enumerator puts it.
         why: String,
     },
+    /// The device cannot be written by anyone: the kernel has it read-only, or it is one
+    /// of an eMMC's hardware areas.
+    ///
+    /// Its own variant rather than [`ProvisionError::DiskInUse`], whose text goes on to
+    /// explain which of two sticks to name and what to unmount -- advice that is wrong
+    /// for a write-protect switch, which no unmounting moves.
+    #[error("{path} cannot be written: {why}\n  Nothing was written.")]
+    NotWritable {
+        /// What was given.
+        path: String,
+        /// Why, as the disk enumerator puts it.
+        why: String,
+    },
     /// The device is the disk the installer booted from, which is free but is still
     /// the installer.
     #[error(
@@ -341,6 +354,15 @@ pub fn refuse_a_disk_in_use(
     device: &Path,
     allow_the_medium: bool,
 ) -> Result<(), ProvisionError> {
+    // What cannot be written by anyone, first: `why_not` answers it too, with the same
+    // words, but under this function's "in use by the running system" framing, and a
+    // locked stick is in use by nothing.
+    if let Some(why) = crate::disks::not_writable(sysfs, device) {
+        return Err(ProvisionError::NotWritable {
+            path: device.display().to_string(),
+            why,
+        });
+    }
     if let Some(why) = crate::disks::why_not(sysfs, in_use, device) {
         return Err(ProvisionError::DiskInUse {
             path: device.display().to_string(),
@@ -2016,6 +2038,51 @@ mod tests {
             "{said}"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_disk_the_kernel_will_not_write_is_refused_as_such_and_not_as_in_use() {
+        // The in-use refusal goes on to say which of two sticks to name and what to
+        // unmount. Neither moves a write-protect switch, and an eMMC's boot area is
+        // nobody's stick, so each gets the plain reason and nothing else.
+        let root = std::env::temp_dir().join("oubliette-refuse-not-writable");
+        let _ = std::fs::remove_dir_all(&root);
+        let disk = |name: &str, ro: &str| {
+            let d = root.join("block").join(name);
+            std::fs::create_dir_all(d.join("queue")).unwrap();
+            std::fs::write(d.join("size"), "8192\n").unwrap();
+            std::fs::write(d.join("removable"), "1\n").unwrap();
+            std::fs::write(d.join("ro"), format!("{ro}\n")).unwrap();
+            std::fs::create_dir_all(root.join("class/block")).unwrap();
+            let _ = std::os::unix::fs::symlink(&d, root.join("class/block").join(name));
+        };
+        disk("sdb", "1");
+        disk("sdc", "0");
+        disk("mmcblk0boot0", "1");
+        let in_use = crate::disks::InUse::default;
+
+        let err = refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sdb"), false)
+            .expect_err("a read-only disk must be refused");
+        assert!(
+            matches!(err, ProvisionError::NotWritable { .. }),
+            "a read-only disk was reported as in use: {err}"
+        );
+        let said = err.to_string();
+        assert!(
+            said.starts_with("/dev/sdb cannot be written: read-only:"),
+            "{said}"
+        );
+        assert!(said.contains("Nothing was written"), "{said}");
+        assert!(!said.contains("two sticks"), "{said}");
+
+        let err = refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/mmcblk0boot0"), false)
+            .expect_err("an eMMC boot area must be refused");
+        assert!(matches!(err, ProvisionError::NotWritable { .. }), "{err}");
+        assert!(err.to_string().contains("eMMC mmcblk0"), "{err}");
+
+        refuse_a_disk_in_use(&root, in_use(), Path::new("/dev/sdc"), false)
+            .expect("a writable, unused disk is not refused");
         let _ = std::fs::remove_dir_all(&root);
     }
 

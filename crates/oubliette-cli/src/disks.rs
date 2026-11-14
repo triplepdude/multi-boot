@@ -11,6 +11,11 @@
 //! backing disk is found, marked, and never offered as a target. The same applies to
 //! any disk with a mounted filesystem on it, which on a live boot means the one being
 //! booted from and, if someone mounted it to copy an ISO, their own data disk.
+//!
+//! And a device the kernel will not write is not offered either, whatever the running
+//! system is doing with it: a stick or card with its write-protect switch on, anything
+//! set read-only with `blockdev --setro`, and an eMMC's hardware boot areas, which are
+//! block devices of their own and were listed as 4 MiB install targets.
 
 use std::path::{Path, PathBuf};
 
@@ -370,8 +375,84 @@ fn attr(dir: &Path, name: &str) -> Option<String> {
 const NEVER: &[&str] = &["loop", "ram", "zram", "dm-", "sr", "md", "nbd", "zd", "fd"];
 
 /// Whether a kernel device name is one we skip entirely.
+///
+/// The [`NEVER`] prefixes, and an eMMC's hardware areas: see [`mmc_hardware_area`].
 pub fn is_virtual(name: &str) -> bool {
-    NEVER.iter().any(|p| name.starts_with(p))
+    NEVER.iter().any(|p| name.starts_with(p)) || mmc_hardware_area(name).is_some()
+}
+
+/// Why `name` is one of an eMMC's hardware areas and not a disk, if it is one.
+///
+/// An eMMC exposes its two boot partitions as block devices of their own, `mmcblk0boot0`
+/// and `mmcblk0boot1`, each its own entry under `/sys/block` beside the card, and older
+/// kernels did the same for the replay-protected block as `mmcblk0rpmb` (it has been a
+/// character device since 4.15). They are 4 MiB or so each, the kernel marks them
+/// force-read-only, and they hold the firmware the SoC boots. Nothing here knew them:
+/// the [`NEVER`] list has no pattern for them and the only other filter is a size of
+/// zero, so every machine with an eMMC listed two or three 4 MiB "disks" of unknown
+/// make, and `provision --device /dev/mmcblk0boot0 --yes` was refused by nothing before
+/// sgdisk found the device read-only. The card itself, `mmcblk0`, is a disk like any
+/// other and is still offered.
+///
+/// Matched on the name's shape -- `mmcblk`, digits, then `boot` and digits or `rpmb`
+/// -- because that is the one thing an eMMC area has that a card does not, and the
+/// kernel's `ro` flag, read separately by [`read_only`], covers the other reading.
+fn mmc_hardware_area(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("mmcblk")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let (card, area) = rest.split_at(digits);
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let what = if area == "rpmb" {
+        "replay-protected memory block"
+    } else if area.strip_prefix("boot").is_some_and(all_digits) {
+        "hardware boot area"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "not a disk: {name} is a {what} of the eMMC mmcblk{card}, a small region the \
+         kernel keeps read-only. The card itself is /dev/mmcblk{card}."
+    ))
+}
+
+/// Why `disk` cannot be written by anyone, if the kernel says so.
+///
+/// `/sys/block/<disk>/ro` is 1 when the kernel will refuse every write to the whole
+/// device: a stick or SD card with its write-protect switch on (the sd driver reads the
+/// device's write-protect bit and sets it), a card reader's lock, or an operator's
+/// `blockdev --setro`. Such a disk passed every rule here, because every rule asked
+/// what the running system was doing with it and the answer was nothing, and it was
+/// offered -- to fail in sgdisk after the user had typed two passphrases and confirmed
+/// the erasure. Listed rather than hidden, and blocked with the reason, because a
+/// person who plugged in a locked stick is looking for it in the list.
+///
+/// Absent from a fixture, and from a device sysfs does not describe, which reads as
+/// writable: this only ever adds a refusal.
+fn read_only(sys: &Path, disk: &str) -> Option<String> {
+    (attr(&sys.join("block").join(disk), "ro").as_deref() == Some("1")).then(|| {
+        format!(
+            "read-only: the kernel will not write this device -- /sys/block/{disk}/ro is 1, \
+             which a write-protect switch, a locked card reader or `blockdev --setro` \
+             sets. Unlock it, or pick another disk."
+        )
+    })
+}
+
+/// Why `device` cannot be written at all, before any question of use.
+///
+/// The two hardware readings -- an eMMC area, a read-only device -- asked about one
+/// path, for the command line. `why_not` answers them too, so the interface's list and
+/// the command line agree; this exists so the command line can say "cannot be written"
+/// rather than "is in use by the running system" about a locked stick, which is not in
+/// use by anything. A partition answers for its disk, as everywhere in this module, and
+/// a path the kernel has no block device for answers `None`.
+pub fn not_writable(sys: &Path, device: &Path) -> Option<String> {
+    let given = device.file_name()?.to_string_lossy().into_owned();
+    let disk = parent_disk(sys, &given)?;
+    mmc_hardware_area(&disk).or_else(|| read_only(sys, &disk))
 }
 
 /// Prefixes that name a volume the running system assembled out of other storage.
@@ -424,14 +505,19 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
         let model = attr(&dir, "device/model").unwrap_or_default();
         let label = format!("{vendor} {model}").trim().to_string();
         let removable = attr(&dir, "removable").as_deref() == Some("1");
-        // A mount or a swap gives the better message, so `holders/` is only consulted
-        // when neither had anything to say about this disk, and the blanket ZFS rule
-        // only when nothing did.
-        let blocked = committed
-            .disks
-            .iter()
-            .find(|(disk, _)| *disk == name)
-            .map(|(_, why)| why.clone())
+        // A device the kernel will not write is refused on that alone, ahead of what
+        // the running system may be doing with it: unmounting changes nothing about a
+        // write-protect switch. Then a mount or a swap gives the better message, so
+        // `holders/` is only consulted when neither had anything to say about this
+        // disk, and the blanket ZFS rule only when nothing did.
+        let blocked = read_only(sys, &name)
+            .or_else(|| {
+                committed
+                    .disks
+                    .iter()
+                    .find(|(disk, _)| *disk == name)
+                    .map(|(_, why)| why.clone())
+            })
             .or_else(|| held_by(sys, &name))
             .or_else(|| {
                 // A pool's members cannot be identified, so the only safe answer is to
@@ -842,6 +928,11 @@ pub fn why_not(sys: &Path, in_use: InUse<'_>, device: &Path) -> Option<String> {
             "in use: {disk} is {what}, not a disk. Writing it would destroy whatever it \
              is built from."
         ));
+    }
+    // The same silence for an eMMC's boot areas, which `is_virtual` now drops from the
+    // list: looked up below they are not there, and "not there" read as "not blocked".
+    if let Some(why) = mmc_hardware_area(&disk) {
+        return Some(why);
     }
 
     enumerate(sys, in_use)
@@ -2304,6 +2395,125 @@ mod tests {
         for name in ["sda", "sdb", "nvme0n1", "mmcblk0", "vda"] {
             assert!(!is_virtual(name), "{name} should not be skipped");
         }
+    }
+
+    #[test]
+    fn an_emmc_boot_area_is_not_an_install_target() {
+        /* An eMMC's boot partitions are block devices of their own under /sys/block,
+         * 4 MiB each and force-read-only, and the only filters here were the NEVER
+         * prefixes and a size of zero. Reproduced against this fixture before the
+         * change: mmcblk0boot0 was listed as a usable 4 MiB disk, and `why_not` on
+         * /dev/mmcblk0boot0 answered None. */
+        let f = Fixture::new("emmc-areas");
+        f.disk("mmcblk0", 1 << 24, false, "eMMC")
+            .partition("mmcblk0", "mmcblk0p1")
+            .disk("mmcblk0boot0", 8192, false, "eMMC")
+            .disk("mmcblk0boot1", 8192, false, "eMMC")
+            .disk("mmcblk0rpmb", 1024, false, "eMMC")
+            .disk("sdb", 1 << 21, true, "Stick");
+        for area in ["mmcblk0boot0", "mmcblk0boot1", "mmcblk0rpmb"] {
+            std::fs::write(f.root.join("block").join(area).join("ro"), "1\n").unwrap();
+        }
+        let disks = enumerate(&f.root, InUse::default());
+        let names: Vec<&str> = disks.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["sdb", "mmcblk0"],
+            "an eMMC boot area was offered as a target"
+        );
+        // The card itself is a disk and stays offered.
+        assert!(disks.iter().find(|d| d.name == "mmcblk0").unwrap().usable());
+
+        // The command line is told what it was pointed at, and where the card is.
+        for area in ["/dev/mmcblk0boot0", "/dev/mmcblk0boot1", "/dev/mmcblk0rpmb"] {
+            let why = why_not(&f.root, InUse::default(), Path::new(area))
+                .unwrap_or_else(|| panic!("{area} was not refused"));
+            assert!(why.contains("eMMC mmcblk0"), "{why}");
+            assert!(why.contains("/dev/mmcblk0."), "{why}");
+            assert_eq!(not_writable(&f.root, Path::new(area)), Some(why));
+        }
+        assert_eq!(
+            why_not(&f.root, InUse::default(), Path::new("/dev/mmcblk0")),
+            None
+        );
+
+        // The shape, not the prefix: a card's own partitions and a second card are not
+        // areas, and neither is a name that merely begins the same way.
+        for not_an_area in [
+            "mmcblk0",
+            "mmcblk0p1",
+            "mmcblk1",
+            "mmcblk1p3",
+            "mmcblk0boot",
+            "mmcblkboot0",
+            "mmcblk0bootx",
+        ] {
+            assert_eq!(mmc_hardware_area(not_an_area), None, "{not_an_area}");
+        }
+        assert!(mmc_hardware_area("mmcblk2boot1").is_some());
+        assert!(mmc_hardware_area("mmcblk12rpmb").is_some());
+    }
+
+    #[test]
+    fn a_disk_the_kernel_will_not_write_is_listed_but_blocked() {
+        /* A write-protected stick or card is in use by nothing, so every rule here let
+         * it through, and the failure came from sgdisk after two passphrases and a
+         * confirmation. The kernel says so up front in /sys/block/<disk>/ro. Listed
+         * rather than hidden, because a person who plugged in a locked stick is
+         * looking for it. */
+        let f = Fixture::new("read-only");
+        f.disk("sdb", 1 << 21, true, "Locked")
+            .disk("sdc", 1 << 21, true, "Open")
+            .partition("sdb", "sdb1");
+        std::fs::write(f.root.join("block/sdb/ro"), "1\n").unwrap();
+        std::fs::write(f.root.join("block/sdc/ro"), "0\n").unwrap();
+        let disks = enumerate(&f.root, InUse::default());
+        let locked = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert!(
+            locked
+                .blocked
+                .as_deref()
+                .is_some_and(|w| w.starts_with("read-only:")),
+            "a read-only disk was offered: {:?}",
+            locked.blocked
+        );
+        assert!(
+            locked
+                .blocked
+                .as_deref()
+                .unwrap()
+                .contains("/sys/block/sdb/ro is 1"),
+            "{:?}",
+            locked.blocked
+        );
+        assert!(disks.iter().find(|d| d.name == "sdc").unwrap().usable());
+
+        // The command line gets the same answer, by the disk and by a partition of it,
+        // through both questions it asks.
+        for path in ["/dev/sdb", "/dev/sdb1"] {
+            let why = why_not(&f.root, InUse::default(), Path::new(path));
+            assert_eq!(why, locked.blocked, "{path}");
+            assert_eq!(
+                not_writable(&f.root, Path::new(path)),
+                locked.blocked,
+                "{path}"
+            );
+        }
+        assert_eq!(not_writable(&f.root, Path::new("/dev/sdc")), None);
+        assert_eq!(not_writable(&f.root, Path::new("/tmp/stick.img")), None);
+
+        // Read-only is the reason even when something is mounted from it, because
+        // unmounting would change nothing about the switch.
+        let disks = enumerate(&f.root, InUse::mounted("/dev/sdb1 /mnt vfat ro 0 0\n"));
+        let locked = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert!(
+            locked
+                .blocked
+                .as_deref()
+                .is_some_and(|w| w.starts_with("read-only:")),
+            "{:?}",
+            locked.blocked
+        );
     }
 
     #[test]
