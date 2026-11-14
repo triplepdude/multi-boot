@@ -97,13 +97,27 @@ PROJECT = "oubliette"
 
 def metadata() -> dict[tuple[str, str], dict]:
     """License and description per (name, version), from the crates' own manifests."""
-    proc = subprocess.run(
-        ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"],
-        capture_output=True,
-        text=True,
-        cwd=REPO,
-        check=False,
-    )
+    args = ["cargo", "metadata", "--format-version", "1", "--locked", "--offline"]
+    proc = subprocess.run(args, capture_output=True, text=True, cwd=REPO, check=False)
+    if proc.returncode != 0:
+        # `cargo metadata` reads every manifest in the lockfile, for every platform, and
+        # `--offline` means every one of those crates must already be in the registry
+        # cache. A Linux build never fetches the Windows-only ones (`anstyle-wincon`,
+        # the `windows-sys` family), so on a machine that has only ever built this tree
+        # the call fails for six crates nothing here will ever compile. It passed for a
+        # long time on a machine where cargo-deny had happened to fetch them, and failed
+        # on a fresh checkout of the same commit. `cargo fetch --locked` downloads
+        # exactly the lockfile's crates, refusing to alter it, so one fetch and one
+        # retry make the result a function of the committed files again on any machine
+        # with a route to crates.io. Offline first, so a machine that has them never
+        # touches the network at all.
+        fetched = subprocess.run(
+            ["cargo", "fetch", "--locked"], capture_output=True, text=True, cwd=REPO, check=False
+        )
+        if fetched.returncode == 0:
+            proc = subprocess.run(args, capture_output=True, text=True, cwd=REPO, check=False)
+        else:
+            proc.stderr += fetched.stderr
     if proc.returncode != 0:
         # Not survivable: an SBOM with every license field empty would look like a
         # finished document and be worth nothing.
