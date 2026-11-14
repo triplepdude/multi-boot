@@ -363,7 +363,12 @@ sudo $O provision --recipe mine.toml --device /dev/sdX --yes
 
 Provisioning asks for one passphrase per container, in recipe order. To script it, put
 them in a file one per line and pass `--passphrase-file`; it requires exactly as many
-lines as there are containers and refuses duplicates.
+passphrases as there are containers and refuses duplicates. Blank lines are skipped. A
+line may end in `\n`, `\r\n` or a bare `\r`: that one ending is stripped and nothing
+else is, so a passphrase may end in a space. `unlock --passphrase-file` reads the same
+kind of file and takes the first passphrase in it, and `unlock --passphrase-stdin` reads
+one line by the same rule, so the file that provisioned a stick opens its first
+container either way.
 
 ### Put the images on it
 

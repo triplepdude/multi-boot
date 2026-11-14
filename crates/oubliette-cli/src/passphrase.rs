@@ -13,6 +13,28 @@
 //!
 //! Echo is restored even if reading fails: a tool that leaves the user's terminal
 //! silent after an error is its own small disaster.
+//!
+//! # Line endings, and which line of a file counts
+//!
+//! Every reader here turns what it was given into the same bytes before anything else
+//! looks at them, because the bytes are what the container is sealed with and what has
+//! to be reproduced to open it. Two rules, applied by every source alike:
+//!
+//! - One line ending is stripped from the end, and only one: a line feed, then a
+//!   carriage return. That covers `\n`, `\r\n` and a bare `\r` -- the three endings a
+//!   text file or a pipe can have -- with one function, `strip_line_ending`. It used
+//!   to be two: the file reader dropped a trailing carriage return whether or not a
+//!   line feed followed it, while the stdin reader dropped one only after a line feed.
+//!   So a stick provisioned from a passphrase file written with `printf 'secret\r'`, or
+//!   saved by an editor using CR line endings, opened with `--passphrase-file` and
+//!   silently failed with `--passphrase-stdin` fed the same file: the CR was still on
+//!   the bytes that reached the container.
+//! - A file's blank lines are skipped, and the first line that is not blank is the
+//!   first passphrase. [`read_all`] always did this, so that a trailing newline is not
+//!   an entry; the single-passphrase file reader took the first `\n`-separated piece
+//!   literally, so a file with a leading blank line provisioned a stick and was then
+//!   refused by `unlock --passphrase-file` as an empty passphrase. Both now go through
+//!   `lines`.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -28,6 +50,12 @@ pub enum PassphraseError {
     /// The passphrase was empty.
     #[error("an empty passphrase is not accepted")]
     Empty,
+    /// A passphrase file has no line that is not blank.
+    #[error("{path} holds no passphrase: every line in it is blank")]
+    NoLines {
+        /// The path.
+        path: String,
+    },
     /// The two entries did not match.
     #[error("the two entries did not match")]
     Mismatch,
@@ -52,19 +80,60 @@ pub enum Source {
     Stdin,
 }
 
-/// Strip exactly one trailing newline, and a CR before it.
+/// Strip one line ending from the end of `v`: one line feed, then one carriage return.
 ///
-/// Only one: a passphrase may legitimately end in whitespace, and silently trimming it
-/// would make a correct passphrase fail with no explanation. `echo -n` versus `echo`
-/// is the common case and this handles it without eating anything else.
-fn strip_one_newline(mut v: Vec<u8>) -> Vec<u8> {
+/// One function for every reader, so that `\n`, `\r\n` and a bare `\r` are the same
+/// ending whether the bytes came from a file, a pipe or the terminal; the module
+/// comment has what happened when the file and stdin readers disagreed about a bare
+/// `\r`. Written as two independent pops rather than a CR-only-after-LF rule, because
+/// the independent form is the one that covers all three endings.
+///
+/// Only one ending: a passphrase may legitimately end in whitespace, and silently
+/// trimming it would make a correct passphrase fail with no explanation. `echo -n`
+/// versus `echo` is the common case and this handles it without eating anything else.
+/// What is left over is left over: "secret\r\r\n", which a Windows text file converted
+/// twice can hold, becomes "secret\r" and is not guessed at here.
+fn strip_line_ending(mut v: Vec<u8>) -> Vec<u8> {
     if v.last() == Some(&b'\n') {
         v.pop();
-        if v.last() == Some(&b'\r') {
-            v.pop();
-        }
+    }
+    if v.last() == Some(&b'\r') {
+        v.pop();
     }
     v
+}
+
+/// Read a passphrase file whole, naming it if that fails.
+fn read_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, PassphraseError> {
+    std::fs::read(path)
+        .map(Zeroizing::new)
+        .map_err(|source| PassphraseError::File {
+            path: path.display().to_string(),
+            source,
+        })
+}
+
+/// The lines of a passphrase file that are not blank, each with its line ending
+/// stripped, numbered as an editor would number them.
+///
+/// Shared by [`read_all`] and the file arm of [`read`], so that the two cannot
+/// disagree about which line is the first passphrase: they did, and the module comment
+/// says how. The number is the line's position in the file, blank lines included, so
+/// that a message about line 3 points at line 3 of the file and not at the third entry.
+fn lines(raw: &[u8]) -> impl Iterator<Item = (usize, Zeroizing<Vec<u8>>)> + '_ {
+    raw.split(|&b| b == b'\n')
+        .enumerate()
+        .map(|(i, line)| (i + 1, Zeroizing::new(strip_line_ending(line.to_vec()))))
+        .filter(|(_, line)| !line.is_empty())
+}
+
+/// A passphrase that arrived as one line, from a pipe or the terminal.
+fn one_line(line: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, PassphraseError> {
+    let line = Zeroizing::new(strip_line_ending(line));
+    if line.is_empty() {
+        return Err(PassphraseError::Empty);
+    }
+    Ok(line)
 }
 
 /// Read every passphrase from a file, one per line.
@@ -82,54 +151,36 @@ fn strip_one_newline(mut v: Vec<u8>) -> Vec<u8> {
 /// character and silently dropping a line that starts with one would be worse than
 /// having no comments.
 pub fn read_all(path: &Path) -> Result<Vec<Zeroizing<Vec<u8>>>, PassphraseError> {
-    let raw = std::fs::read(path).map_err(|source| PassphraseError::File {
-        path: path.display().to_string(),
-        source,
-    })?;
-    let mut out = Vec::new();
-    for line in raw.split(|&b| b == b'\n') {
-        let mut line = line.to_vec();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        if line.is_empty() {
-            continue;
-        }
-        out.push(Zeroizing::new(line));
-    }
+    let raw = read_file(path)?;
+    let out: Vec<Zeroizing<Vec<u8>>> = lines(&raw).map(|(_, line)| line).collect();
     if out.is_empty() {
-        return Err(PassphraseError::Empty);
+        return Err(PassphraseError::NoLines {
+            path: path.display().to_string(),
+        });
     }
     Ok(out)
 }
 
 /// Read a passphrase from `source`.
 pub fn read(source: &Source, prompt: &str) -> Result<Zeroizing<Vec<u8>>, PassphraseError> {
-    let bytes = match source {
-        Source::Prompt => prompt_no_echo(prompt)?,
+    match source {
+        Source::Prompt => one_line(prompt_no_echo(prompt)?),
         Source::File(path) => {
-            let raw = std::fs::read(path).map_err(|source| PassphraseError::File {
+            let raw = read_file(path)?;
+            // A passphrase file conventionally holds one line. The first line that is
+            // not blank is the one, exactly as `read_all` would count it: the file
+            // provisioning was given has to open the first container through this arm.
+            let first = lines(&raw).next().map(|(_, first)| first);
+            first.ok_or_else(|| PassphraseError::NoLines {
                 path: path.display().to_string(),
-                source,
-            })?;
-            // A passphrase file conventionally holds one line.
-            let first = raw.split(|&b| b == b'\n').next().unwrap_or(&[]).to_vec();
-            let mut first = first;
-            if first.last() == Some(&b'\r') {
-                first.pop();
-            }
-            first
+            })
         }
         Source::Stdin => {
             let mut line = Vec::new();
             std::io::stdin().lock().read_until(b'\n', &mut line)?;
-            strip_one_newline(line)
+            one_line(line)
         }
-    };
-    if bytes.is_empty() {
-        return Err(PassphraseError::Empty);
     }
-    Ok(Zeroizing::new(bytes))
 }
 
 /// Read a passphrase twice and require the entries to match.
@@ -175,7 +226,7 @@ fn prompt_no_echo(prompt: &str) -> Result<Vec<u8>, std::io::Error> {
     let _ = writeln!(err);
     read_result?;
 
-    Ok(strip_one_newline(line))
+    Ok(line)
 }
 
 /// Read a passphrase file path or fall back to prompting.
@@ -197,15 +248,134 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_exactly_one_trailing_newline() {
+    fn strips_exactly_one_line_ending() {
         // Trimming more would make a passphrase ending in whitespace fail for no
         // visible reason.
-        assert_eq!(strip_one_newline(b"secret\n".to_vec()), b"secret");
-        assert_eq!(strip_one_newline(b"secret\r\n".to_vec()), b"secret");
-        assert_eq!(strip_one_newline(b"secret".to_vec()), b"secret");
-        assert_eq!(strip_one_newline(b"secret \n".to_vec()), b"secret ");
-        assert_eq!(strip_one_newline(b"secret\n\n".to_vec()), b"secret\n");
-        assert_eq!(strip_one_newline(b"\n".to_vec()), b"");
+        assert_eq!(strip_line_ending(b"secret\n".to_vec()), b"secret");
+        assert_eq!(strip_line_ending(b"secret\r\n".to_vec()), b"secret");
+        assert_eq!(strip_line_ending(b"secret\r".to_vec()), b"secret");
+        assert_eq!(strip_line_ending(b"secret".to_vec()), b"secret");
+        assert_eq!(strip_line_ending(b"secret \n".to_vec()), b"secret ");
+        assert_eq!(strip_line_ending(b"secret\n\n".to_vec()), b"secret\n");
+        // A second carriage return is not an ending: it is left for the caller to see.
+        assert_eq!(strip_line_ending(b"secret\r\r\n".to_vec()), b"secret\r");
+        assert_eq!(strip_line_ending(b"\n".to_vec()), b"");
+    }
+
+    /// What the stdin arm of `read` and the prompt hand their line to. A unit test
+    /// cannot type into the process's stdin, so this is the seam the comparisons below
+    /// use for it; `read` calls nothing else on that path.
+    fn via_stdin(line: &[u8]) -> Vec<u8> {
+        one_line(line.to_vec()).expect("a non-empty line").to_vec()
+    }
+
+    fn via_file(name: &str, content: &[u8]) -> Result<Vec<u8>, PassphraseError> {
+        let p = std::env::temp_dir().join(name);
+        std::fs::write(&p, content).expect("write");
+        let got = read(&Source::File(p.clone()), "unused").map(|z| z.to_vec());
+        std::fs::remove_file(&p).ok();
+        got
+    }
+
+    fn via_read_all(name: &str, content: &[u8]) -> Result<Vec<Vec<u8>>, PassphraseError> {
+        let p = std::env::temp_dir().join(name);
+        std::fs::write(&p, content).expect("write");
+        let got = read_all(&p).map(|all| all.iter().map(|z| z.to_vec()).collect());
+        std::fs::remove_file(&p).ok();
+        got
+    }
+
+    #[test]
+    fn the_same_bytes_come_out_of_every_reader() {
+        // The container is sealed with whatever `read_all` produced and opened with
+        // whatever `read` produces, from a file or from stdin, so the three must agree
+        // on every ending a text file or a pipe can have. They did not: see the next
+        // test for the one they disagreed on.
+        for (i, content) in [
+            &b"secret\n"[..],
+            b"secret\r\n",
+            b"secret\r",
+            b"secret",
+            b"secret \n",
+            b" #odd $chars \"here\" \n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let want = strip_line_ending(content.to_vec());
+            assert_eq!(
+                via_file(&format!("oubliette-pass-same-{i}"), content).expect("file"),
+                want,
+                "the file reader disagreed on {content:?}"
+            );
+            assert_eq!(
+                via_stdin(content),
+                want,
+                "the stdin reader disagreed on {content:?}"
+            );
+            assert_eq!(
+                via_read_all(&format!("oubliette-pass-same-all-{i}"), content).expect("read_all"),
+                vec![want.clone()],
+                "read_all disagreed on {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lone_trailing_carriage_return_is_a_line_ending_for_every_reader() {
+        // `printf 'secret\r' > pw`, or a file saved with CR line endings. The file
+        // reader stripped it and the stdin reader kept it, so a stick provisioned from
+        // the file opened with --passphrase-file and failed with --passphrase-stdin.
+        assert_eq!(
+            via_stdin(b"secret\r"),
+            b"secret",
+            "the stdin reader kept a lone trailing carriage return"
+        );
+        assert_eq!(
+            via_file("oubliette-pass-lone-cr", b"secret\r").expect("file"),
+            b"secret",
+            "the file reader kept a lone trailing carriage return"
+        );
+        assert_eq!(
+            via_read_all("oubliette-pass-lone-cr-all", b"secret\r").expect("read_all"),
+            vec![b"secret".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_leading_blank_line_is_skipped_by_both_file_readers() {
+        // `read_all` skipped it and provisioned the stick; `read` took the first
+        // `\n`-separated piece, which was empty, and refused to unlock it.
+        let content = b"\nsecret\n";
+        assert_eq!(
+            via_read_all("oubliette-pass-blank-first-all", content).expect("read_all"),
+            vec![b"secret".to_vec()]
+        );
+        assert_eq!(
+            via_file("oubliette-pass-blank-first", content)
+                .expect("the unlock reader must find the line provisioning used"),
+            b"secret"
+        );
+    }
+
+    #[test]
+    fn a_file_of_blank_lines_names_itself_in_both_readers() {
+        let content = b"\n\r\n\n";
+        for err in [
+            via_file("oubliette-pass-all-blank", content).expect_err("blank"),
+            via_read_all("oubliette-pass-all-blank-all", content)
+                .map(|_| ())
+                .expect_err("blank"),
+        ] {
+            assert!(
+                matches!(err, PassphraseError::NoLines { .. }),
+                "expected NoLines, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("oubliette-pass-all-blank"),
+                "the message should name the file: {err}"
+            );
+        }
     }
 
     #[test]
@@ -232,13 +402,19 @@ mod tests {
 
     #[test]
     fn rejects_an_empty_passphrase() {
-        let p = std::env::temp_dir().join("oubliette-pass-empty");
-        std::fs::write(&p, b"\n").expect("write");
+        // From a pipe or the terminal, an empty line; from a file, no line at all.
         assert!(matches!(
-            read(&Source::File(p.clone()), "x").expect_err("should reject"),
+            one_line(b"\n".to_vec()).expect_err("should reject"),
             PassphraseError::Empty
         ));
-        std::fs::remove_file(&p).ok();
+        assert!(matches!(
+            one_line(b"\r\n".to_vec()).expect_err("should reject"),
+            PassphraseError::Empty
+        ));
+        assert!(matches!(
+            via_file("oubliette-pass-empty", b"\n").expect_err("should reject"),
+            PassphraseError::NoLines { .. }
+        ));
     }
 
     #[test]
@@ -307,7 +483,7 @@ mod tests {
         std::fs::write(&p, b"\n\n").expect("write");
         assert!(matches!(
             read_all(&p).expect_err("should reject"),
-            PassphraseError::Empty
+            PassphraseError::NoLines { .. }
         ));
         std::fs::remove_file(&p).ok();
     }
