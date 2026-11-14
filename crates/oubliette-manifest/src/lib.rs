@@ -338,10 +338,22 @@ pub struct Recipe {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_salt: Option<String>,
     /// Containers to create.
-    #[serde(default, rename = "container")]
+    ///
+    /// Left out of the document when empty, and the same for `isos`, because of what
+    /// an empty one serializes to. `toml` renders an empty `Vec` as the inline array
+    /// `container = []`, and TOML forbids a key from being defined twice in one
+    /// document whatever the forms: a `[[container]]` table appended below that line
+    /// is a second definition of `container`, and the parser refuses the whole file
+    /// with a duplicate-key error. `IsoEntry::to_toml_table` exists to be appended to
+    /// a recipe's own text, and `catalog-add` does exactly that, so a recipe written by
+    /// [`Recipe::to_toml`] with no images yet was a recipe `catalog-add` could not add
+    /// to. Measured: `Recipe::new(..).to_toml()` followed by one `[[iso]]` table failed
+    /// to parse with "duplicate key `iso`". Both fields are `default`, so a document
+    /// without the key reads back as the same empty list.
+    #[serde(default, rename = "container", skip_serializing_if = "Vec::is_empty")]
     pub containers: Vec<ContainerSpec>,
-    /// ISO catalog.
-    #[serde(default, rename = "iso")]
+    /// ISO catalog. Absent from the document when empty; see `containers` for why.
+    #[serde(default, rename = "iso", skip_serializing_if = "Vec::is_empty")]
     pub isos: Vec<IsoEntry>,
 }
 
@@ -1106,6 +1118,7 @@ impl PublicManifest {
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
     reason = "assertions are the point in tests"
 )]
 mod tests {
@@ -1633,6 +1646,55 @@ mod tests {
         assert!(
             appended.starts_with("# a comment the user wrote\n"),
             "{appended}"
+        );
+    }
+
+    #[test]
+    fn a_fresh_recipe_leaves_room_for_the_tables_that_will_be_appended_to_it() {
+        // `Recipe::to_toml` on a recipe with no containers and no images produced
+        //
+        //     container = []
+        //     iso = []
+        //
+        // which parses on its own and is the one shape of document the append path
+        // cannot extend. TOML lets a key be defined once: `iso = []` defines `iso`, a
+        // `[[iso]]` table below it defines `iso` again, and the parser refuses the whole
+        // file. `IsoEntry::to_toml_table` is documented as a table "ready to append to
+        // a recipe", and `catalog-add` appends it to the recipe's own text, so a recipe
+        // this crate had just written was a recipe this crate could not then add an
+        // image to. The test above this one did not see it because its recipe already
+        // carried images.
+        let fresh = Recipe::new("fresh", 64 * GIB).to_toml().expect("serialize");
+        assert!(
+            !fresh.contains("container = []"),
+            "an empty container list must be absent, not an inline array:\n{fresh}"
+        );
+        assert!(
+            !fresh.contains("iso = []"),
+            "an empty image list must be absent, not an inline array:\n{fresh}"
+        );
+
+        // The document the append path builds: the file's text, a blank line, one table.
+        let entry = IsoEntry {
+            path: "debian.iso".into(),
+            bytes: 3 * GIB,
+            sha256: "b".repeat(64),
+            recipe: BootRecipe::LiveBoot,
+            volume_id: Some("DEBIAN".into()),
+            has_loopback_cfg: false,
+            label: None,
+            extra_cmdline: None,
+        };
+        let appended = format!("{fresh}\n{}", entry.to_toml_table().expect("render"));
+        let back = Recipe::from_toml(&appended).unwrap_or_else(|e| {
+            panic!("a fresh recipe with one image appended must parse: {e}\n{appended}")
+        });
+        assert_eq!(back.isos, vec![entry]);
+
+        // And leaving the keys out changed nothing about what reads back.
+        assert_eq!(
+            Recipe::from_toml(&fresh).expect("a fresh recipe parses"),
+            Recipe::new("fresh", 64 * GIB)
         );
     }
 
