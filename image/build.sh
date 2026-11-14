@@ -45,20 +45,39 @@
 #   sudo OUBLIETTE_SKIP_GROUPS=ui ./image/build.sh   # no graphical stack, ~400 MB smaller
 #   sudo OUBLIETTE_MIRROR=http://snapshot.debian.org/archive/debian/20261001T000000Z \
 #        ./image/build.sh                       # pin to an archive snapshot
+#   ./image/build.sh --print-settings           # what a build would use, then stop
 
 set -euo pipefail
 
 # --help prints the header above, exactly as scripts/ci.sh does; any other argument is
 # refused rather than ignored. This script used to read none of its arguments at all,
 # so `--help` started the real run -- and a mistyped flag did the same, silently.
+#
+# The header is every comment line from the second line down to the first line that is
+# not one, found by looking rather than by a line range: this used to be `sed -n
+# '2,48p'`, and tests/dm_in_vm.sh's copy of the same idea was `2,63p` against a header
+# that had grown to seventy lines, so its --help stopped in the middle of a sentence
+# and dropped the paragraph that says what the script needs. tests/harness_checks.sh
+# compares each script's --help against its header.
+#
+# --print-settings runs everything up to the point where a build would need root --
+# the defaults, the normalization and the checks on every knob, and the timestamp --
+# prints what it arrived at, and stops. It exists so those first forty lines can be
+# tested without an image build, which is where two of their bugs lived: a skip list
+# with a space after the comma that passed validation and skipped nothing, and a
+# timestamp that fell back to 0 in silence under the documented sudo.
+PRINT_SETTINGS=0
 for arg in "$@"; do
     case "$arg" in
         -h | --help)
-            sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'
+            awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"
             exit 0
             ;;
+        --print-settings)
+            PRINT_SETTINGS=1
+            ;;
         *)
-            echo "unknown argument: $arg (this script takes none; try --help)" >&2
+            echo "unknown argument: $arg (try --help)" >&2
             exit 2
             ;;
     esac
@@ -79,6 +98,13 @@ REPO="$(cd "$HERE/.." && pwd)"
 : "${OUBLIETTE_VOLID:=OUBLIETTE}"
 : "${OUBLIETTE_FREE_FIRMWARE_ONLY:=0}"
 : "${OUBLIETTE_SKIP_GROUPS:=}"
+# Spaces are dropped from the skip list before anything reads it. `ui, tools` -- the
+# way anyone writes a list -- used to pass the check below, because that check splits
+# on commas and then lets the shell split on the space, so it saw `ui` and `tools`;
+# but read_packages matches `,group,` against the raw string, in which the second
+# group was ` tools`, and skipped nothing. A full image built, the option looked
+# honoured, and nothing said otherwise. One normalization here, read by both.
+OUBLIETTE_SKIP_GROUPS="${OUBLIETTE_SKIP_GROUPS// /}"
 : "${OUBLIETTE_KEEP_WORK:=0}"
 # Skip the bootstrap and reuse an existing chroot. For iterating on the parts after
 # it -- the squashfs, the boot menu, the ESP, the image -- without re-downloading
@@ -89,11 +115,6 @@ REPO="$(cd "$HERE/.." && pwd)"
 : "${OUBLIETTE_COMPRESSION:=zstd}"
 : "${OUBLIETTE_COMPRESSION_LEVEL:=19}"
 
-if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
-    SOURCE_DATE_EPOCH="$(cd "$REPO" && git log -1 --format=%ct 2>/dev/null || echo 0)"
-fi
-export SOURCE_DATE_EPOCH
-
 COMPONENTS="main,non-free-firmware"
 if [ "$OUBLIETTE_FREE_FIRMWARE_ONLY" = "1" ]; then
     COMPONENTS="main"
@@ -102,6 +123,43 @@ fi
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m warning:\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m error:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# The timestamp every file in the image is dated with, when the caller did not choose
+# one: the last commit's.
+#
+# Read with `-c safe.directory`, because the documented way to run this is `sudo
+# ./image/build.sh` from a checkout the user owns, and git run as root refuses such a
+# checkout outright -- "fatal: detected dubious ownership in repository" -- unless the
+# directory is listed as safe. This used to be `git log ... 2>/dev/null || echo 0`,
+# which turned that refusal into an epoch of 0: every file in the image dated 1 January
+# 1970, the reproducibility check comparing two such builds happily, and nothing on the
+# screen to say the date had not come from the commit. Measured here as root against a
+# checkout owned by another user: plain `git log` exits 128 with that message, and the
+# old expression printed 0.
+#
+# The fallback is kept only for a tree that is not a checkout at all -- a tarball --
+# where 0 is the one deterministic answer and the warning says it was taken. A checkout
+# git still refuses, or any other git failure, stops the build with git's own words,
+# because an image dated wrongly in silence is the thing this block exists to prevent.
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    if [ -e "$REPO/.git" ]; then
+        git_err=$(mktemp)
+        if ! SOURCE_DATE_EPOCH=$(git -c "safe.directory=$REPO" -C "$REPO" log -1 --format=%ct \
+            2> "$git_err"); then
+            git_said=$(tr '\n' ' ' < "$git_err")
+            rm -f "$git_err"
+            die "SOURCE_DATE_EPOCH is not set and git could not read the last commit of \
+$REPO: ${git_said:-no message}. Set SOURCE_DATE_EPOCH to the Unix time the image should \
+be dated with, or make the checkout readable to git."
+        fi
+        rm -f "$git_err"
+    else
+        warn "SOURCE_DATE_EPOCH is not set and $REPO is not a git checkout, so every \
+file in the image will be dated 1 January 1970 (SOURCE_DATE_EPOCH=0)"
+        SOURCE_DATE_EPOCH=0
+    fi
+fi
+export SOURCE_DATE_EPOCH
 
 # Everything below needs the work tree to be safe to delete. A bind mount left inside
 # it would make `rm -rf` descend into the host's own /dev, so nothing removes the work
@@ -229,6 +287,17 @@ esac
 if [ "$OUBLIETTE_COMPRESSION" = zstd ] &&
     { [ "$OUBLIETTE_COMPRESSION_LEVEL" -lt 1 ] || [ "$OUBLIETTE_COMPRESSION_LEVEL" -gt 22 ]; }; then
     die "OUBLIETTE_COMPRESSION_LEVEL for zstd is 1 to 22, not $OUBLIETTE_COMPRESSION_LEVEL"
+fi
+
+# Everything a build would use, as KEY=value, once every check above has had its say.
+if [ "$PRINT_SETTINGS" = 1 ]; then
+    for name in OUBLIETTE_SUITE OUBLIETTE_MIRROR OUBLIETTE_OUT OUBLIETTE_WORK \
+        OUBLIETTE_NAME OUBLIETTE_VOLID OUBLIETTE_FREE_FIRMWARE_ONLY OUBLIETTE_SKIP_GROUPS \
+        OUBLIETTE_KEEP_WORK OUBLIETTE_REUSE_ROOT OUBLIETTE_COMPRESSION \
+        OUBLIETTE_COMPRESSION_LEVEL SOURCE_DATE_EPOCH; do
+        printf '%s=%s\n' "$name" "${!name}"
+    done
+    exit 0
 fi
 
 [ "$(id -u)" = 0 ] || die "this needs root: mmdebstrap installs packages into a chroot."
@@ -986,7 +1055,11 @@ if [ -r "$REPO/image/packages.lock" ]; then
             warn "    the lock describes a full build, which this is not."
         else
             warn "the bill of materials still describes the old set. To update both:"
-            warn "    scripts/sbom.py --record $OUBLIETTE_OUT/$OUBLIETTE_NAME.packages"
+            # With the suite, because sbom.py writes it into the lock's header and
+            # otherwise takes its own default -- which is right for a default build
+            # and silently wrong for any other.
+            warn "    scripts/sbom.py --record $OUBLIETTE_OUT/$OUBLIETTE_NAME.packages \
+--suite $OUBLIETTE_SUITE"
         fi
     fi
 fi
