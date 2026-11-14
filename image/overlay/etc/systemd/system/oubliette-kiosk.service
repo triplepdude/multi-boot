@@ -30,7 +30,12 @@ OnFailure=oubliette-kiosk-fallback.service
 # apply, which is exactly the failure this is meant to prevent. Caught by reading the
 # boot's own warnings in tests/image_boot.sh.
 StartLimitBurst=3
-StartLimitIntervalSec=60
+# Wide enough for the slow failures. The script waits up to 30 s for the server and up
+# to 20 s for a DRM device before giving up, so with RestartSec=2 a cycle is 32 s or
+# 22 s; a 60 s window saw at most two starts and never tripped, so for exactly the
+# failures the fallback exists for -- no server, no display -- the kiosk restarted
+# forever behind a black screen. Three cycles of 32 s fit in 120 s with room.
+StartLimitIntervalSec=120
 
 [Service]
 Type=simple
