@@ -9,8 +9,11 @@
 # but it is not a test run: on a container whose kernel has no dm_mod there is no way to
 # find out whether provisioning works, which is most of what there is to find out.
 #
-# This recovers four of the five. All four pass, which is the claim worth making about a
-# harness like this one and was not true of the first two attempts at it.
+# This recovers all five. The first four run inside the machine whole. The fifth,
+# tests/qemu_boot.sh, is split: its test image is built here, the stick is provisioned
+# inside the machine, and the stick is brought back out and booted under the firmware
+# here -- see "What the fifth needs" below. All five pass, which is the claim worth
+# making about a harness like this one and was not true of the first two attempts at it.
 #
 # There is a kernel with device-mapper already in this repository's output, though:
 # the installer image's own. tests/image_boot.sh proves it, by asking the booted image
@@ -41,12 +44,17 @@
 # finish is exactly what a harness wants. The image needs a unit of its own because its
 # self-test has to coexist with a normal boot. This does not.
 #
-# # What it does not cover
+# # What the fifth needs
 #
-# tests/qemu_boot.sh, the fifth dm-gated check, boots a provisioned stick under UEFI
-# firmware. Running it here would mean QEMU inside QEMU with no hardware virtualization
-# under either, which is not a test anyone would wait for. It stays skipped, and
-# `scripts/ci.sh` stays the place that says so.
+# tests/qemu_boot.sh boots a provisioned stick under UEFI firmware. Running it whole in
+# the machine would mean QEMU inside QEMU with no hardware virtualization under either,
+# which is not a test anyone would wait for, and for a long time it stayed skipped on a
+# host without device-mapper. It has three stages now, and this runs each where it can
+# run: the test image is built here with xorriso, which the image does not carry; the
+# machine provisions the stick around it and leaves the stick on the scratch disk; and
+# once the machine has powered off, debugfs lifts the stick off that disk without
+# mounting it -- mounting would need a loop device, the thing this host lacks -- and the
+# boot stage runs here, with the firmware, as the workflow runs it.
 #
 # Emulation is the cost. There is no /dev/kvm in the environment this was written for,
 # so everything runs under TCG, and Argon2id at the shipped cost -- 256 MiB and four
@@ -109,10 +117,10 @@ case "${SCRATCH_SIZE%[KMGT]}" in
         exit 2 ;;
 esac
 
-# Default: every dm-gated suite but qemu_boot.sh. Override by naming them as arguments.
-# The suites that exist, named once: the default when none is asked for, the list a
-# request is checked against, and the list the refusal prints.
-KNOWN="end_to_end duress_e2e initramfs_archive payload_e2e"
+# Default: every dm-gated suite. Override by naming them as arguments. The suites that
+# exist, named once: the default when none is asked for, the list a request is checked
+# against, and the list the refusal prints.
+KNOWN="end_to_end duress_e2e initramfs_archive payload_e2e qemu_boot"
 SUITES=${*:-$KNOWN}
 
 # Every requested name checked here, before anything is built or booted. A misspelled
@@ -138,7 +146,9 @@ require() {
 }
 
 [ -r "$ISO" ] || require "$ISO does not exist (run image/build.sh first)"
-for t in qemu-system-x86_64 xorriso tar truncate; do
+# debugfs is e2fsprogs', and is how the fifth suite's stick comes back off the scratch
+# disk without a loop device to mount it with.
+for t in qemu-system-x86_64 xorriso tar truncate debugfs; do
     command -v "$t" >/dev/null 2>&1 || require "$t is not installed"
 done
 [ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
@@ -197,6 +207,17 @@ cp "$UNLOCK" "$PAY/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock"
 # Laid out at the path the suite defaults to, relative to its own $ROOT, so nothing in
 # the machine has to set DUMP_ARCHIVE.
 cp "$DUMP" "$PAY/target/debug/examples/dump_archive"
+
+# The fifth suite's test image, built here because the machine has no xorriso. Its own
+# iso stage builds it, so there is one description of that image.
+case " $SUITES " in
+    *" qemu_boot "*)
+        mkdir -p "$PAY/qemu-boot"
+        OUBLIETTE_QEMU_BOOT_STAGE=iso OUBLIETTE_QEMU_BOOT_ISO="$PAY/qemu-boot/test.iso" \
+            OUBLIETTE_REQUIRE_QEMU=1 sh "$ROOT/tests/qemu_boot.sh" > "$WORK/qemu-boot-iso.log" 2>&1 ||
+            { cat "$WORK/qemu-boot-iso.log" >&2; fail "could not build the test image for qemu_boot"; }
+        ;;
+esac
 
 # The one tool the suites need that the image does not carry: tests/payload_e2e.sh
 # builds two ISOs to copy onto the stick. Shipped with its own libraries rather than
@@ -268,6 +289,28 @@ case "$suite" in
         else
             "$bin" --test-threads=1
             rc=$?
+            if [ "$rc" = 0 ]; then
+                echo "DMVM result $suite ok $rc"
+            else
+                echo "DMVM result $suite fail $rc"
+            fi
+        fi
+        ;;
+    qemu_boot)
+        # The provision stage only: the image came in the payload, the stick goes out
+        # on the scratch disk for the host to boot. See the header.
+        script="$root/tests/qemu_boot.sh"
+        if [ ! -x "$script" ]; then
+            echo "DMVM result $suite skip 0 (no $script)"
+        else
+            mkdir -p "$root/out"
+            OUBLIETTE_QEMU_BOOT_STAGE=provision \
+                OUBLIETTE_QEMU_BOOT_ISO="$root/qemu-boot/test.iso" \
+                OUBLIETTE_QEMU_BOOT_STICK="$root/out/qemu-boot-stick.img" "$script"
+            rc=$?
+            # So the stick is on the disk, not in the page cache, when the host reads
+            # the disk after the machine powers off.
+            sync
             if [ "$rc" = 0 ]; then
                 echo "DMVM result $suite ok $rc"
             else
@@ -433,6 +476,27 @@ ${SUITE_TIMEOUT}s?)"
     verdict=${line%% *}
     case "$verdict" in
         ok)
+            if [ "$suite" = qemu_boot ]; then
+                # The machine's half is done: the stick is on the scratch disk. This
+                # half boots it, here, with the firmware. debugfs reads the ext4 image
+                # directly; the machine unmounted it cleanly on its way down.
+                stick="$WORK/qemu-boot-stick.img"
+                if ! debugfs -R "dump /out/qemu-boot-stick.img $stick" "$WORK/scratch.img" \
+                    > "$WORK/debugfs.log" 2>&1 || [ ! -s "$stick" ]; then
+                    failed=$((failed + 1))
+                    echo "  FAIL  $suite (the machine provisioned the stick, but it could not be read off the scratch disk)"
+                    cat "$WORK/debugfs.log" >&2
+                    continue
+                fi
+                if ! OUBLIETTE_QEMU_BOOT_STAGE=boot OUBLIETTE_QEMU_BOOT_STICK="$stick" \
+                    OUBLIETTE_REQUIRE_QEMU=1 sh "$ROOT/tests/qemu_boot.sh" > "$WORK/qemu-boot-host.log" 2>&1; then
+                    failed=$((failed + 1))
+                    echo "  FAIL  $suite (the stick the machine provisioned did not boot here)"
+                    sed 's/^/      /' "$WORK/qemu-boot-host.log" >&2
+                    continue
+                fi
+                rm -f "$stick"
+            fi
             passed=$((passed + 1))
             echo "  ok    $suite"
             ;;

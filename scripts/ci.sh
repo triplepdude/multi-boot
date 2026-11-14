@@ -442,12 +442,13 @@ else
         as_root ./tests/image_boot.sh
     run_check 'the image is reproducible from the same root' "${NO_IMAGE:-$NO_ROOT}" \
         as_root ./scripts/check-reproducible.sh
-    # Four of the five checks above that device-mapper gates -- three on $NO_DM
-    # directly and the exFAT one through it, since NO_EXFAT starts as NO_DM -- are
-    # recovered here, by booting the image's kernel, which has device-mapper as
-    # tests/image_boot.sh establishes, and running them in there. The fifth,
-    # tests/qemu_boot.sh, is not: it boots a stick under UEFI firmware, so running it
-    # in here would be QEMU inside QEMU. Opt-in because without /dev/kvm it is slow --
+    # The five checks above that device-mapper gates -- four on $NO_DM directly and the
+    # exFAT one through it, since NO_EXFAT starts as NO_DM -- are recovered here, by
+    # booting the image's kernel, which has device-mapper as tests/image_boot.sh
+    # establishes, and running them in there. tests/qemu_boot.sh is the one that
+    # cannot run in there whole, since booting a stick under firmware inside the
+    # machine would be QEMU inside QEMU; the harness provisions its stick in the
+    # machine and boots it out here. Opt-in because without /dev/kvm it is slow --
     # measured at seven minutes for the duress chain, ten for the payload copy and
     # nineteen for the loop-device suite, nearly all of it Argon2id at the shipped cost
     # of 256 MiB and four iterations per keyslot. Needs no root,

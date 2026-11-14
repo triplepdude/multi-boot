@@ -505,8 +505,8 @@ sudo ./tests/payload_e2e.sh                             # copy images on, read t
 sudo ./tests/qemu_boot.sh                               # boots a stick under UEFI firmware
 sudo ./tests/image_boot.sh                              # boots the installer image,
                                                         # installs with it, boots that
-./tests/dm_in_vm.sh                                     # four of the five above, in a
-                                                        # machine with device-mapper
+./tests/dm_in_vm.sh                                     # the five above, in a machine
+                                                        # with device-mapper
 ```
 
 The tests that need root use loop devices, not your disks.
@@ -525,8 +525,10 @@ because the cost is emulation. Without `/dev/kvm` every Argon2id derivation — 
 and four iterations, per keyslot, deliberately — runs under TCG, so budget tens of
 minutes per suite instead of the seconds these take on real hardware — measured, on a
 machine with no `/dev/kvm`: `duress_e2e` takes about seven minutes, `payload_e2e` ten,
-and `end_to_end` nineteen, nearly all of it Argon2id. It recovers four of the five:
-`tests/qemu_boot.sh` stays skipped, because it boots a provisioned stick under UEFI
-firmware, and running it here would mean QEMU inside QEMU with no hardware
-virtualization under either. [OPENNESS.md](OPENNESS.md)
-describes what is checked mechanically and what is still only written down.
+and `end_to_end` nineteen, nearly all of it Argon2id. It recovers all five.
+`tests/qemu_boot.sh` boots a provisioned stick under UEFI firmware, and running that
+inside the machine would mean QEMU inside QEMU with no hardware virtualization under
+either, so it is split: the machine provisions the stick, and the harness lifts it off
+the machine's disk afterwards and boots it here, with the firmware.
+[OPENNESS.md](OPENNESS.md) describes what is checked mechanically and what is still
+only written down.

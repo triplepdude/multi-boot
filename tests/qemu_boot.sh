@@ -21,6 +21,26 @@
 # up to and including sourcing the distro's own config is what is being verified.
 #
 # Needs root, qemu-system-x86_64 and OVMF. Skips otherwise unless OUBLIETTE_REQUIRE_QEMU=1.
+#
+# # Stages
+#
+# The work falls into three parts with different needs, and OUBLIETTE_QEMU_BOOT_STAGE
+# runs one of them alone:
+#
+#   iso         build the casper-shaped test image, to OUBLIETTE_QEMU_BOOT_ISO.
+#               Needs xorriso and nothing else.
+#   provision   catalog that image and provision a stick around it, left at
+#               OUBLIETTE_QEMU_BOOT_STICK. Needs root, device-mapper and the tools
+#               provisioning shells out to -- and no firmware, no QEMU.
+#   boot        boot OUBLIETTE_QEMU_BOOT_STICK under the firmware and check it.
+#               Needs qemu-system-x86_64 and OVMF, and no root.
+#
+# Unset, all three run here in one go, which is what the workflow does. The split
+# exists for tests/dm_in_vm.sh, on a host with no device-mapper: it builds the image
+# here, provisions inside a machine that has device-mapper, and boots the result back
+# here -- so the one check that harness could not recover, because booting a stick
+# inside the machine would be QEMU inside QEMU with no hardware virtualization under
+# either, now runs with the firmware where the firmware is.
 
 set -eu
 
@@ -29,6 +49,58 @@ OUBLIETTE="${OUBLIETTE:-$ROOT/target/debug/oubliette}"
 UNLOCK="${UNLOCK:-$ROOT/target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock}"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
+
+STAGE="${OUBLIETTE_QEMU_BOOT_STAGE:-all}"
+TEST_ISO="${OUBLIETTE_QEMU_BOOT_ISO-}"
+STICK="${OUBLIETTE_QEMU_BOOT_STICK-}"
+# How long the firmware gets to show GRUB and GRUB to reach the image's own config.
+# Sixty seconds covers it under TCG on the machines this has run on; a slower one can
+# ask for more rather than fail on the clock.
+BOOT_TIMEOUT="${OUBLIETTE_QEMU_BOOT_TIMEOUT:-60}"
+
+# Usage errors, before anything is probed: a stage this script does not have, a stage
+# without the path it works on, a timeout that is not a number.
+case "$STAGE" in
+    all | iso | provision | boot) ;;
+    *)
+        echo "FAIL: OUBLIETTE_QEMU_BOOT_STAGE must be iso, provision or boot, or unset for all three, not '$STAGE'" >&2
+        exit 2
+        ;;
+esac
+case "$BOOT_TIMEOUT" in
+    *[!0-9]* | '')
+        echo "FAIL: OUBLIETTE_QEMU_BOOT_TIMEOUT must be a whole number of seconds, not '$BOOT_TIMEOUT'" >&2
+        exit 2
+        ;;
+esac
+case "$STAGE" in
+    iso)
+        [ -n "$TEST_ISO" ] || {
+            echo "FAIL: the iso stage needs OUBLIETTE_QEMU_BOOT_ISO, where to write the image" >&2
+            exit 2
+        }
+        ;;
+    provision)
+        { [ -n "$TEST_ISO" ] && [ -n "$STICK" ]; } || {
+            echo "FAIL: the provision stage needs OUBLIETTE_QEMU_BOOT_ISO, the image to catalog, and OUBLIETTE_QEMU_BOOT_STICK, where to leave the stick" >&2
+            exit 2
+        }
+        [ -r "$TEST_ISO" ] || {
+            echo "FAIL: OUBLIETTE_QEMU_BOOT_ISO=$TEST_ISO is not readable" >&2
+            exit 2
+        }
+        ;;
+    boot)
+        [ -n "$STICK" ] || {
+            echo "FAIL: the boot stage needs OUBLIETTE_QEMU_BOOT_STICK, the stick to boot" >&2
+            exit 2
+        }
+        [ -r "$STICK" ] || {
+            echo "FAIL: OUBLIETTE_QEMU_BOOT_STICK=$STICK is not readable" >&2
+            exit 2
+        }
+        ;;
+esac
 
 require() {
     if [ "${OUBLIETTE_REQUIRE_QEMU:-}" = "1" ]; then
@@ -39,27 +111,43 @@ require() {
     exit 0
 }
 
-[ "$(id -u)" = "0" ] || require "not root"
-for t in qemu-system-x86_64 losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 cryptsetup blkid \
-    grub-mkimage mcopy mmd xorriso partprobe; do
+# What each stage needs, and nothing a stage does not: the boot stage runs where there
+# is no root and no device-mapper, the provision stage where there is no firmware.
+# mtype is on the list now; it always was used, under the mtools package the others
+# come from.
+case "$STAGE" in
+    all) needs_root=yes; tools="qemu-system-x86_64 xorriso losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 cryptsetup blkid grub-mkimage mcopy mmd mtype partprobe" ;;
+    iso) needs_root=no; tools="xorriso" ;;
+    provision) needs_root=yes; tools="losetup sgdisk mkfs.vfat mkfs.exfat mkfs.ext4 cryptsetup blkid grub-mkimage mcopy mmd mtype partprobe" ;;
+    boot) needs_root=no; tools="qemu-system-x86_64" ;;
+esac
+if [ "$needs_root" = yes ]; then
+    [ "$(id -u)" = "0" ] || require "not root"
+fi
+for t in $tools; do
     command -v "$t" >/dev/null 2>&1 || require "$t is not installed"
 done
 
-# Provisioning creates a filesystem inside every container, which can only be written
-# through the device-mapper mapping. A container usually cannot, so this is a skip like
-# the others rather than a failure. The same question provisioning itself asks: see
-# tests/lib-device-mapper.sh.
-# shellcheck source=tests/lib-device-mapper.sh
-. "$ROOT/tests/lib-device-mapper.sh"
-if ! device_mapper_usable; then
-    require "device-mapper is not usable: $(device_mapper_reason)"
+if [ "$STAGE" = all ] || [ "$STAGE" = provision ]; then
+    # Provisioning creates a filesystem inside every container, which can only be
+    # written through the device-mapper mapping. A container usually cannot, so this is
+    # a skip like the others rather than a failure. The same question provisioning
+    # itself asks: see tests/lib-device-mapper.sh.
+    # shellcheck source=tests/lib-device-mapper.sh
+    . "$ROOT/tests/lib-device-mapper.sh"
+    if ! device_mapper_usable; then
+        require "device-mapper is not usable: $(device_mapper_reason)"
+    fi
+    [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
+    # Passed explicitly below rather than left to be found relative to the working
+    # directory, because the boot chain now refuses to write persistence entries
+    # without it.
+    [ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl)"
 fi
-[ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
-[ -r "$OVMF_VARS" ] || require "$OVMF_VARS is not readable (install ovmf)"
-[ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
-# Passed explicitly below rather than left to be found relative to the working
-# directory, because the boot chain now refuses to write persistence entries without it.
-[ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl)"
+if [ "$STAGE" = all ] || [ "$STAGE" = boot ]; then
+    [ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
+    [ -r "$OVMF_VARS" ] || require "$OVMF_VARS is not readable (install ovmf)"
+fi
 
 WORK=$(mktemp -d)
 LOOP=""
@@ -87,6 +175,17 @@ fail() {
 
 MIB=$((1024 * 1024))
 
+# --- the test image ---------------------------------------------------------------
+# Skipped in the provision stage, which is handed one; written where the iso stage is
+# told to put it. The heredocs below stay at the margin: a heredoc body is the file's
+# text, not this script's, and its terminator must start the line.
+if [ "$STAGE" = provision ]; then
+    skip_iso=yes
+else
+    skip_iso=no
+    [ -n "$TEST_ISO" ] || TEST_ISO="$WORK/test.iso"
+fi
+if [ "$skip_iso" = no ]; then
 # A casper-shaped ISO that ships its own loopback.cfg, like Ubuntu's does.
 mkdir -p "$WORK/tree/casper" "$WORK/tree/boot/grub" "$WORK/tree/EFI/BOOT"
 echo stub > "$WORK/tree/casper/vmlinuz"
@@ -99,10 +198,23 @@ menuentry "OUBLIETTE-LOOPBACK-REACHED" {
 }
 CFG
 dd if=/dev/zero of="$WORK/tree/EFI/BOOT/BOOTX64.EFI" bs=1k count=32 status=none
-xorriso -as mkisofs -quiet -V "Oubliette Test Image" -o "$WORK/test.iso" "$WORK/tree" 2>/dev/null ||
+xorriso -as mkisofs -quiet -V "Oubliette Test Image" -o "$TEST_ISO" "$WORK/tree" 2>/dev/null ||
     fail "could not build the test ISO"
 ok "built a casper-shaped test ISO carrying its own loopback.cfg"
+if [ "$STAGE" = iso ]; then
+    echo
+    echo "$checks checks passed: the test image is at $TEST_ISO"
+    exit 0
+fi
+fi
 
+# --- the stick --------------------------------------------------------------------
+if [ "$STAGE" = boot ]; then
+    skip_stick=yes
+else
+    skip_stick=no
+fi
+if [ "$skip_stick" = no ]; then
 cat > "$WORK/recipe.toml" <<EOF
 format_version = 1
 name = "qemu-boot"
@@ -127,7 +239,7 @@ role = "normal"
 EOF
 printf 'work-passphrase\n' > "$WORK/pw.txt"
 
-"$OUBLIETTE" catalog-add --recipe "$WORK/recipe.toml" --iso "$WORK/test.iso" \
+"$OUBLIETTE" catalog-add --recipe "$WORK/recipe.toml" --iso "$TEST_ISO" \
     --name test.iso > "$WORK/catalog.log" 2>&1 ||
     { cat "$WORK/catalog.log" >&2; fail "catalog-add failed"; }
 grep -q "Casper" "$WORK/catalog.log" || fail "the image was not identified as casper"
@@ -156,7 +268,7 @@ done
 # can be placed, then reinstall the boot chain so grub.cfg carries the new UUID.
 mkfs.vfat -F32 -n OUBL-DATA "${LOOP}p2" >/dev/null 2>&1 || fail "could not format the payload"
 MTOOLS_SKIP_CHECK=1 mmd -i "${LOOP}p2" ::/isos 2>/dev/null || true
-MTOOLS_SKIP_CHECK=1 mcopy -o -i "${LOOP}p2" "$WORK/test.iso" ::/isos/test.iso 2>/dev/null ||
+MTOOLS_SKIP_CHECK=1 mcopy -o -i "${LOOP}p2" "$TEST_ISO" ::/isos/test.iso 2>/dev/null ||
     fail "could not copy the image onto the payload"
 "$OUBLIETTE" boot-install --recipe "$WORK/recipe.toml" --device "$LOOP" \
     --unlock-helper "$UNLOCK" > "$WORK/bootinstall.log" 2>&1 ||
@@ -197,12 +309,23 @@ MTOOLS_SKIP_CHECK=1 mcopy -o -i "${LOOP}p1" "$WORK/grub.cfg" ::/EFI/oubliette/gr
 losetup -d "$LOOP"
 LOOP=""
 
+if [ "$STAGE" = provision ]; then
+    mv "$WORK/stick.img" "$STICK" || fail "could not leave the stick at $STICK"
+    ok "left the provisioned stick at $STICK for the boot stage"
+    echo
+    echo "$checks checks passed: the stick is provisioned and waits to be booted"
+    exit 0
+fi
+STICK="$WORK/stick.img"
+fi
+
+# --- the boot ---------------------------------------------------------------------
 cp "$OVMF_VARS" "$WORK/vars.fd"
-timeout 60 qemu-system-x86_64 \
+timeout "$BOOT_TIMEOUT" qemu-system-x86_64 \
     -machine q35 -m 1024 -nographic -no-reboot \
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,format=raw,unit=1,file=$WORK/vars.fd" \
-    -drive "format=raw,file=$WORK/stick.img,if=none,id=usbstick" \
+    -drive "format=raw,file=$STICK,if=none,id=usbstick" \
     -device qemu-xhci -device usb-storage,drive=usbstick \
     -serial mon:stdio > "$WORK/qemu.log" 2>&1 || true
 
