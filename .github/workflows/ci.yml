@@ -133,15 +133,24 @@ jobs:
         run: cargo test -p oubliette-layout --test fuzz_plan
       - name: cryptsetup interop
         run: cargo test -p oubliette-vault --test cryptsetup_interop
-      - name: end to end on a loop device
-        # Needs root for losetup and sgdisk.
-        run: sudo -E env "PATH=$PATH" cargo test -p oubliette-cli --test end_to_end -- --test-threads=1
-      - name: build the static initramfs helper
+      - name: build the command-line tool and the static initramfs helper
+        # Before anything below runs under sudo. Everything cargo compiles as root is
+        # owned by root afterwards, and the next unprivileged `cargo build` fails on it
+        # with "failed to create directory ... Permission denied" -- which is how run
+        # 124 went red here, with this step after the loop-device suite. So every
+        # build is the runner's own, and root only runs what is already built.
         run: |
           rustup target add x86_64-unknown-linux-musl
           cargo build -p oubliette-cli
           cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
           ls -l target/x86_64-unknown-linux-musl/initramfs/oubliette-unlock
+      - name: build the loop-device suite
+        # Compiled as the runner, for the reason above, so that the sudo below finds it
+        # fresh and compiles nothing.
+        run: cargo test -p oubliette-cli --test end_to_end --no-run
+      - name: end to end on a loop device
+        # Needs root for losetup and sgdisk.
+        run: sudo -E env "PATH=$PATH" cargo test -p oubliette-cli --test end_to_end -- --test-threads=1
       - name: the whole duress chain, through the static helper
         run: sudo -E env "PATH=$PATH" ./tests/duress_e2e.sh
       - name: the initramfs archive, through GNU cpio and the real hooks

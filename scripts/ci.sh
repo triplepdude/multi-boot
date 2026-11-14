@@ -394,11 +394,18 @@ run_check 'planned layouts hold their invariants' "$NO_CARGO" \
     cargo test -p oubliette-layout --test fuzz_plan
 run_check 'cryptsetup interop' "${NO_CARGO:-$NO_CRYPTSETUP}" \
     cargo test -p oubliette-vault --test cryptsetup_interop
-run_check 'end to end on a loop device' "${NO_CARGO:-$NO_DM}" \
-    as_root cargo test -p oubliette-cli --test end_to_end -- --test-threads=1
+# Every build before anything runs as root. What cargo compiles under sudo is owned by
+# root afterwards, and the next plain `cargo build` fails on it with "Permission
+# denied" -- which is how the workflow went red on run 124, with the helper's build
+# after the loop-device suite. The suite is compiled here as the invoking user too, so
+# that the root run below finds it fresh and compiles nothing.
 run_check 'build the command-line tool' "$NO_CARGO" cargo build -p oubliette-cli
 run_check 'build the static initramfs helper' "${NO_CARGO:-$NO_MUSL}" \
     cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
+run_check 'build the loop-device suite' "$NO_CARGO" \
+    cargo test -p oubliette-cli --test end_to_end --no-run
+run_check 'end to end on a loop device' "${NO_CARGO:-$NO_DM}" \
+    as_root cargo test -p oubliette-cli --test end_to_end -- --test-threads=1
 run_check 'the duress chain, through the static helper' "$NO_DM" as_root ./tests/duress_e2e.sh
 # Device-mapper, not merely root: its last phase unpacks the archive into a chroot and
 # runs the casper hook there, and that hook opens a container. Nine checks before it
@@ -456,6 +463,14 @@ fi
 
 if [ "$MODE" != "run" ]; then
     exit 0
+fi
+
+# The checks that ran as root may have written into target/: the test scripts build
+# the binaries they need when they find them missing, and the image build compiles the
+# installer's binaries. Handed back, so the next plain `cargo build` is not the one
+# that discovers a root-owned directory in there.
+if ! is_root && [ -d target ]; then
+    as_root chown -R "$(id -u):$(id -g)" target
 fi
 
 section 'summary'
