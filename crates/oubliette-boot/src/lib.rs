@@ -369,7 +369,7 @@ pub enum BootError {
     /// A dracut image had no volume identifier recorded.
     #[error(
         "image {0:?} needs a volume identifier for root=live:CDLABEL=, but none was \
-         recorded; re-catalog it so the ISO is probed"
+         recorded; run catalog-add on it again so the ISO is probed"
     )]
     MissingVolumeId(String),
     /// Extra kernel parameters contained something that would not survive the line.
@@ -728,7 +728,14 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
             suffix
         ));
         out.push_str("    echo 'This image was not recognized, so no boot recipe is known.'\n");
-        out.push_str("    echo 'Run: oubliette catalog add --iso <path>  to probe it again.'\n");
+        // Real commands, with their real flags. This said `oubliette catalog add
+        // --iso <path>`, and there has never been a `catalog` subcommand: the parser
+        // lives in `oubliette-cli`, which this crate cannot see, and nothing tied the
+        // two together until `oubliette-cli`'s tests started feeding these lines to it.
+        out.push_str(concat!(
+            "    echo 'Probe it again with:  oubliette catalog-add --recipe <recipe> --iso <path>'\n",
+            "    echo 'then refresh the menu: oubliette boot-install --recipe <recipe> --device <dev>'\n",
+        ));
         out.push_str("    echo ''\n    echo 'Press a key to return to the menu.'\n");
         out.push_str("    read\n}\n");
         return Ok(out);
@@ -1070,9 +1077,17 @@ pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String,
     if manifest.isos.is_empty() {
         out.push_str("menuentry 'No images cataloged' {\n");
         out.push_str("    echo 'This stick has no ISO images yet.'\n");
-        out.push_str(
-            "    echo 'Add one with: oubliette catalog add --device <dev> --iso <file>'\n",
-        );
+        // Three commands, because that is what it takes: the recipe learns the image,
+        // the stick receives it along with the public manifest, and the boot chain is
+        // reinstalled so this menu is regenerated. The old text named one command
+        // that does not exist (`catalog add`, with a `--device` that `catalog-add`
+        // has never taken), which is the worst thing to tell someone standing at a
+        // GRUB prompt with a stick that will not boot.
+        out.push_str(concat!(
+            "    echo 'Add one with:  oubliette catalog-add --recipe <recipe> --iso <file>'\n",
+            "    echo 'then copy it:  oubliette copy-images --device <dev> --recipe <recipe> <file>'\n",
+            "    echo 'then the menu: oubliette boot-install --recipe <recipe> --device <dev>'\n",
+        ));
         out.push_str("    read\n}\n\n");
     }
 

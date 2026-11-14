@@ -1621,6 +1621,64 @@ mod tests {
         assert_eq!(human(64 * 1024 * 1024 * 1024), "64.0 GiB");
     }
 
+    /// Every `oubliette ...` the generated boot menu tells a user to type is a command
+    /// this binary accepts, flags included.
+    ///
+    /// The menu is written in `oubliette-boot`, which cannot see this crate's parser,
+    /// and the two drifted: it said `oubliette catalog add --device <dev>`, and there
+    /// has never been a `catalog` subcommand nor a `--device` on `catalog-add`. Someone
+    /// at a GRUB prompt with a stick that would not boot was being told to type
+    /// something that does not exist. So each such line is cut out of the two menus
+    /// that give instructions -- an empty catalog, and an image nothing recognized --
+    /// and handed to clap with its `<placeholders>` filled in.
+    #[test]
+    fn every_command_the_boot_menu_tells_a_user_to_type_parses() {
+        use oubliette_manifest::{KdfSpec, LayoutSpec};
+        let manifest = |isos| PublicManifest {
+            format_version: 1,
+            name: "test".into(),
+            layout: LayoutSpec::for_device(64 * 1024 * 1024 * 1024),
+            vault_slots: 8,
+            kdf: KdfSpec::default(),
+            vault_salt: "00".repeat(32),
+            isos,
+        };
+        let mut unknown = an_iso();
+        unknown.recipe = oubliette_manifest::BootRecipe::Unknown;
+        let opts = menu_options("1234-ABCD", "/isos", false);
+        let menus = [
+            oubliette_boot::generate(&manifest(vec![]), &opts).unwrap(),
+            oubliette_boot::generate(&manifest(vec![unknown]), &opts).unwrap(),
+        ];
+
+        for menu in &menus {
+            let mut checked = Vec::new();
+            for line in menu.lines() {
+                // An instruction reads "... with: oubliette ...". The name also turns
+                // up in prose -- "the oubliette payload partition" -- which no colon
+                // precedes, so the colon is what tells the two apart.
+                let Some(at) = line.find("oubliette ") else {
+                    continue;
+                };
+                if !line[..at].trim_end().ends_with(':') {
+                    continue;
+                }
+                let command = line[at..].trim_end_matches(['\'', ' ']);
+                let filled: Vec<&str> = command
+                    .split_whitespace()
+                    .map(|word| if word.starts_with('<') { "x" } else { word })
+                    .collect();
+                if let Err(e) = Cli::try_parse_from(&filled) {
+                    panic!("the menu says to run {command:?}, which this binary refuses:\n{e}");
+                }
+                checked.push(command.to_string());
+            }
+            // Each of these menus gives instructions, so one that yielded nothing to
+            // check is the search being wrong, not the menu being clean.
+            assert!(!checked.is_empty(), "no instruction found in:\n{menu}");
+        }
+    }
+
     /// A directory of this test's own, removed on the way out.
     fn test_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("oubliette-{label}-{}", std::process::id()));
