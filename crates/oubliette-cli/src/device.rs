@@ -523,14 +523,16 @@ const SYSFS_ROOTS: [&str; 2] = ["/sys/block", "/sys/class/block"];
 /// Sector size for `path`'s basename under each of `roots`, or [`DEFAULT_SECTOR`].
 ///
 /// The roots are a parameter so this can be tested over a fixture, which is what
-/// `partition_mismatch` and `disks::enumerate` already do and for the same reason. The
+/// `partition_mismatch` and `disks::enumerate` already do and for the same reason --
+/// and so that `disks::media_by_volume_id`, which runs over a fixture tree, can ask the
+/// same question of the same attribute rather than reading it a second way. The
 /// public function's own test asserted only `is_power_of_two() && >= 512`, which both
 /// branches satisfy by construction -- the function filters the parsed value with
 /// exactly that condition and otherwise returns 512 -- so it could not distinguish a
 /// sysfs read from the fallback, and a regression that always defaulted would have
 /// passed. On a 4Kn device that silent 512 makes every `sgdisk` LBA eight times too
 /// large.
-fn sector_size_in(roots: &[PathBuf], path: &Path) -> u64 {
+pub(crate) fn sector_size_in(roots: &[PathBuf], path: &Path) -> u64 {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return DEFAULT_SECTOR;
     };

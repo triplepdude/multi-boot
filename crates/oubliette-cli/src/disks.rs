@@ -1101,10 +1101,8 @@ fn iso_volume_id(device: &Path) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-/// Byte offset of the GPT header: LBA 1 at a 512-byte sector.
-const GPT_HEADER_OFFSET: u64 = 512;
-
-/// Whether `device` carries a GUID partition table.
+/// Whether `device`, whose logical sector is `sector` bytes, carries a GUID partition
+/// table.
 ///
 /// The one thing that tells an installer medium apart from a stick that was written
 /// from one and has since been provisioned. Both carry the same ISO9660 volume
@@ -1117,16 +1115,26 @@ const GPT_HEADER_OFFSET: u64 = 512;
 /// `image/build.sh` uses, then `sgdisk --zap-all` plus a partition table, still reads
 /// `OUBLIETTE` at byte 32808.
 ///
-/// What differs is byte 512. The image is an MBR-only hybrid -- even with
-/// `-isohybrid-gpt-basdat`, measured, that offset is zeroed -- and a provisioned stick
+/// What differs is LBA 1. The image is an MBR-only hybrid -- even with
+/// `-isohybrid-gpt-basdat`, measured, that sector is zeroed -- and a provisioned stick
 /// has `EFI PART` there, because provisioning writes a real GPT.
-fn has_gpt(device: &Path) -> bool {
+///
+/// LBA 1 is one logical sector in, not byte 512: `sgdisk` writes the table in the
+/// device's own sector size, which provisioning reads from sysfs for exactly that
+/// reason (`device::logical_sector_size`, and the comment above its use in
+/// `provision.rs`), so on a 4Kn device the header is at byte 4096. This read 512
+/// regardless, found zeros, and a 4Kn stick provisioned by this tool kept reading as
+/// unprovisioned -- which, with the volume identifier still in the gap, made it "the
+/// disk the installer itself booted from" for good, with no way to re-provision it and
+/// a message that was false. The offset is the sector size, and nothing else: a
+/// signature at byte 512 of a 4Kn device is no table the kernel would read either.
+fn has_gpt(device: &Path, sector: u64) -> bool {
     use std::io::{Read, Seek};
 
     let Ok(mut f) = std::fs::File::open(device) else {
         return false;
     };
-    if f.seek(std::io::SeekFrom::Start(GPT_HEADER_OFFSET)).is_err() {
+    if f.seek(std::io::SeekFrom::Start(sector)).is_err() {
         return false;
     }
     let mut signature = [0u8; 8];
@@ -1171,7 +1179,10 @@ pub fn media_by_volume_id(sys: &Path, dev: &Path, volid: &str) -> Vec<String> {
          * medium: blocked as "the disk the installer itself booted from" on any machine,
          * which is false, and which made re-provisioning a stick you had already made
          * impossible with no way to tell why. */
-        if has_gpt(&candidate) {
+        // In the device's own sector size, from sysfs, because that is where
+        // provisioning put the table.
+        let sector = crate::device::sector_size_in(&[sys.join("block")], Path::new(&name));
+        if has_gpt(&candidate, sector) {
             continue;
         }
         found.push(name);
@@ -1249,6 +1260,15 @@ mod tests {
             std::fs::create_dir_all(&p).unwrap();
             std::fs::write(p.join("partition"), "1\n").unwrap();
             let _ = std::os::unix::fs::symlink(&p, self.root.join("class/block").join(part));
+            self
+        }
+
+        /// Give `disk` a logical sector size other than the 512 a fixture otherwise
+        /// implies by having no `queue/logical_block_size` at all.
+        fn sector_size(&self, disk: &str, bytes: u64) -> &Self {
+            let q = self.root.join("block").join(disk).join("queue");
+            std::fs::create_dir_all(&q).unwrap();
+            std::fs::write(q.join("logical_block_size"), format!("{bytes}\n")).unwrap();
             self
         }
 
@@ -2178,11 +2198,18 @@ mod tests {
         assert!(with.iter().find(|d| d.name == "sda").unwrap().usable());
     }
 
-    /// Write a GPT header signature at LBA 1, as provisioning does.
+    /// Write a GPT header signature at LBA 1 of a 512-byte-sector device, as
+    /// provisioning does there.
     fn make_it_provisioned(at: &Path) {
+        make_it_provisioned_at(at, 512);
+    }
+
+    /// Write a GPT header signature at byte `lba1`: where LBA 1 falls for the sector
+    /// size the device has, which is where `sgdisk` puts the header.
+    fn make_it_provisioned_at(at: &Path, lba1: u64) {
         use std::io::{Seek, Write};
         let mut f = std::fs::OpenOptions::new().write(true).open(at).unwrap();
-        f.seek(std::io::SeekFrom::Start(512)).unwrap();
+        f.seek(std::io::SeekFrom::Start(lba1)).unwrap();
         f.write_all(b"EFI PART").unwrap();
     }
 
@@ -2262,20 +2289,73 @@ mod tests {
         let plain = dir.join("plain.img");
         iso_with_volid(&plain, "OUBLIETTE");
         assert!(
-            !has_gpt(&plain),
+            !has_gpt(&plain, 512),
             "a written image must not read as partitioned"
         );
 
         let partitioned = dir.join("gpt.img");
         iso_with_volid(&partitioned, "OUBLIETTE");
         make_it_provisioned(&partitioned);
-        assert!(has_gpt(&partitioned));
+        assert!(has_gpt(&partitioned, 512));
         let raw = std::fs::read(&partitioned).unwrap();
         assert_eq!(&raw[512..520], b"EFI PART");
 
         // A device that cannot be read is not a device that was identified.
-        assert!(!has_gpt(&dir.join("absent.img")));
+        assert!(!has_gpt(&dir.join("absent.img"), 512));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_provisioned_4kn_stick_is_not_the_medium_either() {
+        /* Provisioning writes the GPT in the device's own sector size -- that is what
+         * `device::logical_sector_size` is for -- so on a device with 4096-byte logical
+         * sectors the header sits at byte 4096. The probe read byte 512 regardless,
+         * found zeros, and a 4Kn stick made with this tool read as unprovisioned: with
+         * the volume identifier still in the gap before the first partition, it was
+         * "the disk the installer itself booted from", blocked for good under a message
+         * that was false, and could never be re-provisioned. */
+        let f = Fixture::new("volid-4kn");
+        f.disk("sdb", 1 << 21, true, "Live");
+        f.disk("sdc", 1 << 21, true, "Already made, 4Kn")
+            .sector_size("sdc", 4096);
+        f.disk("sdd", 1 << 21, true, "Live copy, 4Kn")
+            .sector_size("sdd", 4096);
+        let dev = f.root.join("dev");
+        for name in ["sdb", "sdc", "sdd"] {
+            iso_with_volid(&dev.join(name), "OUBLIETTE");
+        }
+        // sdc was provisioned where sgdisk puts a 4Kn device's header.
+        make_it_provisioned_at(&dev.join("sdc"), 4096);
+        assert_eq!(
+            &std::fs::read(dev.join("sdc")).unwrap()[512..520],
+            &[0u8; 8],
+            "the fixture must leave byte 512 clear, or this test proves nothing"
+        );
+
+        assert_eq!(
+            media_by_volume_id(&f.root, &dev, "OUBLIETTE"),
+            vec!["sdb".to_string(), "sdd".to_string()],
+            "a 4Kn stick provisioned by this tool was still identified as the installer's medium"
+        );
+
+        // The offset is the sector size and nothing else. A signature at byte 512 of a
+        // 4Kn device is no table the kernel would read, so it is not one here either:
+        // the stick still carries the image, and the kernel would boot it.
+        make_it_provisioned_at(&dev.join("sdd"), 512);
+        assert_eq!(
+            media_by_volume_id(&f.root, &dev, "OUBLIETTE"),
+            vec!["sdb".to_string(), "sdd".to_string()],
+            "a stray signature at byte 512 of a 4Kn device read as a partition table"
+        );
+
+        // And a sysfs value that is not a sector size falls back to 512, so a device
+        // whose queue attributes are missing or nonsense is read the way it always was.
+        f.sector_size("sdb", 1536);
+        make_it_provisioned(&dev.join("sdb"));
+        assert_eq!(
+            media_by_volume_id(&f.root, &dev, "OUBLIETTE"),
+            vec!["sdd".to_string()]
+        );
     }
 
     #[test]
