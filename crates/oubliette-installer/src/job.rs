@@ -821,6 +821,12 @@ fn run(
     let mount = app.scratch.join("payload");
     std::fs::create_dir_all(&mount)
         .map_err(|e| format!("could not make {}: {e}", mount.display()))?;
+    // `provisioned` is alive here, and that is load-bearing: it holds the device
+    // claim, and the moment the claim goes, udevd re-reads the partition table and the
+    // partition nodes vanish for an instant. This mount lost that race -- "mount
+    // /dev/vda2 ... failed: mount exited with status 32", with every byte of the stick
+    // already written -- when the claim was dropped at the end of `provision::run`.
+    // See `Provisioned::claim`; it is released below, after the unmount.
     sys.mount(&payload, &mount, exfat.fstype())
         .map_err(|e| format!("could not mount the payload partition: {e}"))?;
 
@@ -831,6 +837,10 @@ fn run(
     if let Err(e) = sys.unmount(&mount) {
         job.say(format!("warning: could not unmount the payload: {e}"));
     }
+    // Only now does the device claim go, with nothing of ours on the disk open, so the
+    // re-read udevd answers it with finds nothing busy and the kernel's view of the
+    // table is the one just written.
+    drop(provisioned);
     outcome?;
 
     job.say("done. Remove the stick and boot a machine from it.");

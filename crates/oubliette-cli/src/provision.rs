@@ -531,6 +531,29 @@ pub struct Provisioned {
     pub payload_uuid: String,
     /// The generated `grub.cfg`, as installed.
     pub grub_cfg: String,
+    /// The claim on the device, held since before the first write and handed to the
+    /// caller rather than released here, for as long as the caller keeps this value.
+    ///
+    /// Releasing it is not a quiet act. The device node was open for writing, and
+    /// systemd's block rules watch exactly that -- `60-block.rules`, "watch metadata
+    /// changes, caused by tools closing the device node which was opened for
+    /// writing", `OPTIONS+="watch"` on `sd*`, `vd*`, `nvme*`, `mmcblk*` and the rest --
+    /// so the close makes udevd synthesize a change event for the disk, and udevd's
+    /// handling of that event takes this very lock, `flock(LOCK_EX|LOCK_NB)` on the
+    /// whole disk, and if it gets it asks the kernel to re-read the partition table
+    /// (its log line for the other case is "Failed to re-read partition table,
+    /// ignoring"). The kernel then deletes and re-creates every partition device. A
+    /// caller that released the claim at the end of provisioning and mounted the
+    /// payload partition next raced that re-read, and lost often enough on a slow
+    /// machine to fail an install after everything had been written: the graphical
+    /// installer's "could not mount the payload partition: mount /dev/vda2 at
+    /// /var/lib/oubliette/payload failed: mount exited with status 32", reproduced
+    /// on this project's own boot test with the machine held to two processors.
+    /// While this is held, udevd's non-blocking lock fails and it leaves the table
+    /// alone; the re-read happens when the caller is done, which is when it should.
+    ///
+    /// `None` under a dry runner, which claims nothing.
+    pub claim: Option<crate::device::DeviceClaim>,
 }
 
 /// Which LUKS2 keyslot each passphrase of a container with a second one occupies.
@@ -702,16 +725,17 @@ pub fn run<R: Runner>(
     }
 
     /* And claim the device against another run of this tool, for the rest of this
-     * function. Nothing held a lock of any kind before, so two runs against one disk
+     * function and then for as long as the caller keeps the result -- it is handed
+     * back in `Provisioned::claim`, and that field says why releasing it early cost an
+     * install. Nothing held a lock of any kind before, so two runs against one disk
      * both proceeded: each rewriting the partition table and formatting over the
      * other's work. The kernel stops that only once one of them has mounted something,
      * which is after both have already repartitioned and formatted.
      *
      * Bound to a name rather than discarded: `let _ = claim(..)` would drop the guard
      * immediately and release the lock on the spot, which is the whole value gone and
-     * nothing to show it. The leading underscore keeps the unused-variable lint quiet
-     * while the binding still lives to the end of the scope. */
-    let _device_claim = if sys.runner().is_live() {
+     * nothing to show it. */
+    let device_claim = if sys.runner().is_live() {
         Some(crate::device::claim(&opts.device)?)
     } else {
         None
@@ -1201,6 +1225,7 @@ pub fn run<R: Runner>(
         vault,
         payload_uuid,
         grub_cfg,
+        claim: device_claim,
     })
 }
 

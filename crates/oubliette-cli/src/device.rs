@@ -120,6 +120,15 @@ pub enum DeviceError {
 /// The lock lives with the file descriptor, so it is released by this value being
 /// dropped and also by the process ending however it ends. A killed run leaves nothing
 /// behind to clean up, which a lock file would not have managed.
+///
+/// Releasing it has a consequence worth knowing before choosing where to drop it. The
+/// descriptor was opened for writing, systemd's block rules watch whole disks for a
+/// close after writing, and udevd answers that close by taking this same lock
+/// non-blocking and, when it gets it, having the kernel re-read the partition table --
+/// which deletes and re-creates every partition device. So the claim must outlive
+/// every use of a partition node that follows provisioning, the installer's mount of
+/// the payload included; `provision::run` hands it back in `Provisioned::claim` for
+/// that reason, and that field tells the story of the install that was lost to it.
 #[derive(Debug)]
 pub struct DeviceClaim {
     /// Dropping this releases the lock. Never read.

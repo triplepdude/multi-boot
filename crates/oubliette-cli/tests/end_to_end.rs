@@ -460,6 +460,25 @@ fn provisions_a_stick_and_unlocks_every_role() {
     let r = recipe(1024 * MIB);
 
     let provisioned = provision_stick(&loop_dev, &r, "e2e-roles");
+
+    // The run hands its device claim out in the result rather than releasing it.
+    // Released, the close of the written-to disk makes udevd re-read the partition
+    // table, and the partition nodes vanish for a moment -- which the installer's mount
+    // of the payload, issued right after the run, lost a race to (see
+    // `Provisioned::claim`). So while this result lives, a second claim must be refused
+    // -- after the claim's own ten-second wait for a udev holder, which is what the
+    // time this takes is -- and once the result is dropped, at the end of this test,
+    // granted. Mutation: a `run` that drops the claim before returning makes the first
+    // of those two claims succeed.
+    assert!(
+        provisioned.claim.is_some(),
+        "a live run returned no device claim"
+    );
+    assert!(
+        device::claim(loop_dev.path()).is_err(),
+        "the device could be claimed while the provisioning result still held it"
+    );
+
     let layout = &provisioned.layout;
     let persistence_dev = provision::partition_path(loop_dev.path(), layout.persistence().number);
 
@@ -628,6 +647,10 @@ fn provisions_a_stick_and_unlocks_every_role() {
         .is_none(),
         "an unrelated passphrase opened a slot"
     );
+
+    // And the claim goes with the result, so the device is usable again.
+    drop(provisioned);
+    device::claim(loop_dev.path()).expect("the device is claimable once the result is dropped");
 }
 
 /// The boot chain really lands on the ESP: a GRUB binary built from source at the
