@@ -17,7 +17,10 @@
 //! set read-only with `blockdev --setro`, and an eMMC's hardware boot areas, which are
 //! block devices of their own and were listed as 4 MiB install targets.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Sector size `/sys/block/*/size` is always expressed in, regardless of the device's
 /// own logical block size.
@@ -208,6 +211,19 @@ fn device_by_number(sys: &Path, devno: &str) -> Option<String> {
 /// the command line both match on part of this text.
 const LIVE_MEDIUM_REASON: &str = "this is the disk the installer itself booted from";
 
+/// Why a disk whose contents have not been read yet is refused.
+///
+/// The volume-id read that tells the installer's medium from any other disk runs off
+/// the request path, one thread per disk -- see [`MediumScan`] -- and a disk whose read
+/// has not come back is one this module cannot yet say anything about. The safe answer
+/// is the medium's, without the released medium's way out: refused, for a reason that
+/// says it is temporary.
+const UNREAD_REASON: &str = concat!(
+    "not yet identified: this disk is still being read to tell whether it carries the ",
+    "installer's own image. That normally takes a moment, and it is refused until it ",
+    "has finished. Try again shortly."
+);
+
 /// What writing the released medium costs, for the one case where it is allowed.
 ///
 /// Says the cost rather than the mechanism: that it is safe is this module's problem,
@@ -260,12 +276,25 @@ pub struct InUse<'a> {
     /// apart by contents. Every one of them is refused, because picking one would be
     /// wrong half the time on the question of which disk may be erased.
     ///
-    /// Read once, when the list is first asked for, and not again: see
-    /// [`committed_here`]. So a stick plugged in later and carrying the same image is
-    /// not in here -- which is the right answer rather than a gap, because a disk that
-    /// was not attached at startup is not a disk this was booted from, and re-writing
-    /// a spare installer stick is a thing someone may legitimately want to do.
+    /// Read once, from the disks attached when the list is first asked for, and not
+    /// again: see [`MediumScan`]. So a stick plugged in later and carrying the same
+    /// image is not in here -- which is the right answer rather than a gap, because a
+    /// disk that was not attached at startup is not a disk this was booted from, and
+    /// re-writing a spare installer stick is a thing someone may legitimately want to
+    /// do. What is remembered is the disk and not its name: a medium pulled and plugged
+    /// back in is named here under whatever the kernel calls it now, and a different
+    /// stick that took its old name is not.
     pub media: &'a [String],
+    /// Kernel names of the disks whose volume-id read has not finished.
+    ///
+    /// The read runs off the request path, one thread per disk, so that a device that
+    /// is slow to answer -- a USB stick in SCSI error recovery, a disk spinning up --
+    /// holds up its own verdict and nobody else's. Until the read comes back nothing
+    /// here can say whether such a disk is the medium, and the one safe answer is to
+    /// refuse it, with `UNREAD_REASON` saying that it is temporary. Empty on every
+    /// machine where every disk answered within `SCAN_WAIT`, which is every healthy
+    /// one.
+    pub unread: &'a [String],
     /// Whether the medium those disks carry has been released -- copied into RAM and
     /// unmounted -- so that writing it is safe. See [`medium_released`].
     ///
@@ -296,6 +325,7 @@ impl<'a> InUse<'a> {
             mounts,
             swaps: "",
             media: &[],
+            unread: &[],
             medium_free: false,
             zfs_imported: false,
         }
@@ -676,6 +706,15 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Verdict {
             None => out.push((medium.clone(), LIVE_MEDIUM_REASON.to_string())),
         }
     }
+    // And a disk whose read is still out. Nothing is known either way, so it gets the
+    // medium's treatment without the released medium's way out: refused. A reason some
+    // other rule already recorded stands, because it is the more informative one and
+    // the read's result, whichever way it goes, would not lift it.
+    for name in in_use.unread {
+        if !out.iter().any(|(d, _)| d == name) {
+            out.push((name.clone(), UNREAD_REASON.to_string()));
+        }
+    }
     Verdict {
         disks: out,
         cautions,
@@ -973,6 +1012,9 @@ pub struct Committed {
     pub swaps: String,
     /// Disks carrying the installer's own image, by kernel name.
     pub media: Vec<String>,
+    /// Disks whose volume-id read has not finished, by kernel name. See
+    /// [`InUse::unread`].
+    pub unread: Vec<String>,
     /// Whether OpenZFS reports an imported pool. See [`InUse::zfs_imported`].
     pub zfs_imported: bool,
 }
@@ -984,6 +1026,7 @@ impl Committed {
             mounts: &self.mounts,
             swaps: &self.swaps,
             media: &self.media,
+            unread: &self.unread,
             // Derived from the mount table rather than stored, so it cannot be set by
             // a caller who did not read one.
             medium_free: medium_released(&self.mounts),
@@ -998,16 +1041,25 @@ impl Committed {
 /// alternative is refusing every disk on a system whose `/proc` is not mounted, and
 /// that is every container this is tested in.
 ///
-/// The volume-id scan runs once per process and is remembered. It reads 2 KiB from
-/// every disk, and the interface polls the list every three seconds; the medium does
-/// not change under a running installer, so re-reading it would be two hundred reads
-/// an hour to learn nothing. The mount table, which does change, is read every time.
+/// The volume-id scan is one [`MediumScan`] for the process. Its reads happen once,
+/// for the disks attached at the first call, each on a thread of its own; every call
+/// after that is a few sysfs reads per disk to match identities, and opens no device.
+/// The interface polls the list every three seconds, and the medium does not change
+/// under a running installer, so re-reading it would be two hundred reads an hour to
+/// learn nothing. The mount table, which does change, is read every time.
 ///
 /// The mount table is `/proc/self/mountinfo`, for its device numbers -- see `Mount`
 /// -- and `/proc/mounts` only on a kernel that has no mountinfo, which is none since
 /// 2.6.26 but costs nothing to allow for.
 pub fn committed_here() -> Committed {
-    static MEDIA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static SCAN: std::sync::OnceLock<MediumScan> = std::sync::OnceLock::new();
+    // Nothing in here opens a device, so the lock around the first call is held for a
+    // file read and two path copies, not for however long a stick takes to answer.
+    let scan = SCAN.get_or_init(|| {
+        let volid = std::fs::read_to_string(MEDIUM_VOLID_FILE).unwrap_or_default();
+        MediumScan::new(Path::new("/sys"), Path::new("/dev"), volid.trim())
+    });
+    let media = scan.media(SCAN_WAIT);
     Committed {
         mounts: std::fs::read_to_string("/proc/self/mountinfo")
             .ok()
@@ -1015,15 +1067,22 @@ pub fn committed_here() -> Committed {
             .or_else(|| std::fs::read_to_string("/proc/mounts").ok())
             .unwrap_or_default(),
         swaps: std::fs::read_to_string("/proc/swaps").unwrap_or_default(),
-        media: MEDIA
-            .get_or_init(|| {
-                let volid = std::fs::read_to_string(MEDIUM_VOLID_FILE).unwrap_or_default();
-                media_by_volume_id(Path::new("/sys"), Path::new("/dev"), volid.trim())
-            })
-            .clone(),
+        media: media.carrying,
+        unread: media.unread,
         zfs_imported: zfs_pool_imported(Path::new(ZFS_KSTAT_DIR)),
     }
 }
+
+/// How long a call to [`committed_here`] waits for volume-id reads still out.
+///
+/// Long enough that a healthy disk is never reported as unread -- a stick answers in
+/// milliseconds, a hard disk that has to spin up in a few seconds, and that one shows
+/// as "still being read" for a poll or two and then resolves -- and short enough that a
+/// device which has stopped answering holds a request for this long and no longer. The
+/// interface polls every three seconds, so a stalled device costs each poll about one
+/// interval and the page a late answer, where it used to cost every request the whole
+/// stall and then the connection cap.
+const SCAN_WAIT: Duration = Duration::from_secs(3);
 
 /// Where OpenZFS reports one subdirectory per imported pool.
 const ZFS_KSTAT_DIR: &str = "/proc/spl/kstat/zfs";
@@ -1141,10 +1200,32 @@ fn has_gpt(device: &Path, sector: u64) -> bool {
     f.read_exact(&mut signature).is_ok() && &signature == b"EFI PART"
 }
 
-/// Every disk carrying an ISO9660 image whose volume identifier is `volid`.
+/// Whether the device at `path`, whose logical sector is `sector` bytes, carries the
+/// installer image whose volume identifier is `volid`: the ISO9660 identifier, and no
+/// partition table over it.
+///
+/// The volume identifier survives being provisioned, so matching it is not the same as
+/// being an installer medium. A stick written from this image and then turned into an
+/// oubliette stick still answers `OUBLIETTE` here, for good -- nothing in provisioning
+/// clears byte 32768, which sits in the untouched gap before the first partition.
+/// Without the second half, every stick ever made with this tool was identified as the
+/// medium: blocked as "the disk the installer itself booted from" on any machine, which
+/// is false, and which made re-provisioning a stick you had already made impossible
+/// with no way to tell why.
+///
+/// Two reads of one sector each, and the only place in this module a disk is opened.
+fn carries_image(path: &Path, sector: u64, volid: &str) -> bool {
+    iso_volume_id(path).as_deref() == Some(volid) && !has_gpt(path, sector)
+}
+
+/// Every disk carrying an ISO9660 image whose volume identifier is `volid`, read now
+/// and in this thread.
 ///
 /// How live-boot found the medium to begin with, asked again from userspace, because
-/// under `toram` the mount table no longer names it. One 2 KiB read per disk.
+/// under `toram` the mount table no longer names it. The running system asks through
+/// [`MediumScan`], which reads each disk once and remembers it; this is the same rule
+/// without the memory, for a test that wants one answer about one tree, and the two
+/// share `carries_image` so they cannot drift.
 ///
 /// `dev` is a parameter beside `sys` so a test can point both at a directory of
 /// fixture files rather than at real block devices.
@@ -1156,40 +1237,328 @@ pub fn media_by_volume_id(sys: &Path, dev: &Path, volid: &str) -> Vec<String> {
     if volid.is_empty() {
         return Vec::new();
     }
-    let Ok(entries) = std::fs::read_dir(sys.join("block")) else {
-        return Vec::new();
-    };
-    let mut found: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_virtual(&name) {
-            continue;
-        }
-        let candidate = dev.join(&name);
-        if iso_volume_id(&candidate).as_deref() != Some(volid) {
-            continue;
-        }
-        /* The volume identifier survives being provisioned, so matching it is not the
-         * same as being an installer medium. A stick written from this image and then
-         * turned into an oubliette stick still answers `OUBLIETTE` here, for good --
-         * nothing in provisioning clears byte 32768, which sits in the untouched gap
-         * before the first partition.
-         *
-         * Without this, every stick ever made with this tool was identified as the
-         * medium: blocked as "the disk the installer itself booted from" on any machine,
-         * which is false, and which made re-provisioning a stick you had already made
-         * impossible with no way to tell why. */
-        // In the device's own sector size, from sysfs, because that is where
-        // provisioning put the table.
-        let sector = crate::device::sector_size_in(&[sys.join("block")], Path::new(&name));
-        if has_gpt(&candidate, sector) {
-            continue;
-        }
-        found.push(name);
-    }
+    let mut found: Vec<String> = disks_present(sys)
+        .into_iter()
+        .filter(|(name, identity)| {
+            identity.sectors > 0 && carries_image(&dev.join(name), identity.sector, volid)
+        })
+        .map(|(name, _)| name)
+        .collect();
     // A stable order, so the list the interface shows does not reorder between polls.
     found.sort();
     found
+}
+
+/// What tells one physical disk from another, read from sysfs without opening it.
+///
+/// A kernel name is not an identity. The sd driver hands the index a pulled stick gave
+/// up to the next stick plugged in, so under `toram`, where the installer's own stick is
+/// free to be pulled, a blank stick plugged in afterwards is `sdb` exactly as the
+/// medium was, and the medium plugged back in is `sdc`. A record of "sdb carries the
+/// image" then puts the medium's caution on the blank stick -- and the page sends
+/// `overwriteInstaller` for it, since it believes the user was shown the cost -- and
+/// none on the medium, which is the one disk the cost is about. So what the scan
+/// remembers is this, and a name is looked up through it on every call.
+///
+/// Vendor, model and size are on every disk sysfs describes; the serial-like
+/// attributes are whichever the device offers, and they are what tells two sticks of
+/// one model apart. Where a device offers none, two identical blank sticks share an
+/// identity, and the cost of that is the caution shown on both -- a message, not a
+/// refusal, and the same answer the plural `media` already gives for two sticks that
+/// both carry the image.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Identity {
+    /// `device/vendor`, trimmed; empty where the bus has none, as virtio has not.
+    vendor: String,
+    /// `device/model`, trimmed.
+    model: String,
+    /// `size`, in 512-byte sectors.
+    sectors: u64,
+    /// Every serial number or world-wide identifier sysfs offers, sorted. See
+    /// [`SERIAL_ATTRS`] and [`SERIAL_WALK`].
+    serials: Vec<String>,
+    /// The logical sector size: read from the same tree at the same time because the
+    /// read of the disk needs it, and part of the key by derivation, which is harmless
+    /// -- it is a property of the device too, and no device changes it.
+    sector: u64,
+}
+
+/// Where sysfs may keep a serial number or a world-wide identifier for a disk,
+/// relative to the disk's own directory.
+///
+/// `serial` and `wwid` at the top are virtio and NVMe. Under `device/` they are SCSI
+/// -- libata fills `wwid` for SATA from the drive's identify data -- and MMC, whose
+/// cards carry `serial` and the whole card identification as `cid`. All are strings
+/// the driver read at probe time, so reading them touches no medium.
+const SERIAL_ATTRS: &[&str] = &[
+    "serial",
+    "wwid",
+    "device/serial",
+    "device/wwid",
+    "device/cid",
+];
+
+/// How many directories above the disk's `device` a `serial` is looked for.
+///
+/// For a USB stick, `device` is the SCSI logical unit and has no serial of its own; the
+/// USB device four levels up does: `.../1-1/1-1:1.0/host6/target6:0:0/6:0:0:0`. One
+/// level more and the walk reaches the hub or the controller, whose serial names the
+/// port rather than the stick and would make a stick's identity change with where it
+/// was plugged in. The walk stops at the first serial it finds.
+const SERIAL_WALK: usize = 4;
+
+/// The identity of the disk `name`, from sysfs.
+fn identity(sys: &Path, name: &str) -> Identity {
+    let dir = sys.join("block").join(name);
+    let mut serials: Vec<String> = SERIAL_ATTRS
+        .iter()
+        .filter_map(|a| attr(&dir, a))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Ok(device) = std::fs::canonicalize(dir.join("device")) {
+        let mut at = device.as_path();
+        for _ in 0..SERIAL_WALK {
+            let Some(parent) = at.parent() else {
+                break;
+            };
+            at = parent;
+            if let Some(serial) = attr(at, "serial").filter(|s| !s.is_empty()) {
+                serials.push(serial);
+                break;
+            }
+        }
+    }
+    serials.sort();
+    serials.dedup();
+    Identity {
+        vendor: attr(&dir, "device/vendor").unwrap_or_default(),
+        model: attr(&dir, "device/model").unwrap_or_default(),
+        sectors: attr(&dir, "size").and_then(|s| s.parse().ok()).unwrap_or(0),
+        serials,
+        sector: crate::device::sector_size_in(&[sys.join("block")], Path::new(name)),
+    }
+}
+
+/// Every disk under `sys/block` that could be a medium, with its identity: not a
+/// virtual device, and whatever its size, so a caller can decide what a size of zero
+/// means to it.
+fn disks_present(sys: &Path) -> Vec<(String, Identity)> {
+    let Ok(entries) = std::fs::read_dir(sys.join("block")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| !is_virtual(name))
+        .map(|name| {
+            let id = identity(sys, &name);
+            (name, id)
+        })
+        .collect()
+}
+
+/// Which attached disks carry the installer's own image, read once and remembered by
+/// what each disk is rather than by what the kernel called it.
+///
+/// # Why it reads off the request path
+///
+/// The scan used to be a `OnceLock` filled inside the first `/api/disks` request: open
+/// every non-virtual disk and read 2 KiB from each, synchronously, with every concurrent
+/// request blocked on the same lock until the last disk answered. A USB device in SCSI
+/// error recovery can hold a read for minutes -- the sd driver's timeout is thirty
+/// seconds and it retries -- and for all of that time the page's three-second poll
+/// opened a new connection that sat on the lock, until the server's thirty-two
+/// connection slots were full and the page itself was refused. One stuck stick took the
+/// interface down.
+///
+/// Each disk is read on a thread of its own, and a caller waits a bounded time for the
+/// reads of the disks present and then answers with what it has: a disk whose read is
+/// still out is reported in [`Media::unread`], which the verdict refuses with
+/// `UNREAD_REASON`. So a device that does not answer holds up its own verdict and
+/// nobody else's. A disk of size zero -- an empty card reader slot -- is not opened at
+/// all: there is nothing there to identify, and some readers take their time saying so.
+///
+/// What is still unbounded, and said here because nothing bounds it: a read that never
+/// returns holds its thread for the life of the process. There is no way from userspace
+/// to interrupt a `read(2)` on a block device, and the thread is not joined. Its entry
+/// stays unread, the disk stays refused, and the thread costs a few KiB of stack. What
+/// is bounded is everyone else: no request waits past the time it was given, and no
+/// disk's verdict depends on another disk's read.
+///
+/// # Why identities and not names
+///
+/// See `Identity`. The reads happen once, for the disks attached at the first call;
+/// after that a call lists the disks attached now, computes each one's identity from
+/// sysfs, and reports under its current name whatever was learned about that identity.
+/// A disk never seen before is neither read nor reported, which is the rule
+/// [`InUse::media`] documents: a disk that was not attached at startup is not a disk
+/// this was booted from.
+pub struct MediumScan {
+    /// Root of the sysfs tree.
+    sys: PathBuf,
+    /// Where the device nodes are.
+    dev: PathBuf,
+    /// The image's volume identifier; empty means there is nothing to look for.
+    volid: String,
+    /// What the reading threads and the callers share.
+    shared: Arc<Shared>,
+}
+
+/// The scan's state and the condition that announces a change to it.
+#[derive(Default)]
+struct Shared {
+    /// What is known of each identity seen at the first look.
+    state: Mutex<ScanState>,
+    /// Signalled by every read that finishes.
+    done: Condvar,
+}
+
+/// What the scan knows.
+#[derive(Default)]
+struct ScanState {
+    /// Whether the disks attached at the first look have been sent for reading.
+    started: bool,
+    /// Each identity seen at the first look, and whether it carries the image: `None`
+    /// while its read is still out.
+    disks: HashMap<Identity, Option<bool>>,
+}
+
+/// What the scan knows now, under the names the kernel gives the disks now.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Media {
+    /// Disks that carry the image, sorted.
+    pub carrying: Vec<String>,
+    /// Disks whose read has not come back, sorted.
+    pub unread: Vec<String>,
+}
+
+/// Take the scan's lock, poisoned or not.
+///
+/// A poisoned lock means a reading thread panicked while holding it, and the state it
+/// left is a map of answers, each written whole; there is nothing half-done to fear in
+/// it, and refusing to answer would refuse every disk for good.
+fn lock(state: &Mutex<ScanState>) -> MutexGuard<'_, ScanState> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl MediumScan {
+    /// A scan over the sysfs tree at `sys` and the device nodes at `dev`, for the image
+    /// whose volume identifier is `volid`. Reads nothing until the first [`media`].
+    ///
+    /// [`media`]: MediumScan::media
+    pub fn new(sys: &Path, dev: &Path, volid: &str) -> Self {
+        Self {
+            sys: sys.to_path_buf(),
+            dev: dev.to_path_buf(),
+            volid: volid.to_string(),
+            shared: Arc::new(Shared::default()),
+        }
+    }
+
+    /// What is known of the disks attached now, waiting at most `wait` for reads that
+    /// are still out.
+    ///
+    /// The first call sends every disk present for reading; every call waits, so that
+    /// a healthy machine never sees an unread disk and a stalled one holds no caller
+    /// longer than `wait`.
+    pub fn media(&self, wait: Duration) -> Media {
+        // The same early-out `media_by_volume_id` makes: nothing to look for, so no
+        // disk is opened and nothing is ever unread.
+        if self.volid.is_empty() {
+            return Media::default();
+        }
+        let present: Vec<(String, Identity)> = disks_present(&self.sys)
+            .into_iter()
+            .filter(|(_, id)| id.sectors > 0)
+            .collect();
+
+        // The first look: record every identity as unread and send each disk for
+        // reading. The lock is released before any thread is started, because the
+        // fallback below reads in this thread and would need it.
+        let mut to_read: Vec<(String, Identity)> = Vec::new();
+        {
+            let mut st = lock(&self.shared.state);
+            if !st.started {
+                st.started = true;
+                for (name, id) in &present {
+                    // Two disks with one identity are one entry, read twice; either
+                    // read saying "the image" makes the identity one that carries it.
+                    if st.disks.contains_key(id) {
+                        continue;
+                    }
+                    st.disks.insert(id.clone(), None);
+                    to_read.push((name.clone(), id.clone()));
+                }
+            }
+        }
+        for (name, id) in to_read {
+            self.read_off_thread(&name, id);
+        }
+
+        // Wait for the reads of the disks present, up to `wait`. Checked under the
+        // lock before each wait, so a read that finished between the check and the
+        // wait is not missed.
+        let deadline = Instant::now() + wait;
+        let mut st = lock(&self.shared.state);
+        loop {
+            let still_out = present
+                .iter()
+                .any(|(_, id)| matches!(st.disks.get(id), Some(None)));
+            if !still_out {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            st = self
+                .shared
+                .done
+                .wait_timeout(st, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+
+        let mut media = Media::default();
+        for (name, id) in present {
+            match st.disks.get(&id) {
+                Some(Some(true)) => media.carrying.push(name),
+                Some(None) => media.unread.push(name),
+                // Not the image, or a disk that was not here at the first look.
+                Some(Some(false)) | None => {}
+            }
+        }
+        // A stable order, so the list the interface shows does not reorder between
+        // polls.
+        media.carrying.sort();
+        media.unread.sort();
+        media
+    }
+
+    /// Read the disk `name` on a thread of its own and record the answer against `id`.
+    ///
+    /// If a thread cannot be started the read happens here instead, which is what
+    /// every read used to do; the caller holds no lock at this point, so that is safe.
+    fn read_off_thread(&self, name: &str, id: Identity) {
+        let path = self.dev.join(name);
+        let sector = id.sector;
+        let volid = self.volid.clone();
+        let shared = Arc::clone(&self.shared);
+        let read = move || {
+            let carries = carries_image(&path, sector, &volid);
+            let mut st = lock(&shared.state);
+            let known = st.disks.entry(id).or_insert(None);
+            *known = Some(known.unwrap_or(false) || carries);
+            shared.done.notify_all();
+        };
+        if std::thread::Builder::new()
+            .name(format!("volid-{name}"))
+            .spawn(read.clone())
+            .is_err()
+        {
+            read();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1261,6 +1630,43 @@ mod tests {
             std::fs::write(p.join("partition"), "1\n").unwrap();
             let _ = std::os::unix::fs::symlink(&p, self.root.join("class/block").join(part));
             self
+        }
+
+        /// Record a serial number on the device itself, as NVMe and MMC do.
+        fn serial(&self, disk: &str, serial: &str) -> &Self {
+            let d = self.root.join("block").join(disk).join("device");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("serial"), format!("{serial}\n")).unwrap();
+            self
+        }
+
+        /// Make `disk` a USB stick at `port`, with `serial` where the USB layer puts
+        /// it: on the USB device, four directories above the SCSI logical unit that
+        /// `block/<disk>/device` links to. The root hub above that gets a serial too,
+        /// as it has on real hardware, naming the controller.
+        fn usb_serial(&self, disk: &str, port: &str, serial: &str) -> &Self {
+            let hub = self.root.join("devices/usb1");
+            let unit = hub
+                .join(port)
+                .join(format!("{port}:1.0"))
+                .join("host6/target6:0:0/6:0:0:0");
+            std::fs::create_dir_all(&unit).unwrap();
+            std::fs::write(hub.join("serial"), "0000:00:14.0\n").unwrap();
+            std::fs::write(hub.join(port).join("serial"), format!("{serial}\n")).unwrap();
+            let device = self.root.join("block").join(disk).join("device");
+            for a in ["vendor", "model"] {
+                let _ = std::fs::copy(device.join(a), unit.join(a));
+            }
+            std::fs::remove_dir_all(&device).unwrap();
+            std::os::unix::fs::symlink(&unit, &device).unwrap();
+            self
+        }
+
+        /// Unplug `disk`: its sysfs entries and its node go away together.
+        fn pull(&self, disk: &str) {
+            std::fs::remove_dir_all(self.root.join("block").join(disk)).unwrap();
+            let _ = std::fs::remove_file(self.root.join("class/block").join(disk));
+            let _ = std::fs::remove_file(self.root.join("dev").join(disk));
         }
 
         /// Give `disk` a logical sector size other than the 512 a fixture otherwise
@@ -1410,6 +1816,7 @@ mod tests {
             swaps: "",
             media: &[],
             medium_free: false,
+            unread: &[],
             zfs_imported: true,
         };
         let disks = enumerate(&f.root, imported);
@@ -1555,6 +1962,7 @@ mod tests {
                 swaps,
                 media: &[],
                 medium_free: false,
+                unread: &[],
                 zfs_imported: false,
             },
         );
@@ -1580,6 +1988,7 @@ mod tests {
                 swaps: "Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t2097148\t0\t-2\n",
                 media: &[],
                 medium_free: false,
+                unread: &[],
                 zfs_imported: false,
             },
         );
@@ -1604,6 +2013,7 @@ mod tests {
                 swaps: "Filename\tType\n/dev/sda2 partition 1 0 -2\n",
                 media: &[],
                 medium_free: false,
+                unread: &[],
                 zfs_imported: false,
             },
         );
@@ -2021,6 +2431,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: true,
+                unread: &[],
                 zfs_imported: false,
             },
         );
@@ -2056,6 +2467,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: medium_released(mounts),
+                unread: &[],
                 zfs_imported: false,
             },
         );
@@ -2094,6 +2506,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: true,
+                unread: &[],
                 zfs_imported: false,
             },
         );
@@ -2122,6 +2535,7 @@ mod tests {
                     swaps,
                     media: &media,
                     medium_free: true,
+                    unread: &[],
                     zfs_imported: false,
                 },
             );
@@ -2182,6 +2596,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: false,
+                unread: &[],
                 zfs_imported: false,
             },
         );
@@ -2264,6 +2679,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: false,
+                unread: &[],
                 zfs_imported: false,
             },
         );
@@ -2379,6 +2795,7 @@ mod tests {
                 swaps: "",
                 media: &media,
                 medium_free: false,
+                unread: &[],
                 zfs_imported: false,
             },
         ) {
@@ -2638,6 +3055,7 @@ mod tests {
             swaps: "",
             media: &[],
             medium_free: false,
+            unread: &[],
             zfs_imported: false,
         };
 
@@ -2926,6 +3344,320 @@ mod tests {
         assert!(medium_released(
             "41 27 0:40 / /run/live/medium ro,size=2G - tmpfs tmpfs ro\n"
         ));
+    }
+
+    /// A FIFO with no writer, where a device node would be: `open(2)` on it blocks for
+    /// as long as a read of a device in error recovery would, and is released the
+    /// moment something opens it for writing.
+    fn stalled_device(at: &Path) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(at)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo {}", at.display());
+    }
+
+    #[test]
+    fn the_medium_is_remembered_by_what_it_is_and_not_by_its_name() {
+        /* The scan cached the kernel names of the disks carrying the image, once, in a
+         * process-wide OnceLock. Under `toram` the installer's stick is free to be
+         * pulled, and the sd driver hands the index it gave up to the next stick
+         * plugged in: a blank stick is then `sdb` exactly as the medium was, inherits
+         * "this is the disk the installer booted from" and its caution, and the page
+         * sends overwriteInstaller for it as if the user had been told what writing it
+         * costs; the medium plugged back in is `sdc`, and gets no caution at all. The
+         * caution has to follow the stick. */
+        let f = Fixture::new("scan-identity");
+        f.disk("sdb", 1 << 21, true, "Cruzer")
+            .serial("sdb", "LIVE-1");
+        f.disk("sdc", 1 << 21, true, "Cruzer")
+            .serial("sdc", "OTHER-7");
+        let dev = f.root.join("dev");
+        iso_with_volid(&dev.join("sdb"), "OUBLIETTE");
+        std::fs::write(dev.join("sdc"), vec![0u8; 17 * 2048]).unwrap();
+        let scan = MediumScan::new(&f.root, &dev, "OUBLIETTE");
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            scan.media(wait),
+            Media {
+                carrying: vec!["sdb".to_string()],
+                unread: vec![],
+            },
+            "the medium was not identified at the first look"
+        );
+
+        // The medium is pulled, and a blank stick of the same make takes its name.
+        f.pull("sdb");
+        f.disk("sdb", 1 << 21, true, "Cruzer")
+            .serial("sdb", "NEW-2");
+        std::fs::write(dev.join("sdb"), vec![0u8; 17 * 2048]).unwrap();
+        let now = scan.media(wait);
+        assert!(
+            !now.carrying.contains(&"sdb".to_string()),
+            "a blank stick that took the pulled medium's name inherited its caution: {now:?}"
+        );
+        assert!(now.unread.is_empty(), "{now:?}");
+
+        // The medium comes back under a new name, and is known without being read:
+        // its node here is blank, and it is still the medium, because it is the same
+        // disk.
+        f.disk("sdd", 1 << 21, true, "Cruzer")
+            .serial("sdd", "LIVE-1");
+        std::fs::write(dev.join("sdd"), vec![0u8; 17 * 2048]).unwrap();
+        let now = scan.media(wait);
+        assert_eq!(
+            now.carrying,
+            vec!["sdd".to_string()],
+            "the medium plugged back in under a new name lost its caution"
+        );
+
+        // A spare installer stick plugged in later is neither read nor the medium,
+        // which is the rule InUse::media documents: it was not here at startup, so it
+        // is not the disk this was booted from.
+        f.disk("sde", 1 << 21, true, "Cruzer")
+            .serial("sde", "SPARE-3");
+        iso_with_volid(&dev.join("sde"), "OUBLIETTE");
+        let now = scan.media(wait);
+        assert_eq!(
+            now.carrying,
+            vec!["sdd".to_string()],
+            "a stick plugged in after startup was read as the medium"
+        );
+        assert!(now.unread.is_empty(), "{now:?}");
+
+        // And the verdict puts the caution where the scan says, by name, as before.
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts: "tmpfs /run/live/medium tmpfs ro 0 0\n",
+                swaps: "",
+                media: &now.carrying,
+                unread: &now.unread,
+                medium_free: true,
+                zfs_imported: false,
+            },
+        );
+        let by_name = |n: &str| disks.iter().find(|d| d.name == n).unwrap();
+        assert!(by_name("sdd").caution.is_some());
+        assert_eq!(by_name("sdb").caution, None);
+        assert_eq!(by_name("sde").caution, None);
+
+        /* And the real system's reader goes through the scan. A cache that only the
+         * fixtures key by identity is the old OnceLock with a longer comment. */
+        let me = include_str!("disks.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let built = code
+            .split_once("pub fn committed_here()")
+            .map(|(_, rest)| rest)
+            .expect("committed_here is in this file")
+            .split_once("\n}")
+            .map(|(body, _)| body)
+            .expect("it has a body");
+        assert!(
+            built.contains("MediumScan::new(") && built.contains(".media(SCAN_WAIT)"),
+            "committed_here does not ask a MediumScan, so on a real machine the media \
+             are keyed by whatever it does use"
+        );
+    }
+
+    #[test]
+    fn an_identity_is_read_from_what_sysfs_offers_and_stops_short_of_the_hub() {
+        let f = Fixture::new("identity");
+        // Two sticks of one make and size, told apart by the USB serial four levels
+        // above the logical unit.
+        f.disk("sdb", 1 << 21, true, "Cruzer")
+            .usb_serial("sdb", "1-1", "4C530001");
+        f.disk("sdc", 1 << 21, true, "Cruzer")
+            .usb_serial("sdc", "1-2", "4C530002");
+        let b = identity(&f.root, "sdb");
+        let c = identity(&f.root, "sdc");
+        assert_eq!(b.serials, vec!["4C530001".to_string()]);
+        assert_eq!(c.serials, vec!["4C530002".to_string()]);
+        assert_ne!(b, c, "two sticks with different serials read as one disk");
+        // The hub's serial, one level further up, is not part of it: that would make
+        // a stick's identity change with the port it was in.
+        assert!(
+            !b.serials.iter().any(|s| s.contains("0000:00:14.0")),
+            "{:?}",
+            b.serials
+        );
+
+        // The same stick moved to another port is the same disk.
+        f.disk("sdd", 1 << 21, true, "Cruzer")
+            .usb_serial("sdd", "1-3", "4C530001");
+        assert_eq!(identity(&f.root, "sdd"), b);
+
+        // A device with a serial of its own, as NVMe and MMC have, and one with none at
+        // all, which is still an identity -- vendor, model and size -- and is the same
+        // for two such sticks, which is the documented cost.
+        f.disk("nvme0n1", 1 << 22, false, "SSD")
+            .serial("nvme0n1", "S4EVNX0N");
+        assert_eq!(
+            identity(&f.root, "nvme0n1").serials,
+            vec!["S4EVNX0N".to_string()]
+        );
+        f.disk("sde", 1 << 21, true, "Nameless");
+        f.disk("sdf", 1 << 21, true, "Nameless");
+        let e = identity(&f.root, "sde");
+        assert!(e.serials.is_empty());
+        assert_eq!(e, identity(&f.root, "sdf"));
+        assert_ne!(e, identity(&f.root, "sdb"));
+        // Size is part of it: the same make in another capacity is another disk.
+        f.disk("sdg", 1 << 22, true, "Nameless");
+        assert_ne!(e, identity(&f.root, "sdg"));
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_holds_up_only_itself() {
+        /* One read that hung held every request on one lock. Here one device never
+         * answers -- a FIFO with no writer blocks in open(2) the way a stick in SCSI
+         * error recovery blocks in read(2) -- and the call has to come back on time,
+         * with the healthy disk's answer and the stuck one reported as still being
+         * read, and the verdict has to refuse the stuck one rather than offer it. */
+        let f = Fixture::new("scan-stall");
+        f.disk("sdb", 1 << 21, true, "Live").serial("sdb", "LIVE-1");
+        f.disk("sdc", 1 << 21, true, "Stuck")
+            .serial("sdc", "STUCK-9");
+        let dev = f.root.join("dev");
+        iso_with_volid(&dev.join("sdb"), "OUBLIETTE");
+        stalled_device(&dev.join("sdc"));
+
+        let scan = MediumScan::new(&f.root, &dev, "OUBLIETTE");
+        let started = Instant::now();
+        let now = scan.media(Duration::from_millis(300));
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_secs(5),
+            "the call waited {took:?} on a disk that does not answer"
+        );
+        assert_eq!(
+            now.carrying,
+            vec!["sdb".to_string()],
+            "the healthy disk's answer waited on the stuck one: {now:?}"
+        );
+        assert_eq!(
+            now.unread,
+            vec!["sdc".to_string()],
+            "a disk whose read has not finished was reported as read: {now:?}"
+        );
+
+        let disks = enumerate(
+            &f.root,
+            InUse {
+                mounts: "",
+                swaps: "",
+                media: &now.carrying,
+                unread: &now.unread,
+                medium_free: false,
+                zfs_imported: false,
+            },
+        );
+        let stuck = disks.iter().find(|d| d.name == "sdc").unwrap();
+        assert_eq!(
+            stuck.blocked.as_deref(),
+            Some(UNREAD_REASON),
+            "a disk still being read was offered"
+        );
+        assert_eq!(
+            disks
+                .iter()
+                .find(|d| d.name == "sdb")
+                .unwrap()
+                .blocked
+                .as_deref(),
+            Some(LIVE_MEDIUM_REASON)
+        );
+
+        // The device answers at last. A writer opening the FIFO releases the reader,
+        // which then finds no image there, and the next call sees it resolved.
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dev.join("sdc"))
+                .unwrap(),
+        );
+        let now = scan.media(Duration::from_secs(5));
+        assert_eq!(
+            now,
+            Media {
+                carrying: vec!["sdb".to_string()],
+                unread: vec![],
+            },
+            "the stuck disk's answer was not picked up once it came"
+        );
+    }
+
+    #[test]
+    fn an_empty_slot_is_not_opened_for_reading() {
+        // A card reader with no card reports a size of zero, and opening it is an
+        // error that some readers take their time over. There is nothing there to
+        // identify, so it is not opened: were it, the FIFO would hold its thread and
+        // the slot would show as still being read.
+        let f = Fixture::new("scan-empty-slot");
+        f.disk("sdb", 1 << 21, true, "Live").serial("sdb", "LIVE-1");
+        f.disk("sdz", 0, true, "Card Reader")
+            .serial("sdz", "READER-1");
+        let dev = f.root.join("dev");
+        iso_with_volid(&dev.join("sdb"), "OUBLIETTE");
+        stalled_device(&dev.join("sdz"));
+        let scan = MediumScan::new(&f.root, &dev, "OUBLIETTE");
+        assert_eq!(
+            scan.media(Duration::from_millis(300)),
+            Media {
+                carrying: vec!["sdb".to_string()],
+                unread: vec![],
+            },
+            "an empty card reader slot was opened for reading"
+        );
+    }
+
+    #[test]
+    fn a_disk_still_being_read_is_refused_and_told_why() {
+        // The verdict's side of the scan: an unread disk is refused, for the temporary
+        // reason, without the released medium's caution; a reason another rule already
+        // has for it stands, being the more useful one.
+        let f = Fixture::new("unread");
+        f.disk("sdb", 1 << 21, true, "Stuck")
+            .partition("sdb", "sdb1");
+        f.disk("sdc", 1 << 21, true, "Fine");
+        let unread = vec!["sdb".to_string()];
+        let in_use = |mounts| InUse {
+            mounts,
+            swaps: "",
+            media: &[],
+            unread: &unread,
+            medium_free: true,
+            zfs_imported: false,
+        };
+        let disks = enumerate(&f.root, in_use(""));
+        let stuck = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert_eq!(
+            stuck.blocked.as_deref(),
+            Some(UNREAD_REASON),
+            "a disk still being read was offered"
+        );
+        assert_eq!(stuck.caution, None);
+        assert!(disks.iter().find(|d| d.name == "sdc").unwrap().usable());
+        assert_eq!(
+            why_not(&f.root, in_use(""), Path::new("/dev/sdb")).as_deref(),
+            Some(UNREAD_REASON)
+        );
+        assert!(UNREAD_REASON.starts_with("not yet identified:"));
+
+        let mounted = enumerate(&f.root, in_use("/dev/sdb1 /mnt ext4 rw 0 0\n"));
+        assert_eq!(
+            mounted
+                .iter()
+                .find(|d| d.name == "sdb")
+                .unwrap()
+                .blocked
+                .as_deref(),
+            Some("in use: something is mounted from it at /mnt")
+        );
     }
 
     #[test]

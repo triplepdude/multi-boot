@@ -1925,6 +1925,7 @@ mod tests {
             mounts: released,
             swaps: "",
             media: &media,
+            unread: &[],
             medium_free: true,
             zfs_imported: false,
         };
@@ -1960,6 +1961,7 @@ mod tests {
             mounts: mounted,
             swaps: "",
             media: &media,
+            unread: &[],
             medium_free: crate::disks::medium_released(mounted),
             zfs_imported: false,
         };
