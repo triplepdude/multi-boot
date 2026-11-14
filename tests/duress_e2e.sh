@@ -182,17 +182,51 @@ UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$WORK/boot.conf" | cut -d= -f2)
 mkdir -p /dev/disk/by-uuid
 ln -sf "${LOOP}p2" "/dev/disk/by-uuid/$UUID"
 
+# The helper's stderr and exit status are kept, for a failure to show. Run 133 on
+# GitHub failed here with "panic passphrase did not report 'duress'" and nothing else
+# to go on: the two passphrases before it had worked, role_of had discarded the
+# helper's stderr, and the message described the symptom and nothing of the cause.
 role_of() {
-    printf '%s' "$1" | "$UNLOCK" --config "$WORK/boot.conf" --print-role 2>/dev/null || true
+    if printf '%s' "$1" | "$UNLOCK" --config "$WORK/boot.conf" --print-role 2> "$WORK/role.err"; then
+        :
+    else
+        echo "(the helper exited $?)" >> "$WORK/role.err"
+    fi
+}
+helper_said() {
+    sed 's/^/  helper: /' "$WORK/role.err" 2> /dev/null
+}
+# expect_role <passphrase> <role> [what it means when wrong]
+expect_role() {
+    got=$(role_of "$1")
+    [ "$got" = "$2" ] || fail "${3:-$1 did not report $2}
+  $1 reported '$got', wanted '$2'
+$(helper_said)"
+}
+# expect_no_role <passphrase> <what it means when something was reported>
+expect_no_role() {
+    got=$(role_of "$1")
+    [ -z "$got" ] || fail "$2
+  $1 reported '$got', wanted nothing
+$(helper_said)"
 }
 
+# Let udev finish reacting to the partition table provisioning just wrote before
+# anything relies on /dev/disk/by-uuid. On a host whose udev manages that directory
+# for loop devices too, it may still be removing and re-creating links for these
+# partitions, and a helper run that lands in the gap finds no stick. Advisory, like
+# every other use of it in this tree.
+if command -v udevadm > /dev/null 2>&1; then
+    udevadm settle 2> /dev/null || true
+fi
+
 # THE regression check: three distinct passphrases must give three distinct roles.
-[ "$(role_of work-passphrase)" = "normal" ] || fail "work passphrase did not report 'normal'"
-[ "$(role_of cover-passphrase)" = "decoy" ] || fail "cover passphrase did not report 'decoy'"
-[ "$(role_of panic-passphrase)" = "duress" ] || fail "panic passphrase did not report 'duress'"
+expect_role work-passphrase normal
+expect_role cover-passphrase decoy
+expect_role panic-passphrase duress
 ok "each passphrase opens its own container with its own role"
 
-[ -z "$(role_of definitely-not-a-passphrase)" ] || fail "a wrong passphrase reported a role"
+expect_no_role definitely-not-a-passphrase "a wrong passphrase reported a role"
 ok "a wrong passphrase reports nothing"
 
 # THE check this file was missing, and the one the bug lived behind.
@@ -232,7 +266,7 @@ ok "wrote a marker into the decoy through the decoy passphrase"
 
 # A duress passphrase that is not duress must do nothing.
 printf 'work-passphrase' | "$UNLOCK" --config "$WORK/boot.conf" --execute-duress >/dev/null 2>&1
-[ "$(role_of cover-passphrase)" = "decoy" ] || fail "--execute-duress acted on a non-duress passphrase"
+expect_role cover-passphrase decoy "--execute-duress acted on a non-duress passphrase"
 ok "--execute-duress does nothing for a non-duress passphrase"
 
 # Now the real thing.
@@ -244,12 +278,12 @@ ok "the duress action ran"
 [ ! -s "$WORK/duress.err" ] || fail "a duress unlock printed to stderr: $(cat "$WORK/duress.err")"
 ok "the duress action printed nothing on either stream"
 
-[ -z "$(role_of work-passphrase)" ] || fail "the real passphrase still opens a slot after duress"
-[ -z "$(role_of cover-passphrase)" ] || fail "the decoy passphrase still opens a slot after duress"
+expect_no_role work-passphrase "the real passphrase still opens a slot after duress"
+expect_no_role cover-passphrase "the decoy passphrase still opens a slot after duress"
 ok "the other passphrases open nothing after the duress wipe"
 
-[ "$(role_of panic-passphrase)" = "duress" ] ||
-    fail "the duress passphrase stopped working, so repeating it would look abnormal"
+expect_role panic-passphrase duress \
+    "the duress passphrase stopped working, so repeating it would look abnormal"
 ok "the duress passphrase still works, so repeating it looks unremarkable"
 
 # And it still opens the decoy, with the decoy's content. This is the whole sentence
