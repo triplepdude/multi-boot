@@ -475,9 +475,13 @@ verified.
 ## Checking what you have
 
 ```sh
-sudo ./scripts/ci.sh                 # everything CI runs, except the image build
-sudo ./scripts/ci.sh --with-image    # and the image build, about half an hour more
+./scripts/ci.sh                 # everything CI runs, except the image build
+./scripts/ci.sh --with-image    # and the image build, about half an hour more
 ```
+
+Run it as yourself. It uses `sudo` for the checks that need root and asks for your
+password at the first of them; run under `sudo` as a whole, it builds as root and leaves
+`target/` owned by root, which the next plain `cargo build` then cannot write.
 
 That is the same list of checks `.github/workflows/ci.yml` runs, though grouped in a
 different order, and `scripts/check-ci-parity.py` fails if a check is added to the

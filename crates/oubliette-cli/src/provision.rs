@@ -404,8 +404,8 @@ fn partition_of(sysfs_class_block: &Path, device: &Path) -> Option<String> {
 /// So each partition's start and length are read back from sysfs and compared against
 /// what was planned. `/sys/class/block/<part>/{start,size}` are in 512-byte sectors
 /// whatever the device's own logical block size is -- the same unit `/sys/block/*/size`
-/// uses, and the reason `SYSFS_SECTOR` exists in `oubliette-installer`'s disk
-/// enumeration. Matching geometry is what proves the kernel is looking at the new
+/// uses, and the reason `SYSFS_SECTOR` exists in this crate's disk enumeration
+/// (`disks.rs`). Matching geometry is what proves the kernel is looking at the new
 /// table rather than the one that was there a moment ago.
 pub fn wait_for_partition_nodes(
     device: &Path,

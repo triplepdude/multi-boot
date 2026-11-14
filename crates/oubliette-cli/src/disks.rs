@@ -461,7 +461,7 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Verdict {
     // Last, so it only speaks where nothing else did -- except that it overrides a
     // generic reason, because "this is the disk the installer itself booted from" is
     // the one a reader needs. Under `toram` nothing above says anything at all: see
-    // `InUse::medium`.
+    // `InUse::media`.
     let mut cautions: Vec<(String, String)> = Vec::new();
     for medium in in_use.media {
         match out.iter_mut().find(|(d, _)| d == medium) {

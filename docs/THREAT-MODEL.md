@@ -62,7 +62,7 @@ The vault is the layer that provides what LUKS2 does not.
 The resulting claim, stated as precisely as it can be: **a reader of the block device
 cannot tell how many of the vault's slots hold real containers.** `find_luks_magic`
 is the adversary's own tool, kept in the library so the test suite runs it against our
-output; if it ever finds anything, the build fails.
+output; if it ever finds anything, those tests fail.
 
 ### A duress passphrase that opens something plausible
 

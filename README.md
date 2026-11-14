@@ -9,10 +9,11 @@ The tool is called **oubliette**: that is the crate prefix and the name of the b
 >
 > `oubliette provision` writes a GPT, a FAT32 ESP and an exFAT payload partition,
 > fills the persistence region with CSPRNG output, creates LUKS2 containers and seals
-> their headers into a count-deniable vault — then builds GRUB from source with
-> `grub-mkimage` and installs it with a generated menu that boots unmodified ISO
-> images. All of that is verified against real `cryptsetup`, real loop devices, real
-> `xorriso`-built ISOs and GRUB's own config parser.
+> their headers into a vault that does not give away how many containers it holds —
+> then builds GRUB from source with `grub-mkimage` and installs it with a generated
+> menu that boots unmodified ISO images. All of that is verified against real
+> `cryptsetup`, real loop devices, real `xorriso`-built ISOs and GRUB's own config
+> parser.
 >
 > **It boots.** `tests/qemu_boot.sh` provisions a stick, boots it under OVMF — real
 > UEFI firmware — and checks the whole chain: the firmware loads `BOOTX64.EFI`, GRUB

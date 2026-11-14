@@ -479,7 +479,10 @@ pub enum PlanError {
     #[error("no operating system with id {0:?} in the catalog")]
     UnknownOs(String),
     /// A catalog entry had a malformed digest.
-    #[error("catalog entry {id:?} has a malformed sha256 (expected 64 hex characters, got {got})")]
+    #[error(
+        "catalog entry {id:?} has a malformed sha256 (expected 64 lowercase hex characters, this \
+         one has {got})"
+    )]
     BadDigest {
         /// Entry id.
         id: String,
