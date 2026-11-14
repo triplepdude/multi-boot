@@ -183,8 +183,10 @@ dropped, the cipher wipes its own key, and the Argon2 working memory is wiped to
 is not wiped is the keyed state inside the HKDF that derives each slot's keys from the
 master key and the HMAC that authenticates a slot: the `hkdf`, `hmac`, `sha2` and
 `digest` crates at the versions pinned in `Cargo.lock` offer no `zeroize` feature at
-all, so that state is freed as it stands, and wiping it would mean forking them or
-hand-rolling the hash. What that leaves in freed heap is a copy of key-derivation state
+all, so that state is freed as it stands. Hand-rolling HMAC over `sha2` would not
+close it either: the extract step hashes the master key as a message, so it sits in the
+hasher's own block buffer until the hash is finalised, and that buffer is `sha2`'s. What
+that leaves in freed heap is a copy of key-derivation state
 inside a process that holds the master key in the clear for as long as it runs; a host
 that can read the one can read the other, so no attacker is added and nothing on the
 stick changes. It is written down so that "every buffer is wiped" is read as the claim
