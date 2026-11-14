@@ -187,7 +187,12 @@ enum Command {
         #[arg(long)]
         key: String,
     },
-    /// Print the boot menu a recipe would produce, without writing anything.
+    /// Print the boot menu boot-install would write for a recipe, without writing
+    /// anything.
+    ///
+    /// The same text, from the same generator with the same options: persistence
+    /// entries for every image whose family takes one, and the entry that verifies
+    /// the images on the stick.
     BootMenu {
         /// Path to the private recipe.
         #[arg(long, short)]
@@ -198,9 +203,6 @@ enum Command {
         /// Directory holding the images on the payload partition.
         #[arg(long, default_value = provision::DEFAULT_ISO_DIR)]
         iso_dir: String,
-        /// Emit a persistence variant for each image that supports one.
-        #[arg(long)]
-        persistence: bool,
     },
     /// Rebuild and reinstall the boot chain on an already-provisioned stick.
     BootInstall {
@@ -397,8 +399,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             recipe,
             payload_uuid,
             iso_dir,
-            persistence,
-        } => cmd_boot_menu(&recipe, &payload_uuid, &iso_dir, persistence),
+        } => cmd_boot_menu(&recipe, &payload_uuid, &iso_dir),
         Command::BootInstall {
             recipe,
             device,
@@ -668,24 +669,21 @@ fn cmd_catalog_verify(recipe_path: &PathBuf, dir: &Path) -> Result<(), CliError>
     }
 }
 
-fn menu_options(
-    payload_uuid: &str,
-    iso_dir: &str,
-    persistence: bool,
-) -> oubliette_boot::MenuOptions {
-    oubliette_boot::MenuOptions {
-        payload: oubliette_boot::PayloadLocation::new(payload_uuid, iso_dir),
-        offer_persistence: persistence,
-        ..Default::default()
-    }
-}
-
-fn cmd_boot_menu(
+/// The menu `boot-menu` prints: the one `boot-install` writes, for the same recipe.
+///
+/// Through `boot::menu_options`, which is what `boot::install` generates from. This
+/// used to build its own `MenuOptions` with `..Default::default()`, which has no
+/// verification entry and offers persistence only when asked, while the install sets
+/// both on. So the preview and the stick disagreed: `boot-menu` showed one entry per
+/// image, and the stick booted to a menu with an unlock entry under each and a check
+/// entry at the end -- the entries a reader is most likely to be looking for when they
+/// ask for a preview. Two constructors for one menu is a thing that drifts; there is one
+/// now, and a test below compares the two texts.
+fn boot_menu_text(
     recipe_path: &PathBuf,
     payload_uuid: &str,
     iso_dir: &str,
-    persistence: bool,
-) -> Result<(), CliError> {
+) -> Result<String, CliError> {
     let mut recipe = load_recipe(recipe_path, None)?;
     // A menu can be rendered before the stick is provisioned, when no salt exists yet;
     // the salt is irrelevant to the menu, so supply a placeholder rather than refuse.
@@ -693,10 +691,14 @@ fn cmd_boot_menu(
         recipe.vault_salt = Some("0".repeat(64));
     }
     let manifest = recipe.public_manifest()?;
-    print!(
-        "{}",
-        oubliette_boot::generate(&manifest, &menu_options(payload_uuid, iso_dir, persistence))?
-    );
+    Ok(oubliette_boot::generate(
+        &manifest,
+        &boot::menu_options(payload_uuid, iso_dir),
+    )?)
+}
+
+fn cmd_boot_menu(recipe_path: &PathBuf, payload_uuid: &str, iso_dir: &str) -> Result<(), CliError> {
+    print!("{}", boot_menu_text(recipe_path, payload_uuid, iso_dir)?);
     Ok(())
 }
 
@@ -1711,7 +1713,7 @@ mod tests {
         };
         let mut unknown = an_iso();
         unknown.recipe = oubliette_manifest::BootRecipe::Unknown;
-        let opts = menu_options("1234-ABCD", "/isos", false);
+        let opts = boot::menu_options("1234-ABCD", "/isos");
         let menus = [
             oubliette_boot::generate(&manifest(vec![]), &opts).unwrap(),
             oubliette_boot::generate(&manifest(vec![unknown]), &opts).unwrap(),
@@ -1764,6 +1766,66 @@ mod tests {
             label: Some("Fedora 42".into()),
             extra_cmdline: None,
         }
+    }
+
+    #[test]
+    fn boot_menu_prints_the_menu_boot_install_writes() {
+        // `boot-menu` is documented as the menu a recipe produces, and it produced a
+        // different one: built from `MenuOptions::default()`, with no verification entry
+        // and persistence only behind a flag, while `boot::install` turns both on. The
+        // preview showed one entry per image; the stick booted to an unlock entry under
+        // each and a check entry at the end. Generated through both paths here, for the
+        // same recipe and payload UUID, and compared as text.
+        let dir = test_dir("boot-menu-preview");
+        let mut recipe = Recipe::new("preview", 64 * 1024 * 1024 * 1024);
+        recipe.vault_salt = Some("ab".repeat(32));
+        recipe.isos = vec![an_iso()];
+        let path = dir.join("recipe.toml");
+        std::fs::write(&path, recipe.to_toml().unwrap()).unwrap();
+        let layout = oubliette_layout::plan(&recipe.layout_request()).unwrap();
+        let manifest = recipe.public_manifest().unwrap();
+
+        let previewed =
+            boot_menu_text(&path, "1A2B-3C4D", provision::DEFAULT_ISO_DIR).expect("boot-menu");
+
+        // What boot-install writes, through the install itself on a dry runner, which
+        // returns the config it copied onto the ESP.
+        let scratch = scratch::Scratch::at(dir.join("scratch"), false).expect("scratch");
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
+        let mut say = |_: &str| {};
+        let mut sys = Sys::new(DryRun::default());
+        let installed = boot::install(
+            &mut sys,
+            Path::new("/dev/sdx1"),
+            &manifest,
+            "1A2B-3C4D",
+            provision::DEFAULT_ISO_DIR,
+            layout.persistence().number,
+            Some(helper.path()),
+            &scratch,
+            &mut say,
+        )
+        .expect("dry-run install");
+
+        assert_eq!(
+            previewed, installed,
+            "boot-menu printed a menu other than the one boot-install writes"
+        );
+        // And the two entries the old preview left out are in it, so a reader can see
+        // what the comparison is protecting.
+        assert!(
+            previewed.contains("rd.live.overlay=/dev/mapper/"),
+            "no persistence entry in the preview:\n{previewed}"
+        );
+        assert!(
+            previewed.contains("hashsum"),
+            "no verification entry in the preview:\n{previewed}"
+        );
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

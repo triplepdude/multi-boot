@@ -182,7 +182,13 @@ pub fn find_unlock_helper() -> Option<PathBuf> {
 /// builds. A pre-flight that generated a slightly different one -- one fewer entry,
 /// one option flipped -- would answer a question nobody asked, and would go on
 /// answering it as the two drifted apart.
-fn menu_options(payload_fs_uuid: &str, iso_dir: &str) -> MenuOptions {
+///
+/// Public for the same reason: `oubliette boot-menu` is documented as a preview of
+/// the menu a stick gets, and it built its own `MenuOptions` from `Default` -- no
+/// verification entry, persistence only behind a flag -- so what it printed was not
+/// the menu this writes. The preview asks here now, and a test in the binary compares
+/// the two texts.
+pub fn menu_options(payload_fs_uuid: &str, iso_dir: &str) -> MenuOptions {
     MenuOptions {
         payload: PayloadLocation::new(payload_fs_uuid, iso_dir),
         offer_persistence: true,

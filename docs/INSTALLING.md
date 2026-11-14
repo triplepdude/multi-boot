@@ -345,7 +345,7 @@ $O plan --recipe mine.toml
 # Probe an image: family, volume id, whether it ships its own loopback.cfg, SHA-256.
 $O catalog-add --recipe mine.toml --iso ~/Downloads/fedora.iso
 
-# The boot menu that produces.
+# The boot menu that produces: the text boot-install will write, entry for entry.
 $O boot-menu --recipe mine.toml --payload-uuid 1A2B-3C4D
 ```
 
