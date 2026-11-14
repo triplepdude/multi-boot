@@ -69,6 +69,12 @@ export async function open(reply) {
     const asked = [];
     const streams = [];
     const opened = [];
+    // The browser's clock as the page sees it through performance.now(). Starts at
+    // zero and moves only when a test moves it, so an assertion on the bar's text does
+    // not depend on how long the test took -- and so a test can put the browser's clock
+    // and the server's stamps in deliberate disagreement, which is the case the
+    // estimate has to survive.
+    const clock = { now: 0 };
     // The three-second poll is captured rather than started: a test that wants it
     // calls `poll()`, so nothing happens behind an assertion's back.
     const polls = [];
@@ -93,9 +99,7 @@ export async function open(reply) {
         encodeURIComponent,
         setTimeout: setTimer,
         clearTimeout: clearTimer,
-        // Read by renderProgress for its rate estimate. Fixed, so a test that asserts
-        // on the bar's text does not depend on how long the test took.
-        performance: { now: () => 0 },
+        performance: { now: () => clock.now },
         setInterval: (fn) => polls.push(fn),
         clearInterval: () => {},
         // The progress stream. Recorded rather than ignored: opening it is the last
@@ -157,6 +161,21 @@ export async function open(reply) {
             await settle();
             return true;
         },
+        /** The browser reconnected the progress stream, which is what `onopen` sees;
+         * the server then replays the whole log, which a test does with `send`.
+         *
+         * Returns false when the page has no stream open, for the same reason `send`
+         * does.
+         */
+        async reopenStream() {
+            const stream = opened[opened.length - 1];
+            if (!stream || typeof stream.onopen !== "function") return false;
+            stream.onopen({});
+            await settle();
+            return true;
+        },
+        /** The browser's clock, in milliseconds, as performance.now() reports it. */
+        clock,
         /** The phase pills and their state, as `renderPhases` left them. */
         phases: () =>
             document.querySelectorAll("#phases .phase").map((p) => ({

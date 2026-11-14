@@ -87,6 +87,17 @@ pub struct Job {
     /// work it out: whether "Start again" names something the server will accept, and
     /// whether the page may tell the operator the disk was not touched.
     wrote: AtomicBool,
+    /// When the current run began, for the `at_ms` stamp on every progress event.
+    ///
+    /// The page's time-left estimate is bytes moved over time elapsed, and the time
+    /// used to be the browser's: `performance.now()` at the moment the page saw each
+    /// event. The log is replayed in full to every new reader, so after a reconnect or
+    /// a reload the whole run's progress arrived in one burst and the rate was an
+    /// hour's worth of bytes over a few seconds -- "under a minute left" for a fill
+    /// with most of an hour to go. A stamp taken here, from a monotonic clock started
+    /// with the run, travels with the event and reads the same however many times the
+    /// event is replayed.
+    started_at: Mutex<std::time::Instant>,
 }
 
 /// A snapshot of the job, for `/api/state`.
@@ -110,6 +121,7 @@ impl Job {
             error: Mutex::new(None),
             started: AtomicBool::new(false),
             wrote: AtomicBool::new(false),
+            started_at: Mutex::new(std::time::Instant::now()),
         })
     }
 
@@ -148,7 +160,24 @@ impl Job {
         if let Ok(mut e) = self.error.lock() {
             *e = None;
         }
+        if let Ok(mut started_at) = self.started_at.lock() {
+            *started_at = std::time::Instant::now();
+        }
         self.set_phase(Phase::Idle);
+    }
+
+    /// Milliseconds since the current run began: the clock progress events carry.
+    ///
+    /// Saturating rather than wrapping on the conversion, which `as_millis` makes a
+    /// `u128` -- a run would have to last half a billion years to reach it, but a
+    /// stamp that wrapped to a small number would make the page's rate negative.
+    fn elapsed_ms(&self) -> u64 {
+        let elapsed = self
+            .started_at
+            .lock()
+            .map(|started_at| started_at.elapsed())
+            .unwrap_or_default();
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
     }
 
     fn set_phase(&self, phase: Phase) {
@@ -163,6 +192,11 @@ impl Job {
     /// Machine-readable lines become progress events rather than log lines. The
     /// random fill takes most of an hour on a large stick, and a log that scrolls
     /// percentages is not the same as something that looks like it is working.
+    ///
+    /// `at_ms` is this job's clock, not the wall clock and not the browser's: see
+    /// [`Job::started_at`]. The page computes its rate from the difference between two
+    /// of these, so the estimate does not depend on when the page happened to see the
+    /// events.
     fn say(&self, text: impl Into<String>) {
         let text = text.into();
         match oubliette_cli::provision::parse_progress(&text) {
@@ -171,6 +205,7 @@ impl Job {
                 "what": what,
                 "done": done,
                 "total": total,
+                "at_ms": self.elapsed_ms(),
             })),
             None => self.emit(serde_json::json!({ "t": "log", "text": text })),
         }
@@ -1144,6 +1179,60 @@ mod tests {
         assert_eq!(state.events[0]["what"], "random-fill");
         assert_eq!(state.events[0]["done"], 512);
         assert_eq!(state.events[0]["total"], 2048);
+    }
+
+    #[test]
+    fn progress_events_carry_the_jobs_own_clock() {
+        /* The page's time-left estimate is bytes moved over time elapsed. The time was
+         * the browser's -- `performance.now()` when the page saw each event -- and the
+         * log is replayed whole to every new reader, so after a reconnect or a reload
+         * the run's progress arrived in a burst and an hour of bytes was divided by a
+         * few seconds. The stamp has to be the server's, taken when the provisioner
+         * reported the figure, so a replayed event says what it said the first time. */
+        let job = Job::new();
+        let line = |done: u64| {
+            format!(
+                "{}random-fill {done} 4096",
+                oubliette_cli::provision::PROGRESS_PREFIX
+            )
+        };
+        job.say(line(512));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        job.say(line(1024));
+
+        let stamps: Vec<u64> = job
+            .state()
+            .events
+            .iter()
+            .map(|e| {
+                e["at_ms"]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("a progress event carries no at_ms: {e}"))
+            })
+            .collect();
+        assert_eq!(stamps.len(), 2);
+        // Monotonic, and measuring the real gap: not a wall clock that can be set back,
+        // and not a constant.
+        assert!(
+            stamps[1] >= stamps[0] + 50,
+            "at_ms did not advance across a 60 ms gap: {stamps:?}"
+        );
+
+        // Relative to the run, not the process: a retry starts the clock again, so its
+        // first sample is not an hour into the previous run's timeline.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        job.begin_run();
+        job.say(line(16));
+        let first_of_retry = job.state().events.last().map(|e| e["at_ms"].as_u64());
+        let Some(Some(first_of_retry)) = first_of_retry else {
+            panic!("the retry's progress event is missing or unstamped");
+        };
+        assert!(
+            first_of_retry < stamps[1],
+            "the retry's clock did not restart: its first sample is at {first_of_retry} ms, \
+             after the previous run's last at {} ms",
+            stamps[1]
+        );
     }
 
     #[test]

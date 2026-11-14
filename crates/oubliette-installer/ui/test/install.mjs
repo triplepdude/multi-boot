@@ -372,6 +372,122 @@ test("a second install starts under the subtitle the page ships, not the last ou
     assert.equal(page.shown("#install-error"), null, "the previous outcome's error followed into the next install");
 });
 
+/* A fill reporting once every ten seconds at a steady 100 MiB/s, as the server's
+ * progress events carry it: bytes done and the job's own clock in `at_ms`. */
+const FILL_TOTAL = 16 * 1024 ** 3;
+const FILL = [0, 1, 2, 3, 4].map((i) => ({
+    t: "progress",
+    what: "random-fill",
+    done: (i + 1) * 1024 ** 3,
+    total: FILL_TOTAL,
+    at_ms: i * 10_000,
+}));
+const PROVISIONING = { t: "phase", phase: "provisioning" };
+
+/** Start an install and hand back the page with its stream open. */
+async function startInstall(over = {}) {
+    const page = await open(
+        server([STICK], { "/api/catalog": { entries: [UBUNTU] }, "/api/install": {}, ...over }),
+    );
+    await walkToReview(page);
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+    return page;
+}
+
+/** Deliver events as the server would, with the browser's clock following `at_ms`. */
+async function stream(page, events) {
+    for (const e of events) {
+        if (e.at_ms !== undefined) page.clock.now = e.at_ms;
+        assert.ok(await page.send(e), "the page has no stream open, so nothing was delivered");
+    }
+}
+
+test("the time left is measured in the server's clock, so a reconnect replay does not inflate it", async () => {
+    /* The bug. The rate was bytes moved over performance.now() since the first sample
+     * -- the moment this page saw it. EventSource reconnects by itself, the server
+     * replays the whole log to every new reader, and the phase event at the front of
+     * that replay clears the bar's state; so the first replayed sample became the
+     * baseline at the time of the replay, and the next real sample divided an hour of
+     * bytes by a few seconds. Here the browser's clock and the server's stamps are
+     * driven apart on purpose: the replay lands in a burst five seconds after the
+     * drop, as it does in a browser. */
+    const uninterrupted = await startInstall();
+    await stream(uninterrupted, [PROVISIONING, ...FILL]);
+    const expected = uninterrupted.q("#bar-note").textContent;
+    assert.match(
+        expected,
+        /about .* left/,
+        `no estimate on the uninterrupted stream, so there is nothing to compare: ${expected}`,
+    );
+
+    const reconnected = await startInstall();
+    await stream(reconnected, [PROVISIONING, ...FILL.slice(0, 4)]);
+    // The connection drops at 35 s and comes back at 35.5 s; the server replays the
+    // whole log in a burst, one event a millisecond.
+    reconnected.clock.now = 35_500;
+    assert.ok(await reconnected.reopenStream(), "the page had no stream to reopen");
+    for (const e of [PROVISIONING, ...FILL.slice(0, 4)]) {
+        reconnected.clock.now += 1;
+        assert.ok(await reconnected.send(e));
+    }
+    // Then the next real sample, on time.
+    await stream(reconnected, [FILL[4]]);
+    assert.equal(
+        reconnected.q("#bar-note").textContent,
+        expected,
+        "the estimate after a reconnect replay differs from the uninterrupted one",
+    );
+});
+
+test("the time left after a reload matches what an uninterrupted page shows", async () => {
+    /* The same defect on the other path. A reloaded page redraws the last progress
+     * sample from /api/state -- in a fresh page, at the browser's own time -- and then
+     * opens the stream, which replays everything. With the browser's clock as the
+     * baseline the estimate was then computed over the seconds since the reload. */
+    const uninterrupted = await startInstall();
+    await stream(uninterrupted, [PROVISIONING, ...FILL]);
+    const expected = uninterrupted.q("#bar-note").textContent;
+    assert.match(expected, /about .* left/);
+
+    const reloaded = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/state": {
+                phase: "provisioning",
+                events: [PROVISIONING, ...FILL.slice(0, 4)],
+            },
+        }),
+    );
+    assert.equal(reloaded.step(), "install");
+    assert.equal(reloaded.streams.length, 1, "the resumed page did not open the stream");
+    // The reload happened 36 s into the run; the replay is a burst, then the real sample.
+    reloaded.clock.now = 36_000;
+    for (const e of [PROVISIONING, ...FILL.slice(0, 4)]) {
+        reloaded.clock.now += 1;
+        assert.ok(await reloaded.send(e));
+    }
+    await stream(reloaded, [FILL[4]]);
+    assert.equal(
+        reloaded.q("#bar-note").textContent,
+        expected,
+        "the estimate after a reload differs from the uninterrupted one",
+    );
+});
+
+test("a progress event with no stamp shows the bytes and promises no time", async () => {
+    // The two clocks cannot be mixed: a sample without the server's stamp gets no
+    // estimate rather than one computed against a different clock.
+    const page = await startInstall();
+    await stream(page, [PROVISIONING, ...FILL.slice(0, 2)]);
+    const unstamped = { t: "progress", what: "random-fill", done: 8 * 1024 ** 3, total: FILL_TOTAL };
+    page.clock.now = 60_000;
+    assert.ok(await page.send(unstamped));
+    const note = page.q("#bar-note").textContent;
+    assert.match(note, /8\.0 GiB of 16\.0 GiB/);
+    assert.ok(!/left/.test(note), `an estimate was made from a sample with no stamp: ${note}`);
+});
+
 test("delivering an event to a page with no stream open reports that it did not", async () => {
     /* `page.send` is how every test of the install panel's running state drives the
      * handler, and a stub that reported success with nothing listening would let such a

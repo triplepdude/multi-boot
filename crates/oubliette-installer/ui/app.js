@@ -770,6 +770,8 @@ const PROGRESS_LABELS = {
   "random-fill": "Filling the encrypted region with random bytes",
 };
 
+/* The baseline for the estimate: the first sample of the current operation, and the
+   server's clock when it was taken. */
 const progressState = { first: null, firstAt: null };
 
 function renderProgress(event) {
@@ -789,18 +791,37 @@ function renderProgress(event) {
 
   /* An estimate from the observed rate since the first sample of this operation,
      rather than an instantaneous one: USB write rates fluctuate enough that a
-     per-sample estimate jumps around by minutes and reads as unreliable. */
-  const now = performance.now();
-  if (progressState.first === null || done < progressState.first) {
-    progressState.first = done;
-    progressState.firstAt = now;
-  }
+     per-sample estimate jumps around by minutes and reads as unreliable.
+
+     Measured in the server's clock, not this page's. Every progress event carries
+     `at_ms`, the job's own elapsed time when the provisioner reported the figure
+     (src/job.rs), and the rate is bytes moved over the difference between two of
+     those. It used to be bytes moved over performance.now() since the first sample --
+     the moment this page saw it -- and the server replays the whole log to every new
+     reader. After a reconnect or a reload the replay arrived in a burst; the phase
+     event in it cleared this state, the first replayed sample became the baseline at
+     the time of the replay, and the next real sample divided most of an hour's bytes
+     by a few seconds. The bar then promised "under a minute" for the rest of a fill
+     with most of an hour to go. Replayed events carry their original stamps, so the
+     replay now reproduces exactly the rate the uninterrupted stream had.
+
+     An event with no stamp gets the bytes and no estimate, rather than an estimate
+     from a clock that cannot be compared with the others'. */
   let note = `${bytes(done)} of ${bytes(total)}`;
-  const elapsed = (now - progressState.firstAt) / 1000;
-  const moved = done - progressState.first;
-  if (elapsed > 20 && moved > 0) {
-    const rate = moved / elapsed;
-    note += ` · ${bytes(Math.round(rate))}/s · about ${humanDuration((total - done) / rate)} left`;
+  const at = Number(event.at_ms);
+  if (Number.isFinite(at) && event.at_ms !== null) {
+    /* A sample earlier than the baseline is the start of a replay, which is the one
+       time the first sample this page saw was not the first of the operation. */
+    if (progressState.first === null || done < progressState.first || at < progressState.firstAt) {
+      progressState.first = done;
+      progressState.firstAt = at;
+    }
+    const elapsed = (at - progressState.firstAt) / 1000;
+    const moved = done - progressState.first;
+    if (elapsed > 20 && moved > 0) {
+      const rate = moved / elapsed;
+      note += ` · ${bytes(Math.round(rate))}/s · about ${humanDuration((total - done) / rate)} left`;
+    }
   }
   $("#bar-note").textContent = note;
 }
@@ -1005,8 +1026,10 @@ async function main() {
         if (event.t === "error") appendLog(`error: ${event.text}`);
         if (event.t === "progress") lastProgress = event;
       }
-      /* Only the last one: replaying hundreds of progress events would recompute the
-         rate from timestamps this page never saw. */
+      /* Only the last one, for the bar's position. The stream opened below replays
+         every event with the server's own `at_ms` stamp, which is what the rate is
+         computed from, so the estimate is right as soon as that replay has run;
+         drawing hundreds of bars here first would be work with nothing to show. */
       if (lastProgress && st.phase !== "done" && st.phase !== "failed") {
         renderProgress(lastProgress);
       }
