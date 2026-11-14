@@ -212,6 +212,97 @@ def claims(
     ]
 
 
+# The counted phrases, wherever they appear. `claims` anchors each count on one sentence
+# per document; a second sentence in the same document saying "N third-party crates"
+# with yesterday's N is not that sentence and used to pass. Each pattern here captures
+# the number, and every occurrence of the phrase in every document must carry the right
+# one. The phrases are the ones `claims` uses; nothing else is held to a count.
+def repeated_phrases(third: int, total: int, systems: int, debs: int) -> list[tuple[re.Pattern[str], int, str]]:
+    """Each: a pattern capturing the number, the number it must be, what the phrase counts."""
+    return [
+        (re.compile(r"\b(\d+) third-party crates\b"), third, "third-party crates"),
+        (re.compile(r"\b(\d+) entries in `Cargo\.lock`"), total, "entries in Cargo.lock"),
+        (re.compile(r"\b(\d+) systems\b"), systems, "systems in the catalog"),
+        (re.compile(r"\b(\d+) components\b"), total + debs, "components in the bill of materials"),
+        (re.compile(r"\b(\d+) from `image/packages\.lock`"), debs, "packages from image/packages.lock"),
+        (re.compile(r"\b(\d+) for a\s+full build with firmware\b"), debs, "packages in a full build"),
+    ]
+
+
+def stale_repeats_in(text: str, name: str, phrases: list[tuple[re.Pattern[str], int, str]]) -> list[str]:
+    """Every occurrence of a counted phrase in `text` that carries the wrong number."""
+    problems: list[str] = []
+    for pattern, want, what in phrases:
+        for hit in pattern.finditer(text):
+            got = int(hit.group(1))
+            if got != want:
+                line = text.count("\n", 0, hit.start()) + 1
+                problems.append(
+                    f"{name}:{line}: says {got} {what} where the repository has {want}: "
+                    f"'{hit.group(0)}'"
+                )
+    return problems
+
+
+def stale_repeats(third: int, total: int, systems: int, debs: int) -> list[str]:
+    phrases = repeated_phrases(third, total, systems, debs)
+    problems: list[str] = []
+    for path in sorted(REPO.glob("docs/*.md")) + [REPO / "README.md"]:
+        if path.exists():
+            problems.extend(stale_repeats_in(path.read_text("utf-8"), str(path.relative_to(REPO)), phrases))
+    return problems
+
+
+def self_check() -> list[str]:
+    """What this file must be able to see, run before the repository is looked at."""
+    phrases = repeated_phrases(88, 150, 40, 402)
+    good = (
+        "There are 88 third-party crates, 150 entries in `Cargo.lock`, and 40 systems. "
+        "The bill lists 552 components, 150 from `Cargo.lock` and\n402 from `image/packages.lock`."
+    )
+    stale = "Elsewhere it still says 87 third-party crates and 39 systems are on offer."
+    problems: list[str] = []
+    if stale_repeats_in(good, "good", phrases):
+        problems.append("self-check: a document with the right counts was reported")
+    found = stale_repeats_in(good + "\n" + stale, "stale", phrases)
+    if len(found) != 2 or not any("87" in f for f in found) or not any("39" in f for f in found):
+        problems.append(f"self-check: two stale counts should be reported, got {found}")
+    with_suite = 'warn "scripts/sbom.py --record x.packages \\\n--suite $OUBLIETTE_SUITE"'
+    without = 'warn "scripts/sbom.py --record x.packages"'
+    if build_record_hint_names_the_suite_in(with_suite):
+        problems.append("self-check: a record hint that passes --suite was reported")
+    if not build_record_hint_names_the_suite_in(without):
+        problems.append("self-check: a record hint without --suite was not reported")
+    return problems
+
+
+def build_record_hint_names_the_suite_in(text: str) -> list[str]:
+    """Problems with the `sbom.py --record` hint in build.sh's text: none when it passes --suite.
+
+    build.sh knows the Debian suite it built from; sbom.py does not, and `--record`
+    without `--suite` writes sbom.py's own default into the lock's header. For a default
+    build the two agree. For any other, the hint build.sh printed produced a lock that
+    named the wrong release, and nothing said so. Backslash-newline continuations inside
+    the quoted hint are joined before looking, as the shell joins them.
+    """
+    joined = text.replace("\\\n", " ")
+    hints = [l for l in joined.splitlines() if "sbom.py --record" in l]
+    if not hints:
+        return ["image/build.sh: no longer prints a `sbom.py --record` hint"]
+    return [
+        f"image/build.sh: the record hint does not pass --suite $OUBLIETTE_SUITE: {h.strip()}"
+        for h in hints
+        if "--suite $OUBLIETTE_SUITE" not in h
+    ]
+
+
+def build_record_hint_names_the_suite() -> list[str]:
+    path = REPO / "image/build.sh"
+    if not path.is_file():
+        return ["image/build.sh: missing"]
+    return build_record_hint_names_the_suite_in(path.read_text("utf-8"))
+
+
 def duress_entries_say_what_they_open() -> list[str]:
     """Every `[[container]]` example with the duress or read-only role must carry `opens`.
 
@@ -329,6 +420,12 @@ def initramfs_hooks_get_the_files_they_source() -> list[str]:
 
 
 def main() -> int:
+    broken = self_check()
+    if broken:
+        print("check-doc-facts.py no longer sees its own examples:", file=sys.stderr)
+        for item in broken:
+            print(f"  {item}", file=sys.stderr)
+        return 1
     third, total = lock_counts()
     systems = catalog_count()
     debs = package_count()
@@ -342,6 +439,8 @@ def main() -> int:
         if not pattern.search(path.read_text(encoding="utf-8")):
             problems.append(f"{name}: {remedy}")
 
+    problems.extend(stale_repeats(third, total, systems, debs))
+    problems.extend(build_record_hint_names_the_suite())
     problems.extend(duress_entries_say_what_they_open())
     problems.extend(initramfs_hooks_get_the_files_they_source())
     problems.extend(http_server_size_is_roughly_right())
@@ -361,6 +460,8 @@ def main() -> int:
         )
         return 1
     print(f"checked {len(claims(third, total, systems, debs))} counted claims")
+    print("checked every other occurrence of those counted phrases for a stale number")
+    print("checked that build.sh's record hint names the suite it built from")
     print("checked every duress and read-only container example")
     print("checked that every boot hook is installed with the files it sources")
     print("checked the HTTP server's quoted size against the file, in both documents")
