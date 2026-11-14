@@ -219,6 +219,18 @@ impl BootRecipe {
         Self::Unknown,
     ];
 
+    /// Whether the boot menu writes a persistence entry for this family.
+    ///
+    /// One rule, asked by the menu generator when it decides whether to emit the
+    /// `(persistent)` entry and by the installer's planner when it decides whether a
+    /// persistence container may be asked for at all. They used to be two: the planner
+    /// made a container, took a vault slot and demanded a passphrase for an archiso or
+    /// chainloaded image, and the generator then wrote no entry that could open it --
+    /// an encrypted volume on the stick that nothing in the menu reached.
+    pub fn supports_persistence(self) -> bool {
+        matches!(self, Self::Casper | Self::Dracut | Self::LiveBoot)
+    }
+
     /// The name this serializes to, which is the name every consumer outside Rust sees.
     ///
     /// Exhaustive on purpose. Adding a variant breaks this match, and whoever fixes it
@@ -393,6 +405,9 @@ pub enum ManifestError {
         /// Version found in the document.
         found: u32,
     },
+    /// The `[kdf]` block names parameters Argon2id refuses.
+    #[error("the [kdf] block is not usable: {0}")]
+    Kdf(String),
     /// The vault salt was absent where one was required.
     #[error("no vault salt: provision the stick first, or supply one in the recipe")]
     MissingVaultSalt,
@@ -516,13 +531,13 @@ pub enum ManifestError {
          A recipe that parses with a mistyped key is a recipe whose contents are \
          silently dropped: `[[containers]]` instead of `[[container]]` validates as a \
          stick with no containers at all, and plans one, and provisions one.",
-        .nearest.map(|n| format!("; did you mean '{n}'?")).unwrap_or(".".to_string())
+        .nearest.as_deref().map(|n| format!("; did you mean '{n}'?")).unwrap_or(".".to_string())
     )]
     UnknownRecipeKey {
         /// The key that is not part of the format.
         found: String,
         /// The closest key that is, when one is close enough to suggest.
-        nearest: Option<&'static str>,
+        nearest: Option<String>,
     },
     /// A container whose role cannot open another used `opens`.
     #[error(
@@ -739,9 +754,19 @@ impl Recipe {
                 nearest: Self::KEYS
                     .iter()
                     .copied()
-                    .find(|known| nearly_the_same(known, key)),
+                    .find(|known| nearly_the_same(known, key))
+                    .map(str::to_string),
             });
         }
+        // The same for the tables inside it. Every optional field of an `[[iso]]` or
+        // `[[container]]` entry is `#[serde(default)]`, so a mistyped key there was
+        // dropped as silently as a mistyped top-level one once was, and the two that
+        // matter most are optional: `extra-cmdline` instead of `extra_cmdline` booted
+        // Tails without the hardening its documentation says is the whole point of the
+        // field, and `volumeid` left a dracut image with no volume identifier. The
+        // known keys are read off a fully populated value of each type rather than
+        // listed by hand, so a field added to the struct is known here the same day.
+        Self::check_nested_keys(&table)?;
         recipe.validate()?;
         Ok(recipe)
     }
@@ -761,6 +786,76 @@ impl Recipe {
         toml::to_string_pretty(self).map_err(|e| ManifestError::Serialize(e.to_string()))
     }
 
+    /// The keys a TOML table for `probe` may carry: what serializing it produces.
+    fn keys_of<T: Serialize>(probe: &T) -> Vec<String> {
+        match toml::Value::try_from(probe) {
+            Ok(toml::Value::Table(t)) => t.keys().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Refuse an unknown key inside `[layout]`, `[kdf]`, any `[[container]]` or any
+    /// `[[iso]]`, naming it with its table and suggesting the nearest known key.
+    fn check_nested_keys(table: &toml::Table) -> Result<(), ManifestError> {
+        let probes: [(&str, Vec<String>); 4] = [
+            (
+                "layout",
+                Self::keys_of(&LayoutSpec {
+                    device_bytes: 1,
+                    esp_bytes: 1,
+                    legacy_bios: true,
+                    alignment: 1,
+                }),
+            ),
+            ("kdf", Self::keys_of(&KdfSpec::default())),
+            (
+                "container",
+                Self::keys_of(&ContainerSpec {
+                    name: "p".into(),
+                    bytes: 1,
+                    slot: 0,
+                    role: RoleSpec::Normal,
+                    opens: Some("p".into()),
+                }),
+            ),
+            (
+                "iso",
+                Self::keys_of(&IsoEntry {
+                    path: "p".into(),
+                    bytes: 1,
+                    sha256: "0".repeat(64),
+                    recipe: BootRecipe::Casper,
+                    volume_id: Some("p".into()),
+                    has_loopback_cfg: true,
+                    label: Some("p".into()),
+                    extra_cmdline: Some("p".into()),
+                }),
+            ),
+        ];
+        for (name, known) in &probes {
+            let Some(value) = table.get(*name) else {
+                continue;
+            };
+            let tables: Vec<&toml::Table> = match value {
+                toml::Value::Table(t) => vec![t],
+                toml::Value::Array(items) => items.iter().filter_map(|v| v.as_table()).collect(),
+                _ => Vec::new(),
+            };
+            for t in tables {
+                for key in t.keys() {
+                    if known.iter().any(|k| k == key) {
+                        continue;
+                    }
+                    return Err(ManifestError::UnknownRecipeKey {
+                        found: format!("{name}.{key}"),
+                        nearest: known.iter().find(|k| nearly_the_same(k, key)).cloned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Check every rule the rest of the code then gets to assume.
     pub fn validate(&self) -> Result<(), ManifestError> {
         // Also checked in `from_toml` before the key scan, so a future format's recipe
@@ -769,6 +864,11 @@ impl Recipe {
         if let Some(salt) = &self.vault_salt {
             parse_vault_salt(salt)?;
         }
+        // Argon2id's own view of the parameters, before a disk is written against
+        // them. See `KdfParams::validate` for what happened when it was asked later.
+        KdfParams::from(self.kdf)
+            .validate()
+            .map_err(|e| ManifestError::Kdf(e.to_string()))?;
 
         let mut by_slot: std::collections::BTreeMap<usize, &str> = Default::default();
         let mut names = std::collections::BTreeSet::new();
@@ -1668,6 +1768,91 @@ mod tests {
     }
 
     #[test]
+    fn a_mistyped_key_inside_an_iso_or_container_table_is_named_rather_than_dropped() {
+        /* The top-level check below stopped at the top level. Every optional field of
+         * an [[iso]] entry has a default, so `extra-cmdline = "..."` -- the kebab-case
+         * spelling every other key in a recipe uses -- parsed as no extra command line
+         * at all, and a Tails image booted without the hardening the field carries. */
+        let good = three_role_recipe().to_toml().expect("serializes");
+        let with_iso = format!(
+            "{good}\n[[iso]]\npath = \"tails.iso\"\nbytes = 1\nsha256 = \"{}\"\nrecipe = \"live-boot\"\nextra-cmdline = \"module=Tails\"\n",
+            "a".repeat(64)
+        );
+        let why = Recipe::from_toml(&with_iso).expect_err("a mistyped nested key must be refused");
+        assert_eq!(
+            why,
+            ManifestError::UnknownRecipeKey {
+                found: "iso.extra-cmdline".into(),
+                nearest: Some("extra_cmdline".into()),
+            }
+        );
+        assert!(
+            why.to_string().contains("did you mean 'extra_cmdline'?"),
+            "{why}"
+        );
+
+        let typo = good.replace("opens = ", "open = ");
+        assert!(
+            typo.contains("open = "),
+            "the fixture has no `opens` to misspell"
+        );
+        let why = Recipe::from_toml(&typo).expect_err("a mistyped container key must be refused");
+        assert!(
+            matches!(&why, ManifestError::UnknownRecipeKey { found, .. } if found == "container.open"),
+            "{why:?}"
+        );
+
+        // And the spelling that is right still is, so the probe lists every key.
+        Recipe::from_toml(&good).expect("the fixture still round-trips");
+    }
+
+    #[test]
+    fn kdf_parameters_argon2_refuses_are_refused_before_a_disk_is() {
+        /* The recipe validated, planned and provisioned with `t_cost = 0`, and argon2
+         * refused the parameters at the first key derivation -- after the GPT was
+         * zapped and the persistence partition filled. The check is argon2's own
+         * answer, asked here, where nothing has been written yet. */
+        let mut r = three_role_recipe();
+        r.validate().expect("the fixture validates");
+        r.kdf.t_cost = 0;
+        let why = r.validate().expect_err("t_cost = 0 must be refused");
+        assert!(matches!(why, ManifestError::Kdf(_)), "{why:?}");
+        assert!(why.to_string().contains("[kdf]"), "{why}");
+        r.kdf.t_cost = 2;
+        r.kdf.p_cost = 0;
+        assert!(matches!(r.validate(), Err(ManifestError::Kdf(_))));
+        r.kdf.p_cost = 1;
+        r.kdf.m_cost_kib = 4;
+        assert!(matches!(r.validate(), Err(ManifestError::Kdf(_))));
+        // The same text, through from_toml, so the path a hand-written recipe takes
+        // refuses it too.
+        let fixture = three_role_recipe();
+        let text = fixture
+            .to_toml()
+            .expect("serializes")
+            .replace(&format!("t_cost = {}", fixture.kdf.t_cost), "t_cost = 0");
+        assert!(
+            text.contains("t_cost = 0"),
+            "the fixture's t_cost was not rewritten"
+        );
+        assert!(matches!(
+            Recipe::from_toml(&text),
+            Err(ManifestError::Kdf(_))
+        ));
+    }
+
+    #[test]
+    fn persistence_support_is_the_three_families_the_menu_writes_entries_for() {
+        for r in BootRecipe::ALL {
+            let expected = matches!(
+                r,
+                BootRecipe::Casper | BootRecipe::Dracut | BootRecipe::LiveBoot
+            );
+            assert_eq!(r.supports_persistence(), expected, "{r:?}");
+        }
+    }
+
+    #[test]
     fn a_mistyped_top_level_key_is_named_rather_than_dropped() {
         /* Every field on `Recipe` has a `default`, and serde drops keys it does not
          * know, so `[[containers]]` -- the plural, which is what the field is called in
@@ -1689,7 +1874,7 @@ mod tests {
             why,
             ManifestError::UnknownRecipeKey {
                 found: "containers".into(),
-                nearest: Some("container"),
+                nearest: Some("container".into()),
             }
         );
         // The message has to carry the suggestion, because that is the whole value of
