@@ -52,7 +52,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="${OUT:-$ROOT/docs/screenshots}"
 PORT="${PORT:-8749}"
 INSTALLER="${INSTALLER:-$ROOT/target/debug/oubliette-installer}"
-CHROMIUM="${CHROMIUM:-/opt/pw-browsers/chromium-1194/chrome-linux/chrome}"
+# The symlink the build environment keeps pointing at its current Chromium; the
+# versioned directory behind it moves with every browser update, and a default that
+# named one such directory stopped working the first time it did.
+CHROMIUM="${CHROMIUM:-/opt/pw-browsers/chromium}"
 PLAYWRIGHT="${PLAYWRIGHT:-/opt/node-tools/node_modules/playwright/index.js}"
 
 die() {
