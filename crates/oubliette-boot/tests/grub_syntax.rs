@@ -111,6 +111,22 @@ fn opts(persistence: bool) -> MenuOptions {
     }
 }
 
+/// A menu with the countdown disabled, which is written as `set timeout=-1`: a
+/// negative literal, which is the one value of this variable that is not a plain
+/// unsigned number, so it gets GRUB's parser over it rather than a string assertion.
+#[test]
+fn a_disabled_countdown_is_valid_grub_script() {
+    if skip() {
+        return;
+    }
+    let mut o = opts(false);
+    o.timeout = 0;
+    let cfg =
+        generate(&manifest(vec![iso("a.iso", BootRecipe::Casper, false)]), &o).expect("generate");
+    assert!(cfg.contains("set timeout=-1\n"), "{cfg}");
+    assert_parses("no-countdown", &cfg);
+}
+
 /// Each recipe on its own, so a failure names the family.
 #[test]
 fn every_recipe_produces_valid_grub_script() {

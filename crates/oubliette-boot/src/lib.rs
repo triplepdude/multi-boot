@@ -292,7 +292,20 @@ impl PayloadLocation {
 pub struct MenuOptions {
     /// Where the images live.
     pub payload: PayloadLocation,
-    /// Seconds before the default entry boots. Zero disables the countdown.
+    /// Seconds before the default entry boots. Zero disables the countdown: the menu
+    /// stays up until a key is pressed.
+    ///
+    /// Zero is not what GRUB is given for that. In GRUB, `set timeout=0` boots the
+    /// default entry at once with no menu shown, and `set timeout=-1` is what waits
+    /// indefinitely -- the manual's words on the `timeout` variable are "If timeout is
+    /// -1, GRUB waits indefinitely". This field used to be emitted verbatim, so the value
+    /// documented here as disabling the countdown produced the opposite: a stick that
+    /// booted its first image every time and never showed the others, which nobody who
+    /// did not know to hold a key could reach. `generate` now writes `-1` for zero.
+    ///
+    /// An immediate boot is deliberately not offered. The menu is the whole point of a
+    /// multi-boot stick, and a value that hides it is one more way to build a stick
+    /// that looks broken on the machine it was carried to.
     pub timeout: u32,
     /// Emit a second entry per image with persistence parameters.
     pub offer_persistence: bool,
@@ -1007,7 +1020,13 @@ pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String,
     out.push_str("insmod loopback\ninsmod linux\ninsmod chain\ninsmod search_fs_uuid\n");
     out.push_str("insmod all_video\ninsmod gfxterm\n\n");
 
-    out.push_str(&format!("set timeout={}\n", opts.timeout));
+    // -1 for zero, not 0: GRUB reads `timeout=0` as "boot the default entry now, menu
+    // unseen" and `timeout=-1` as "wait for a key". See `MenuOptions::timeout`.
+    if opts.timeout == 0 {
+        out.push_str("set timeout=-1\n");
+    } else {
+        out.push_str(&format!("set timeout={}\n", opts.timeout));
+    }
     out.push_str("set default=0\n");
     out.push_str("set pager=1\n\n");
 
@@ -1876,11 +1895,30 @@ mod tests {
     }
 
     #[test]
-    fn the_timeout_is_emitted() {
+    fn a_timeout_of_zero_makes_grub_wait_rather_than_boot_at_once() {
+        // `MenuOptions::timeout` says "Zero disables the countdown", and the field was
+        // written into the config verbatim. GRUB disagrees about what zero means: `set
+        // timeout=0` boots the default entry immediately with no menu shown, and `-1`
+        // is the value that waits indefinitely. The old version of this test asserted
+        // `set timeout=0` for zero, which pinned the bug rather than the promise.
         let mut o = opts();
         o.timeout = 0;
         let cfg = generate(&manifest(vec![]), &o).expect("generate");
-        assert!(cfg.contains("set timeout=0"), "{cfg}");
+        assert!(
+            cfg.contains("set timeout=-1\n"),
+            "zero must be written as GRUB's wait-indefinitely value, -1:\n{cfg}"
+        );
+        assert!(
+            !cfg.contains("set timeout=0"),
+            "set timeout=0 boots the first entry with no menu shown:\n{cfg}"
+        );
+
+        // Any other value is a countdown and is written as itself.
+        let cfg = generate(&manifest(vec![]), &opts()).expect("generate");
+        assert!(
+            cfg.contains("set timeout=10\n"),
+            "the default of ten seconds must be emitted as 10:\n{cfg}"
+        );
     }
 }
 
