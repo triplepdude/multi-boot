@@ -204,16 +204,26 @@ impl ExfatMount {
 /// partition holding downloaded images is a difference worth knowing about but not one
 /// worth refusing over.
 pub fn exfat_mount_method() -> Option<ExfatMount> {
-    if kernel_supports_exfat() {
-        return Some(ExfatMount::Kernel);
-    }
-    if ["/sbin/mount.exfat-fuse", "/usr/sbin/mount.exfat-fuse"]
+    let fuse_helper = ["/sbin/mount.exfat-fuse", "/usr/sbin/mount.exfat-fuse"]
         .iter()
-        .any(|p| Path::new(p).exists())
-    {
-        return Some(ExfatMount::Fuse);
+        .any(|p| Path::new(p).exists());
+    choose_exfat_mount(kernel_supports_exfat(), fuse_helper)
+}
+
+/// The decision behind [`exfat_mount_method`], with the two probes already made.
+///
+/// Separate so it can be tested on all four answers. The test that stood here before
+/// asked this machine's probe and this machine's choice whether they agreed, which
+/// they did by construction -- the choice is made from the probe -- and so it would
+/// have passed with the preference reversed on any host whose kernel lacks exFAT.
+fn choose_exfat_mount(kernel: bool, fuse_helper: bool) -> Option<ExfatMount> {
+    if kernel {
+        Some(ExfatMount::Kernel)
+    } else if fuse_helper {
+        Some(ExfatMount::Fuse)
+    } else {
+        None
     }
-    None
 }
 
 /// Whether the kernel itself can mount exFAT.
@@ -353,15 +363,13 @@ mod tests {
     }
 
     #[test]
-    fn the_kernel_is_preferred_when_it_can_do_it() {
-        // Whatever this machine has, the answer must agree with the kernel probe: if
-        // the kernel can mount exFAT the method is Kernel, and if some method is
-        // reported at all then something can mount it.
-        match exfat_mount_method() {
-            Some(ExfatMount::Kernel) => assert!(kernel_supports_exfat()),
-            Some(ExfatMount::Fuse) => assert!(!kernel_supports_exfat()),
-            None => assert!(!kernel_supports_exfat()),
-        }
+    fn the_kernel_is_preferred_and_fuse_is_the_fallback() {
+        // All four answers the two probes can give, so the preference is pinned
+        // whatever this machine happens to have.
+        assert_eq!(choose_exfat_mount(true, true), Some(ExfatMount::Kernel));
+        assert_eq!(choose_exfat_mount(true, false), Some(ExfatMount::Kernel));
+        assert_eq!(choose_exfat_mount(false, true), Some(ExfatMount::Fuse));
+        assert_eq!(choose_exfat_mount(false, false), None);
     }
 
     #[test]

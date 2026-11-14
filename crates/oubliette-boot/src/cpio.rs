@@ -294,8 +294,16 @@ mod tests {
         }
     }
 
+    /// FNV-1a over the archive: a fingerprint for the test below to pin, with no
+    /// dependency. Not a security digest and not meant as one.
+    fn fingerprint(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
     #[test]
-    fn two_runs_produce_the_same_bytes() {
+    fn two_runs_produce_the_same_bytes_and_they_are_the_bytes_they_were() {
         // The reason for writing this rather than calling GNU cpio, which stamps
         // mtimes and inode numbers from the filesystem.
         let make = || {
@@ -312,6 +320,16 @@ mod tests {
             ])
         };
         assert_eq!(make(), make());
+        // Two runs agreeing says the writer consults nothing that varies within a
+        // process. It says nothing about drift between commits: a changed mtime, a
+        // different first inode, another padding rule would all still agree with
+        // themselves. The image's reproducibility rests on these bytes, so they are
+        // pinned. A deliberate format change updates this constant, and says why.
+        assert_eq!(
+            fingerprint(&make()),
+            0x9f77_a3b5_d590_7678,
+            "the archive's bytes changed"
+        );
     }
 
     /// Every entry's inode number, in order. Walked rather than computed: working out

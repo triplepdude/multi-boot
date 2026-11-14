@@ -1589,8 +1589,15 @@ mod tests {
         assert!(probe(&vault, &unlock(b"keep", &salt)).unwrap().is_some());
     }
 
+    /// `probe_all` exists so the work of an unlock attempt does not depend on which
+    /// slot matches, or whether any does: its loop has no early return, and that is
+    /// the whole difference from `probe`. The property is one of control flow, not of
+    /// the answer, and nothing observable from outside distinguishes a loop that
+    /// stopped at the hit from one that went on -- so this asserts the one thing it
+    /// can, that the answers agree, and the property is held by the three lines of
+    /// `probe_all` being read. The test used to be named as if it checked both.
     #[test]
-    fn probe_all_matches_probe_but_without_early_exit() {
+    fn probe_all_agrees_with_probe() {
         let salt = generate_vault_salt();
         let mut vault = create_vault(4).expect("vault");
         let header = fake_luks_header(4096);
