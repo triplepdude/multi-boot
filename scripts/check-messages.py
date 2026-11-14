@@ -34,15 +34,52 @@ REPO = Path(__file__).resolve().parent.parent
 # A quoted literal, honoring backslash escapes so an escaped quote does not end it.
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 # Two or more spaces between two words: the signature of an eaten join. Captured with
-# the whole word on each side, because what decides is the words and not the two
+# the whole token on each side, because what decides is the tokens and not the two
 # characters touching the gap -- see `a_column_not_a_join`.
+#
+# What counts as a token on the left is anything a sentence can end a word with: a
+# word, a closing backtick, bracket or brace (a code span, a parenthesis, a format
+# placeholder), a question or exclamation mark, a digit, and an optional comma, full
+# stop or semicolon after it. The first version of this accepted a letter-initial word
+# and nothing else, so an eaten join after "`path`", after "(see above)", after "{}",
+# after "why?" or after "3" was invisible -- and the join is no less eaten for landing
+# there. On the right, only a word or a backtick may follow: a run of spaces before a
+# placeholder or a parenthesis is how this project aligns the columns of its reports
+# ("  ok       {}" against "  MISMATCH {}", "secret key  {}  (mode 0600)"), and a
+# quote is excluded on the left because `echo '  (loop)/...'` in a GRUB fixture opens
+# one rather than closing it. Both were measured against the tree before being
+# excluded, and both sit in the clean list below so they stay excluded on purpose.
 #
 # A colon before the run is excluded, because `label:   value` is how this project
 # aligns the columns of `oubliette status` and there is nothing wrong with it. That
 # gives up catching a join that happened to land right after a colon, which is the
 # right trade: a checker with a false positive is one people learn to pass over, and
 # then it catches nothing at all.
-SUSPECT = re.compile(r"(?<![\w:])([A-Za-z][\w-]*[,.;]?)  +([A-Za-z][\w-]*)")
+SUSPECT = re.compile(r"(\S*[\w`)}\]?!][,.;]?)  +([A-Za-z`][\w-]*)")
+
+# Literals this checker must flag, and literals it must leave alone, run before the
+# repository is looked at. A checker that stopped seeing its own examples would go on
+# printing a green line for every file; this is what makes that impossible to miss.
+SELF_CHECK_FLAGGED = [
+    "the ESP  was not written",
+    "the `path`  was not found",
+    "see the note above (and below)  before continuing",
+    "why not?  Because nothing was written",
+    "wrote {}  bytes to the stick",
+    "wrote 3  bytes to the stick",
+    "the stick,  which was just plugged in",
+]
+SELF_CHECK_CLEAN = [
+    "label:   value",
+    "1: FLOCK  ADVISORY  WRITE 1234",
+    "  ok       {}",
+    "  {:<40} {:>10}  {:?}  {}",
+    "a single space between words",
+    "stick:       {}",
+    "  secret key  {}  (mode 0600)",
+    "  ERROR    {}  ({e})",
+    "echo '  (loop)/isolinux/vmlinuz0 + (loop)/isolinux/initrd0.img'",
+]
 
 
 def a_column_not_a_join(before: str, after: str) -> bool:
@@ -81,16 +118,45 @@ def offenders() -> list[str]:
                 # A literal with its own newlines is laying out text on purpose.
                 if "\\n" in literal or "\\t" in literal:
                     continue
-                for hit in SUSPECT.finditer(literal):
-                    if a_column_not_a_join(hit.group(1), hit.group(2)):
-                        continue
-                    where = literal[max(0, hit.start() - 30) : hit.end() + 30]
-                    found.append(f"{path.relative_to(REPO)}:{number}: ...{where}...")
-                    break
+                if not flags(literal):
+                    continue
+                hit = next(
+                    h for h in SUSPECT.finditer(literal)
+                    if not a_column_not_a_join(h.group(1), h.group(2))
+                )
+                where = literal[max(0, hit.start() - 30) : hit.end() + 30]
+                found.append(f"{path.relative_to(REPO)}:{number}: ...{where}...")
     return found
 
 
+def flags(literal: str) -> bool:
+    """Whether one literal, already known to be single-line, would be reported."""
+    for hit in SUSPECT.finditer(literal):
+        if a_column_not_a_join(hit.group(1), hit.group(2)):
+            continue
+        return True
+    return False
+
+
+def self_check() -> list[str]:
+    """The examples above, through the same decision the repository is held to."""
+    problems: list[str] = []
+    for literal in SELF_CHECK_FLAGGED:
+        if not flags(literal):
+            problems.append(f"self-check: {literal!r} should be flagged and is not")
+    for literal in SELF_CHECK_CLEAN:
+        if flags(literal):
+            problems.append(f"self-check: {literal!r} is flagged and should not be")
+    return problems
+
+
 def main() -> int:
+    broken = self_check()
+    if broken:
+        print("check-messages.py no longer recognizes its own examples:", file=sys.stderr)
+        for line in broken:
+            print(f"  {line}", file=sys.stderr)
+        return 1
     found = offenders()
     if found:
         print("these messages carry a run of spaces mid-sentence:", file=sys.stderr)
@@ -103,6 +169,10 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    print(
+        f"self-check: {len(SELF_CHECK_FLAGGED)} literals flagged, "
+        f"{len(SELF_CHECK_CLEAN)} left alone, as they should be"
+    )
     print("checked every single-line string literal in the Rust sources")
     print("no message carries a run of spaces mid-sentence")
     return 0
