@@ -18,6 +18,7 @@ a shell parser. Comments and here-documents are skipped, since both routinely
 contain words that would otherwise look like calls.
 """
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -120,7 +121,26 @@ def is_shell(path):
     )
 
 
-def shell_scripts():
+def files_under(root):
+    """Every file under `root`, without ever entering a directory in SKIP_DIRS.
+
+    Pruned while walking, not filtered afterwards. `rglob` with a filter on the result
+    still descends into everything first, and two of the directories it descended into
+    are not this repository's: `target/` is cargo's, tens of thousands of files, and
+    `out/work/root/` is a bootstrapped Debian root while an image is being built, with
+    the host's /proc mounted inside it. Testing `is_file()` on an entry under that
+    /proc raised PermissionError -- the stat of another namespace's `/proc/1/cwd` --
+    and this checker died mid-run with a traceback instead of an answer, on a tree it
+    had no business reading.
+    """
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        found.extend(Path(dirpath) / name for name in sorted(filenames))
+    return found
+
+
+def shell_scripts(root=REPO):
     """Every shell script in the tree: by extension, and by shebang.
 
     By extension alone this missed four of them, and they were the four where a 127
@@ -139,8 +159,8 @@ def shell_scripts():
     one list is a third thing to drift. A shell script is a file that says it is one.
     """
     out = []
-    for path in REPO.rglob('*'):
-        if not path.is_file() or SKIP_DIRS & set(path.parts):
+    for path in files_under(root):
+        if not path.is_file():
             continue
         if path.suffix == '.sh' or is_shell(path):
             out.append(path)
@@ -184,6 +204,14 @@ def self_check():
             p.write_text('#!/bin/sh\n' + shape + 'f() { :; }\n')
             if not list(check(p)):
                 blind.append(shape.strip())
+        # The walk stays out of the directories that are not this repository's: a
+        # script under out/ is not found, and the same bytes beside it are.
+        root = Path(d) / 'tree'
+        (root / 'out' / 'work').mkdir(parents=True)
+        (root / 'out' / 'work' / 'skipped.sh').write_text('#!/bin/sh\nf\nf() { :; }\n')
+        (root / 'seen.sh').write_text('#!/bin/sh\nf() { :; }\n')
+        if [p.name for p in shell_scripts(root)] != ['seen.sh']:
+            blind.append('the walk into out/ (it must be pruned, not filtered)')
     return blind
 
 

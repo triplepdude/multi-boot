@@ -13,6 +13,7 @@ simply does nothing when clicked. One was written and caught this way.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import sys
@@ -68,19 +69,58 @@ def strip_code(text: str, filler: str = "") -> str:
     return "\n".join(out)
 
 
+
+SKIP_DIRS = {"target", "out", ".git", "__pycache__", "node_modules"}
+
+
+def files_under(root: pathlib.Path) -> list[pathlib.Path]:
+    """Every file under `root`, without ever entering a directory in SKIP_DIRS.
+
+    Pruned while walking, not filtered afterwards. `rglob` with a filter on the result
+    still descends into everything first, and two of the directories it descended into
+    are not this repository's: `target/` is cargo's, tens of thousands of files, and
+    `out/work/root/` is a bootstrapped Debian root while an image is being built, with
+    the host's /proc mounted inside it and a /usr/share/doc full of other projects'
+    Markdown. The comment this replaces said the tree was "walked rather than
+    rglob'd" while the code still called rglob; the sibling checker for shell scripts,
+    written the same way, died on that /proc with a PermissionError mid-run.
+    """
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        found.extend(pathlib.Path(dirpath) / name for name in sorted(filenames))
+    return found
+
+
+def markdown_files(root: pathlib.Path) -> list[pathlib.Path]:
+    return [p for p in files_under(root) if p.suffix == ".md"]
+
+
+def self_check() -> list[str]:
+    """The walk lists a document beside out/ and nothing under it."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d)
+        (root / "out" / "work").mkdir(parents=True)
+        (root / "out" / "work" / "skipped.md").write_text("[x](nowhere.md)\n", encoding="utf-8")
+        (root / "seen.md").write_text("# Seen\n", encoding="utf-8")
+        names = [p.name for p in markdown_files(root)]
+    if names != ["seen.md"]:
+        return [f"self-check: the walk must list seen.md alone, not {names}"]
+    return []
+
+
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
+    blind = self_check()
+    if blind:
+        for item in blind:
+            print(item, file=sys.stderr)
+        return 1
     broken: list[str] = []
     checked = 0
-
-    # Walked rather than rglob'd, because `out/` holds a bootstrapped Debian root
-    # while an image is being built, and rglob dies on the chroot's live /proc when
-    # the directory it is reading disappears mid-scan.
-    paths = [
-        p
-        for p in sorted(root.rglob("*.md"))
-        if not {"target", "out", ".git"} & set(p.parts)
-    ]
+    paths = markdown_files(root)
 
     for path in paths:
         raw = path.read_text(encoding="utf-8")

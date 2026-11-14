@@ -25,6 +25,7 @@ deliberately multi-line -- a generated GRUB menu, a format string with its own n
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -105,10 +106,32 @@ def a_column_not_a_join(before: str, after: str) -> bool:
     return before.isupper() and after.isupper() and len(before) >= 2 and len(after) >= 2
 
 
-def offenders() -> list[str]:
+SKIP_DIRS = {"target", "out", ".git", "__pycache__", "node_modules"}
+
+
+def files_under(root):
+    """Every file under `root`, without ever entering a directory in SKIP_DIRS.
+
+    Pruned while walking, not filtered afterwards. `rglob` with a filter on the result
+    still descends into everything first, and two of the directories it descended into
+    are not this repository's: `target/` is cargo's, tens of thousands of files, and
+    `out/work/root/` is a bootstrapped Debian root while an image is being built, with
+    the host's /proc mounted inside it. Testing `is_file()` on an entry under that
+    /proc raised PermissionError -- the stat of another namespace's `/proc/1/cwd` --
+    and this checker died mid-run with a traceback instead of an answer, on a tree it
+    had no business reading.
+    """
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        found.extend(Path(dirpath) / name for name in sorted(filenames))
+    return found
+
+
+def offenders(root: Path = REPO) -> list[str]:
     found: list[str] = []
-    for path in sorted(REPO.rglob("*.rs")):
-        if "/target/" in str(path):
+    for path in files_under(root):
+        if path.suffix != ".rs":
             continue
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             stripped = line.lstrip()
@@ -125,7 +148,7 @@ def offenders() -> list[str]:
                     if not a_column_not_a_join(h.group(1), h.group(2))
                 )
                 where = literal[max(0, hit.start() - 30) : hit.end() + 30]
-                found.append(f"{path.relative_to(REPO)}:{number}: ...{where}...")
+                found.append(f"{path.relative_to(root)}:{number}: ...{where}...")
     return found
 
 
@@ -147,6 +170,19 @@ def self_check() -> list[str]:
     for literal in SELF_CHECK_CLEAN:
         if flags(literal):
             problems.append(f"self-check: {literal!r} is flagged and should not be")
+    # The walk stays out of the directories that are not this repository's: the same
+    # flagged literal under target/ and out/ is not reported, and beside them it is.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        line = 'let m = "' + SELF_CHECK_FLAGGED[0] + '";\n'
+        for sub in ("target", "out", "src"):
+            (root / sub).mkdir()
+            (root / sub / "same.rs").write_text(line, encoding="utf-8")
+        found = offenders(root)
+        if len(found) != 1 or not found[0].startswith("src/same.rs:"):
+            problems.append(f"self-check: the walk must report src/same.rs alone, not {found}")
     return problems
 
 
