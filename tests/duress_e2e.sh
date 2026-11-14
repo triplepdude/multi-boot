@@ -121,6 +121,31 @@ fail() {
     exit 1
 }
 
+# The helper finds the stick through /dev/disk/by-uuid, and udev owns that directory.
+# Its persistent-storage rules do not exclude loop devices, so for a loop partition it
+# creates the by-uuid link itself, and when it processes a remove event it deletes
+# whatever link is at that path -- the one this test plants included -- then re-creates
+# it on the add event that follows, once blkid has run. A partition table re-read, which
+# sgdisk and partprobe do during provisioning, produces exactly that pair; measured in
+# the device-mapper machine with udev 257, the link was missing in 2 of 20 polls over
+# the second after one. A helper run in that gap finds no stick and reports no role,
+# which is how GitHub's run 133 failed this test at the third passphrase after two had
+# worked a moment earlier.
+#
+# So the test runs in a mount namespace of its own with a private, empty
+# /dev/disk/by-uuid: the link planted below is the only thing there, and nothing udev
+# does to the real directory reaches it. Re-executed here rather than wrapped by the
+# caller, so `sudo ./tests/duress_e2e.sh` stays the documented way to run it. The
+# variable is how the re-executed copy knows not to do it again.
+if [ "${OUBLIETTE_TEST_PRIVATE_BY_UUID:-}" != "1" ]; then
+    command -v unshare > /dev/null 2>&1 || require "unshare is not installed"
+    mkdir -p /dev/disk/by-uuid
+    export OUBLIETTE_TEST_PRIVATE_BY_UUID=1
+    # shellcheck disable=SC2016  # the inner sh expands these, which is the point.
+    exec unshare -m sh -c \
+        'mount -t tmpfs -o mode=0755 tmpfs /dev/disk/by-uuid && exec "$0" "$@"' "$0" "$@"
+fi
+
 MIB=$((1024 * 1024))
 cat > "$WORK/recipe.toml" <<EOF
 format_version = 1
@@ -177,9 +202,8 @@ ok "boot.conf was installed on the ESP for the initramfs hooks"
 
 UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$WORK/boot.conf" | cut -d= -f2)
 [ -n "$UUID" ] || fail "boot.conf has no payload UUID"
-# The helper finds the stick through /dev/disk/by-uuid, which udev does not populate
-# for a loop device here, so stand the link up ourselves.
-mkdir -p /dev/disk/by-uuid
+# Planted in this test's private /dev/disk/by-uuid, mounted at the top: see there for
+# why it must be the test's own.
 ln -sf "${LOOP}p2" "/dev/disk/by-uuid/$UUID"
 
 # The helper's stderr and exit status are kept, for a failure to show. Run 133 on
@@ -210,22 +234,6 @@ expect_no_role() {
   $1 reported '$got', wanted nothing
 $(helper_said)"
 }
-
-# Let udev finish reacting to the partition table provisioning just wrote before
-# anything relies on /dev/disk/by-uuid. This is what failed on GitHub's run 133, and
-# the mechanism was then reproduced on purpose in the device-mapper machine, with
-# udev 257: its persistent-storage rules do not exclude loop devices, so it creates
-# the by-uuid link for a loop partition itself; processing a remove event deletes
-# whatever link is at that path, the one planted above included; the add event that
-# follows re-creates it once blkid has run. A partition table re-read -- what sgdisk
-# and partprobe do during provisioning -- produces exactly that remove and add, and
-# the link was missing in 2 of 20 polls over the second after one, present again
-# after `udevadm settle`. A helper run in that gap finds no stick and reports no
-# role, which is what the third of the three checks below did once. Advisory, like
-# every other use of it in this tree.
-if command -v udevadm > /dev/null 2>&1; then
-    udevadm settle 2> /dev/null || true
-fi
 
 # THE regression check: three distinct passphrases must give three distinct roles.
 expect_role work-passphrase normal

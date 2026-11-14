@@ -49,7 +49,7 @@
 
 set -eu
 
-MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <yes|no> <pw> <self> | inside <yes|no>}"
+MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <yes|no> <pw> <self> [<uuid> <node>] | inside <yes|no>}"
 
 # Every external command the checks below run. One list, read by both halves: the
 # outside binds what each one needs, and the inside refuses to start with one missing
@@ -65,6 +65,10 @@ if [ "$MODE" = "outside" ]; then
     HAVE_STICK="${4:?yes or no}"
     PW="${5-}"
     SELF="${6:?path to this script}"
+    # The payload partition's filesystem UUID and the node it lives on, for the by-uuid
+    # link the helper finds the stick by. Both or neither.
+    STICK_UUID="${7-}"
+    STICK_NODE="${8-}"
 
     case "$HAVE_STICK" in
     yes)
@@ -127,6 +131,19 @@ if [ "$MODE" = "outside" ]; then
 
     mount -t devtmpfs devtmpfs "$R/dev"
     mount --make-rprivate "$R/dev"
+
+    # /dev/disk/by-uuid is the sandbox's own. devtmpfs is one instance however many
+    # times it is mounted, so the directory under it is the host's, which udev owns and
+    # rewrites as it works through the events provisioning left: a link planted out
+    # there vanished for part of the second after a partition table re-read, measured
+    # in the device-mapper machine, and a helper that looked in that moment found no
+    # stick. A tmpfs over the directory, in this mount namespace, is visible to the
+    # hooks and to nothing else, and the one link in it is the caller's.
+    mkdir -p "$R/dev/disk/by-uuid"
+    mount -t tmpfs -o mode=0755 tmpfs "$R/dev/disk/by-uuid"
+    if [ -n "$STICK_UUID" ]; then
+        ln -s "$STICK_NODE" "$R/dev/disk/by-uuid/$STICK_UUID"
+    fi
     mount -t proc proc "$R/proc"
 
     # /proc/cmdline, shadowed by a file the checks rewrite between runs. The bind

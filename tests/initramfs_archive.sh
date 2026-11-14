@@ -107,9 +107,6 @@ cleanup() {
     if [ -n "$LOOP" ]; then
         losetup -d "$LOOP" 2> /dev/null || true
     fi
-    if [ -n "${UUID:-}" ]; then
-        rm -f "/dev/disk/by-uuid/$UUID" 2> /dev/null || true
-    fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -368,16 +365,15 @@ SANDBOX_MAPPER=$(grep '^OUBLIETTE_MAPPER=' "$WORK/boot.conf" | cut -d= -f2)
 
 UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$WORK/boot.conf" | cut -d= -f2)
 [ -n "$UUID" ] || fail "boot.conf has no payload UUID"
-# The helper finds the stick through /dev/disk/by-uuid, which udev does not populate
-# for a loop device here, so stand the link up ourselves. The sandbox shares this
-# devtmpfs, so doing it out here is enough.
-mkdir -p /dev/disk/by-uuid
-ln -sf "${LOOP}p2" "/dev/disk/by-uuid/$UUID"
-
+# The helper finds the stick through /dev/disk/by-uuid. The link used to be planted
+# out here, in the real directory, which udev owns and rewrites as it processes the
+# events provisioning left behind -- see tests/duress_e2e.sh for the measured gap. The
+# sandbox now mounts a private by-uuid of its own and plants the link there, from the
+# two arguments after the script's own path, where nothing udev does can reach it.
 cp "$WORK/pw.txt" "$WORK/test-pw"
 if unshare -m sh "$ROOT/tests/initramfs_sandbox.sh" outside \
     "$WORK/sandbox" "$WORK/stick.img.cpio" yes "$WORK/test-pw" \
-    "$ROOT/tests/initramfs_sandbox.sh"; then
+    "$ROOT/tests/initramfs_sandbox.sh" "$UUID" "${LOOP}p2"; then
     ok "the hooks behave in a sandbox built from the installed archive"
 else
     fail "the in-sandbox checks failed (their own output is above)"
