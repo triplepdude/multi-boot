@@ -128,18 +128,12 @@ have() {
 # first version probed /dev/mapper/control as the invoking user while the tests it
 # gated ran under sudo, so a machine with working device-mapper was told it had none.
 #
-# The rustup and cargo homes are named outright rather than left to -E. Ubuntu 26.04's
-# sudo ignores -E ("preserving the entire environment is not supported") and resets
-# HOME to /root, so root's cargo read /root/.rustup and found no musl target there,
-# which is where the workflow's image build failed on run 129. -E stays for the sudo
-# builds that honor it, so anything else exported reaches the checks too.
+# scripts/as-root.sh does the elevating, for this script and the workflow alike, and
+# says why PATH, the rustup and cargo homes and every OUBLIETTE_* variable are passed
+# as arguments rather than left to `sudo -E`: Ubuntu 26.04's sudo ignores -E, and the
+# REQUIRE flags that turn a test's skip into a failure stopped arriving with it.
 as_root() {
-    if is_root; then
-        env "PATH=$PATH" "$@"
-    else
-        sudo -E env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
-            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "$@"
-    fi
+    "$ROOT/scripts/as-root.sh" "$@"
 }
 
 # --- capability probes ------------------------------------------------------------------

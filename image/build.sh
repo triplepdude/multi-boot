@@ -311,7 +311,8 @@ rm -rf "$grub_probe"
 # reads /root/.rustup and finds no musl there. CI did see it, on the day GitHub's
 # ubuntu-latest became 26.04: that sudo ignores -E, so `sudo -E env "PATH=$PATH"` kept
 # the runner's cargo but not its rustup home, and this probe stopped the build a second
-# in rather than after the bootstrap. The workflow now names both homes outright.
+# in rather than after the bootstrap. Every elevation now goes through
+# scripts/as-root.sh, which passes both homes as arguments to env.
 #
 # Compiled rather than inferred, for the same reason the GRUB check above looks for the
 # module directory: `rustup target list --installed` describes rustup's bookkeeping,
@@ -335,10 +336,10 @@ it for root:
 
     sudo rustup target add $MUSL_TARGET
 
-or keep your own rustup when elevating -- named outright, because some sudo builds
-ignore -E and reset HOME:
+or keep your own rustup when elevating, through the wrapper that names it -- some sudo
+builds ignore -E and reset HOME:
 
-    sudo env \"PATH=\$PATH\" \"RUSTUP_HOME=\$HOME/.rustup\" \"CARGO_HOME=\$HOME/.cargo\" ./image/build.sh
+    ./scripts/as-root.sh ./image/build.sh
 
 In use now: $(command -v rustc), $(rustc -vV 2>/dev/null | sed -n 's/^release: /rustc /p'), \
 HOME=$HOME, RUSTUP_HOME=${RUSTUP_HOME:-\$HOME/.rustup}"

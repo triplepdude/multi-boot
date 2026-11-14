@@ -120,9 +120,9 @@ def commands_in(run_block: str) -> list[str]:
 
 def normalize(cmd: str) -> str:
     """What identifies a command, so formatting and privilege wrappers do not matter."""
-    # The wrapper carries PATH and, since Ubuntu 26.04's sudo stopped honoring -E, the
-    # rustup and cargo homes too; whatever it names, it is still the wrapper.
-    cmd = re.sub(r'^sudo -E env( "[A-Z_]+=[^"]*")+\s+', "", cmd)
+    # The workflow elevates through scripts/as-root.sh, the script through its as_root
+    # function, which calls the same file; both are the wrapper, not the command.
+    cmd = re.sub(r"^(\./)?scripts/as-root\.sh\s+", "", cmd)
     cmd = re.sub(r"^as_root\s+", "", cmd)
     # Quoting is not part of what a command is, and the two files quote differently:
     # the workflow writes a shell line, while scripts/ci.sh passes an argv that the
