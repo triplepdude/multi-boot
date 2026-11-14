@@ -33,9 +33,12 @@
 //!   El Torito boot record           sector 17, descriptor type 0
 //!     +7    system identifier       "EL TORITO SPECIFICATION"
 //!     +71   boot catalog LBA      u32 little-endian
-//!   boot catalog validation entry
-//!     +0    header id               1
-//!     +1    platform id             0 = x86 BIOS, 0xEF = EFI
+//!   boot catalog, one 2048-byte sector of 32-byte records
+//!     +0    validation entry        header id 1, platform id at +1
+//!     +32   initial/default entry   boot indicator at +0: 0x88 bootable, 0x00 not
+//!     +64.. section header          0x90, or 0x91 for the last; platform id at +1
+//!           section entries         boot indicator at +0, like the default entry
+//!     platform id                   0 = x86 BIOS, 0xEF = EFI
 //! ```
 //!
 //! Note that ISO9660 directory names are upper case: an image whose Rock Ridge or
@@ -156,8 +159,8 @@ pub struct Probe {
     pub volume_blocks: u32,
     /// Whether an El Torito boot record is present.
     pub el_torito: bool,
-    /// Platform ids from the boot catalog's validation entry. `0` is x86 BIOS,
-    /// `0xEF` is EFI.
+    /// Platform ids from the boot catalog: the validation entry's, then every section
+    /// header's, in catalog order and without repeats. `0` is x86 BIOS, `0xEF` is EFI.
     pub boot_platforms: Vec<u8>,
     /// Marker paths found in the directory tree, upper case, slash-separated.
     pub markers: Vec<String>,
@@ -496,23 +499,31 @@ fn probe_el_torito<R: ImageRead>(image: &mut R, size: u64) -> Result<(bool, Vec<
                             platforms.push(p);
                         }
                     }
-                    // Section headers (id 0x90/0x91) also carry a platform id, which is
-                    // how a hybrid image advertises both BIOS and EFI.
-                    let mut i = 32usize;
-                    while i + 32 <= cat.len() {
-                        match cat.get(i) {
-                            Some(0x90) | Some(0x91) => {
-                                if let Some(&p) = cat.get(i + 1) {
-                                    if !platforms.contains(&p) {
-                                        platforms.push(p);
-                                    }
-                                }
+                    // Section headers (id 0x90, or 0x91 for the last one) also carry a
+                    // platform id, which is how a hybrid image advertises both BIOS and
+                    // EFI. Every 32-byte record after the validation entry is looked
+                    // at, headers are read, and nothing ends the scan before the sector
+                    // does.
+                    //
+                    // It used to stop at the first record whose first byte was 0x00,
+                    // taking that for the end of the catalog. But the record at offset
+                    // 32 is the initial/default entry, not a header, and its first
+                    // byte is the boot indicator: 0x88 for bootable, 0x00 for not. A
+                    // catalog whose default entry is marked not bootable -- which the
+                    // specification allows and which a crafted image showed -- ended
+                    // the scan right there, before the EFI section header at offset 64
+                    // was read, and the image was reported as not EFI-bootable:
+                    // "EFI bootable: false" from catalog-add and in the installer's
+                    // page. Section entries have the same first byte and so had the
+                    // same effect wherever one sat. Zero padding after the last entry
+                    // is harmless to scan, since a zero record starts with neither
+                    // header id, and the sector is one read whatever is done with it.
+                    for record in cat.chunks_exact(32).skip(1) {
+                        if let (Some(0x90 | 0x91), Some(&p)) = (record.first(), record.get(1)) {
+                            if !platforms.contains(&p) {
+                                platforms.push(p);
                             }
-                            // 0x00 marks the end of the catalog.
-                            Some(0) | None => break,
-                            _ => {}
                         }
-                        i += 32;
                     }
                 }
                 return Ok((true, platforms));
@@ -871,6 +882,20 @@ mod tests {
             self
         }
 
+        /// Write raw 32-byte records into a boot catalog sector at the given offsets.
+        ///
+        /// `boot_catalog` above puts section headers from offset 32 on, which is where
+        /// a real catalog has its initial/default entry; it is kept as it is because
+        /// the tests built on it describe what they describe. This one is for a catalog
+        /// shaped like the real thing, record by record.
+        fn boot_catalog_records(&mut self, lba: u32, records: &[(usize, [u8; 32])]) -> &mut Self {
+            let s = self.sector_mut(lba as usize);
+            for (at, record) in records {
+                s[*at..*at + 32].copy_from_slice(record);
+            }
+            self
+        }
+
         /// Write a directory extent containing `.`, `..` and the given children.
         fn directory(&mut self, lba: u32, children: &[(&str, u32, bool)]) -> &mut Self {
             let mut buf = [0u8; SECTOR_SIZE as usize];
@@ -1194,6 +1219,76 @@ mod tests {
         assert!(p.el_torito);
         assert!(p.has_bios_boot(), "{:?}", p.boot_platforms);
         assert!(p.has_efi_boot(), "{:?}", p.boot_platforms);
+    }
+
+    #[test]
+    fn an_efi_header_after_a_non_bootable_default_entry_is_still_read() {
+        // A catalog laid out the way the El Torito specification lays one out: the
+        // validation entry at offset 0 says BIOS; the initial/default entry at offset
+        // 32 is marked NOT bootable (boot indicator 0x00); the final section header at
+        // offset 64 says EFI; its one entry follows at 96. The scan used to read the
+        // 0x00 at offset 32 as the end of the catalog and stop, so the EFI header was
+        // never reached and `has_efi_boot()` was false for an image that boots on
+        // every UEFI machine. `boot_catalog` cannot express this -- it writes headers
+        // where the default entry belongs -- which is why the earlier test passed.
+        let mut validation = [0u8; 32];
+        validation[0] = 0x01;
+        validation[1] = 0x00;
+        validation[30] = 0x55;
+        validation[31] = 0xAA;
+        let mut default_entry = [0u8; 32];
+        default_entry[0] = 0x00; // not bootable
+        default_entry[6..8].copy_from_slice(&4u16.to_le_bytes()); // sector count
+        default_entry[8..12].copy_from_slice(&21u32.to_le_bytes()); // load RBA
+        let mut efi_header = [0u8; 32];
+        efi_header[0] = 0x91; // final section header
+        efi_header[1] = 0xEF;
+        efi_header[2..4].copy_from_slice(&1u16.to_le_bytes()); // one entry follows
+        let mut efi_entry = [0u8; 32];
+        efi_entry[0] = 0x88;
+        efi_entry[8..12].copy_from_slice(&22u32.to_le_bytes());
+
+        let mut b = IsoBuilder::new();
+        b.pvd("X", 18, SECTOR_SIZE as u32)
+            .el_torito(17, 19)
+            .terminator(20)
+            .directory(18, &[])
+            .boot_catalog_records(
+                19,
+                &[
+                    (0, validation),
+                    (32, default_entry),
+                    (64, efi_header),
+                    (96, efi_entry),
+                ],
+            );
+        let p = probe(&mut b.build().as_slice()).expect("should probe");
+        assert!(p.el_torito);
+        assert!(
+            p.has_efi_boot(),
+            "the EFI section header at offset 64 was not read; platforms seen: {:?}",
+            p.boot_platforms
+        );
+        assert!(p.has_bios_boot(), "{:?}", p.boot_platforms);
+        assert_eq!(p.boot_platforms, vec![0x00, 0xEF]);
+
+        // And a zero record is not the end either: a header sitting past a run of
+        // empty records is still read, because the whole sector is scanned.
+        let mut b = IsoBuilder::new();
+        b.pvd("X", 18, SECTOR_SIZE as u32)
+            .el_torito(17, 19)
+            .terminator(20)
+            .directory(18, &[])
+            .boot_catalog_records(
+                19,
+                &[(0, validation), (32, default_entry), (160, efi_header)],
+            );
+        let p = probe(&mut b.build().as_slice()).expect("should probe");
+        assert!(
+            p.has_efi_boot(),
+            "a header past zero records was not read; platforms seen: {:?}",
+            p.boot_platforms
+        );
     }
 
     #[test]
