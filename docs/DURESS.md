@@ -223,22 +223,28 @@ it is `cryptsetup-nuke-password`: a POSIX shell wrapper that **diverts
 `/etc/cryptsetup-nuke-password/password_hash`, and on a match runs
 `cryptsetup --batch-mode erase "$CRYPTTAB_SOURCE"`.
 
-**The hook point is the good idea, and we use it where it exists.** Where a
+**The hook point is the good idea, and it has nothing to hook here.** Where a
 distribution's own initramfs asks for a LUKS passphrase, wrapping the prompt works
-without patching cryptsetup and without a custom initramfs.
-`boot/initramfs/oubliette-askpass` is that diversion, and `tests/askpass_hook.sh` drives
-it against a stubbed helper. But the hook point is Debian's, not everyone's:
-`/lib/cryptsetup/askpass` is the `cryptsetup-initramfs` helper, called by its cryptroot
-scripts inside an initramfs built by initramfs-tools. dracut never calls
+without patching cryptsetup and without a custom initramfs, and this tree carried such
+a wrapper for a time: a diversion of `/lib/cryptsetup/askpass` that handed every
+passphrase typed there to `oubliette-unlock --execute-duress`. It is gone, for two
+reasons that compound. The hook point is Debian's, not everyone's:
+`/lib/cryptsetup/askpass` is the prompt helper that `cryptsetup-initramfs`'s cryptroot
+scripts call, inside an initramfs built by initramfs-tools, and dracut never calls
 `/lib/cryptsetup/askpass` — its crypt module prompts through `systemd-ask-password` and
 cryptsetup's own tty prompt, and the word appears in none of the modules dracut 060
-ships — so on Fedora and RHEL the diversion has nothing to divert, and this project's
-dracut module used to install it anyway, two files nothing ever ran, under a comment
-that credited them with the duress check. On that family the check is the helper's
-own: `oubliette-unlock --open`, which the initqueue hook calls, applies the policy
-before it maps anything. That is also what makes Fedora's live initrd workable at all,
-since it ships no `cryptsetup` binary — only `libcryptsetup.so.12` and
-`systemd-cryptsetup` — and probing the vault and scrubbing it need none.
+ships. And on either family that prompt never asks for a oubliette passphrase at all: a
+container has no LUKS header on the medium, so no `crypttab` can name it and no
+cryptroot prompt is ever raised for it. The one prompt that takes the passphrase is
+this project's own, `boot/initramfs/prompt.sh`, and what runs behind it is the helper.
+So nothing installed the diversion — the archive `boot-install` appends to a
+distribution's initrd cannot move a file aside, the dracut module had nothing to divert,
+and the installer image carried a copy at a path nothing called — and the check it was
+credited with is the helper's own: `oubliette-unlock --open`, which both hooks call
+through `prompt.sh`, applies the policy before it maps anything. That is also what makes
+Fedora's live initrd workable at all, since it ships no `cryptsetup` binary — only
+`libcryptsetup.so.12` and `systemd-cryptsetup` — and probing the vault and scrubbing it
+need none.
 
 **Four places the Kali design leaks, and what is done differently here.** These are not
 criticisms of the people who wrote it — it is a pragmatic tool built after upstream
@@ -348,11 +354,13 @@ the prompt and sealed into nothing is the same failure arrived at from the other
 
 ## Never test the duress passphrase on a stick you care about
 
-Typing it anywhere — the boot prompt, the distribution's own LUKS prompt, or
-`oubliette unlock` on a running system — scrubs every other vault slot immediately and
-irreversibly. That includes the slot holding the real volume's passphrase. There is no
-confirmation, by design: a prompt that asked "are you sure?" would advertise the feature
-to whoever is watching you type.
+Typing it anywhere it is accepted — the stick's boot prompt, `oubliette unlock` on a
+running system, or `oubliette-unlock --open` or `--execute-duress` run by hand — scrubs
+every other vault slot immediately and irreversibly, the slot holding the real volume's
+passphrase included. Those are the only places: a container has no LUKS header on the
+medium, so no distribution's own LUKS prompt ever asks for a oubliette passphrase. There
+is no confirmation, by design: a prompt that asked "are you sure?" would advertise the
+feature to whoever is watching you type.
 
 So test it on a stick provisioned for the purpose, not on the one carrying your data.
 The scrub happens *before* anything is opened, so there is no window in which the
@@ -376,37 +384,36 @@ nothing, since a duress unlock has to look exactly like an ordinary one.
 
 The duress policy, the scrub, and the indistinguishable output are implemented and
 tested, including against a real device, and **duress at boot time is implemented on
-both boot paths**:
+both boot paths** — by one mechanism, not two. `boot/initramfs/prompt.sh` is sourced by
+the casper/live-boot hook and by the dracut initqueue hook alike, and it runs
+`oubliette-unlock --open`, which identifies the matched slot's role and scrubs the
+others itself before opening anything (`crates/oubliette-unlock/src/main.rs`). The
+scripts do nothing different for a duress passphrase, deliberately: they are readable on
+the stick, so anything they branched on would advertise the feature. The helper derives
+the key once per attempt and probes every slot with it whatever the role, so a
+passphrase's role does not change how many derivations it costs.
 
-- `boot/initramfs/prompt.sh` runs `oubliette-unlock --open`, which identifies the
-  matched slot's role and scrubs the others itself before opening anything
-  (`crates/oubliette-unlock/src/main.rs`). The script does nothing different for a
-  duress passphrase, deliberately: it is readable on the stick, so anything it branched
-  on would advertise the feature.
-- `boot/initramfs/oubliette-askpass` runs `--execute-duress` where the *distribution*
-  prompts for a LUKS passphrase rather than this project doing it -- which is
-  initramfs-tools' `cryptsetup-initramfs`, the only family with a
-  `/lib/cryptsetup/askpass` to divert; dracut applies the policy through the first
-  bullet alone. Once, for every
-  passphrase typed, whatever its role. It used to ask the helper for the role first and
-  call `--execute-duress` only when the answer was duress, and since each call is a
-  full Argon2id derivation, a duress passphrase took about twice as long to come back
-  from the prompt as any other: a timing tell. `--execute-duress` alone probes once,
-  scrubs only for a duress role and is a silent no-op otherwise, so one call is the
-  whole check and every passphrase pays the same price.
+There is no second path, and this section used to describe one: a diversion of Debian's
+`/lib/cryptsetup/askpass`, credited with running the check "where the distribution
+prompts for a LUKS passphrase". No artifact of this project ever installed it, and no
+distribution prompt ever asks for a oubliette passphrase — see "Prior art" above — so
+the check it was credited with ran nowhere, and the file is gone. So that this cannot be
+written again, `scripts/check-doc-facts.py` refuses a file under `boot/initramfs/` that
+neither the appended archive nor the dracut module installs, and a document that names
+one which is not in the tree.
 
-`tests/duress_e2e.sh` drives the whole chain through the real static musl helper, and
-`tests/askpass_hook.sh` drives the diversion against a stubbed one.
+`tests/duress_e2e.sh` drives the whole chain through the real static musl helper.
 
-This section used to say the opposite: that boot-time duress was still to come and that
-revocation only happened from the command line on an already-running system. That was
-true of an earlier tree, and it was not updated when the helper gained the policy. It is
-the most dangerous kind of stale documentation — a reader who believed it would conclude
-that trying the duress passphrase at the boot prompt was inert, and would destroy the
-real volume's passphrase finding out otherwise. Hence the warning above it, and the test
-in `crates/oubliette-unlock/src/main.rs` that now pins this page to the code and to
-`prompt.sh` so the three cannot drift apart again. (The old wording is not quoted here,
-because that test matches on the shape of the claim and a quotation of it would trip.)
+Earlier still, this section said the opposite: that boot-time duress was still to come
+and that revocation only happened from the command line on an already-running system.
+That was true of an earlier tree, and it was not updated when the helper gained the
+policy. It is the most dangerous kind of stale documentation — a reader who believed it
+would conclude that trying the duress passphrase at the boot prompt was inert, and would
+destroy the real volume's passphrase finding out otherwise. Hence the warning above it,
+and the test in `crates/oubliette-unlock/src/main.rs` that now pins this page to the
+code and to `prompt.sh` so the three cannot drift apart again. (The old wording is not
+quoted here, because that test matches on the shape of the claim and a quotation of it
+would trip.)
 
 What remains a real constraint is narrower than that section claimed. Probing the vault
 and running the scrub need **no `cryptsetup` whatsoever** — both are done against the

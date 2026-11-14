@@ -376,9 +376,12 @@ session's persistence, if got wrong:
 Nothing in the archive branches on a duress passphrase. It is readable on the stick
 without any passphrase at all, so anything there that treated one differently would
 advertise the feature; the policy is the helper's, applied on `--open`. That is the
-whole of the duress check on the dracut family: the `/lib/cryptsetup/askpass`
-diversion described in [DURESS.md](DURESS.md) is Debian's cryptsetup-initramfs hook
-point, which dracut never calls, and the dracut module no longer installs it.
+whole of the duress check at boot, on both families, and there is no second mechanism
+to look for. A container has no LUKS header on the medium, so no distribution's own
+cryptroot prompt ever asks for its passphrase; the `/lib/cryptsetup/askpass` diversion
+this tree once carried -- Debian's hook point, which dracut never calls and which an
+appended archive cannot divert, since it cannot move a file aside -- was installed by
+nothing and has been removed. [DURESS.md](DURESS.md) has the history.
 
 `tests/initramfs_archive.sh` hands the archive to GNU cpio, then unpacks it into a
 chroot and runs the casper hook there with the absolute paths it will have at boot.

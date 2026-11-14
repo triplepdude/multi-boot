@@ -38,15 +38,20 @@
 //!
 //! # What is deliberately not in it
 //!
-//! The askpass diversion. `boot/initramfs/oubliette-askpass` works by moving
-//! `/lib/cryptsetup/askpass` aside and taking its place, and an archive cannot move a
-//! file it has not read. It is not needed here either: the hooks prompt for themselves
-//! and the helper applies the duress policy on `--open`. Nor does the dracut module
-//! install it any more. `/lib/cryptsetup/askpass` is Debian's cryptsetup-initramfs
-//! helper, called by its cryptroot scripts inside an initramfs-tools initramfs; dracut
-//! never calls that path, so the diversion the module used to install there was two
-//! files nothing ran, and `the_dracut_module_installs_no_askpass_diversion` below
-//! keeps it out.
+//! An askpass diversion. The tree once carried one, modeled on Kali's
+//! cryptsetup-nuke-password: a script that took the place of `/lib/cryptsetup/askpass`
+//! with the distribution's binary moved aside, and handed every passphrase typed there
+//! to the helper. An archive cannot move a file it has not read, so this one never
+//! carried it. The dracut module stopped installing it because dracut never calls that
+//! path -- it is the helper cryptsetup-initramfs's cryptroot scripts call, inside an
+//! initramfs-tools initramfs -- and nothing else installed it either, so it was removed.
+//! Nor was it needed: no distribution prompt ever asks for a oubliette passphrase, since
+//! the container has no LUKS header on the medium for a `crypttab` to name. The hooks
+//! prompt for themselves and the helper applies the duress policy on `--open`, which is
+//! the whole of the check on both families. The test
+//! `the_dracut_module_installs_no_askpass_diversion` below keeps the module from
+//! growing a diversion back, and `scripts/check-doc-facts.py` refuses a file under
+//! `boot/initramfs/` that neither this archive nor the module installs.
 
 use crate::cpio::{self, Entry};
 

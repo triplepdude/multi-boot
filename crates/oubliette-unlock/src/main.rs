@@ -228,9 +228,10 @@ fn run(args: &Args) -> Result<ExitCode, String> {
             // caller". It was not. A duress passphrase typed at the boot prompt opened
             // the container it was sealed to and scrubbed nothing, so on the one path
             // that an actual user reaches, the duress passphrase was an ordinary
-            // passphrase. The askpass diversion did it correctly, but that only runs
-            // where the *distribution* prompts for a LUKS passphrase, which is not
-            // this.
+            // passphrase. The askpass diversion the tree carried then did it correctly,
+            // but that only ran where the *distribution* prompts for a LUKS passphrase
+            // -- which is not this, and is nowhere a oubliette passphrase is ever asked
+            // for, so it has since been removed.
             //
             // Scrub before opening rather than after. An interruption between the two
             // -- a yanked stick, a reset -- must leave the revocation done rather than
@@ -467,8 +468,8 @@ mod tests {
     fn role_names_are_the_hooks_interface() {
         // tests/initramfs_sandbox.sh and tests/duress_e2e.sh match on these exact
         // strings through `--print-role`. The boot scripts themselves do not: the
-        // askpass hands every passphrase to `--execute-duress` without asking for the
-        // role, and the hooks call `--open`, so nothing on the stick branches on them.
+        // hooks call `--open` and nothing else, so nothing on the stick branches on
+        // them.
         assert_eq!(role_name(Role::Duress), "duress");
         assert_eq!(role_name(Role::Normal), "normal");
         assert_eq!(role_name(Role::Decoy), "decoy");

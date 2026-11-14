@@ -37,6 +37,9 @@ PACKAGES_LOCK = "image/packages.lock"
 HTTP_SERVER = "crates/oubliette-installer/src/http.rs"
 BUILD_SCRIPT = "image/build.sh"
 IMAGE_README = "image/README.md"
+INITRAMFS_DIR = "boot/initramfs"
+ARCHIVE_SOURCE = "crates/oubliette-boot/src/initramfs.rs"
+DRACUT_MODULE = "boot/initramfs/dracut-module-setup.sh"
 
 
 def lock_counts() -> tuple[int, int]:
@@ -336,6 +339,30 @@ def self_check() -> list[str]:
         problems.append("self-check: a record hint that passes --suite was reported")
     if not build_record_hint_names_the_suite_in(without):
         problems.append("self-check: a record hint without --suite was not reported")
+    archive_src = 'const PROMPT: &str = include_str!("../../../boot/initramfs/prompt.sh");\n'
+    module_src = (
+        'inst_hook initqueue/settled 00 "$moddir/oubliette-initqueue.sh"\n'
+        '# inst_simple "$moddir/commented-out.sh" /nowhere\n'
+        'inst_simple "$moddir/gone.sh" /usr/lib/oubliette/gone.sh\n'
+        'inst_multiple -o stty\n'
+    )
+    files = {"prompt.sh", "oubliette-initqueue.sh", "dracut-module-setup.sh", "orphan"}
+    found = unshipped_boot_scripts(files, *initramfs_installers(archive_src, module_src))
+    if (
+        len(found) != 2
+        or not any("boot/initramfs/orphan is installed into no initramfs" in f for f in found)
+        or not any("$moddir/gone.sh, which is not in" in f for f in found)
+    ):
+        problems.append(f"self-check: an orphan and a missing inst should be reported, got {found}")
+    if any("commented-out" in f for f in found):
+        problems.append("self-check: a commented-out inst line was read as an install")
+    prose = (
+        "Both hooks source `boot/initramfs/prompt.sh`. The check lives in\n"
+        "`boot/initramfs/oubliette-askpass`, and boot/initramfs/ holds the rest."
+    )
+    found = missing_boot_scripts_named_in(prose, "prose", {"prompt.sh"})
+    if found != ["prose:2: names boot/initramfs/oubliette-askpass, which is not in the tree"]:
+        problems.append(f"self-check: one missing boot script should be reported, got {found}")
     return problems
 
 
@@ -482,6 +509,102 @@ def initramfs_hooks_get_the_files_they_source() -> list[str]:
     return problems
 
 
+def initramfs_installers(archive_src: str, module_src: str) -> tuple[set[str], set[str]]:
+    """(embedded by the archive, inst'd by the dracut module): the boot/initramfs names.
+
+    Two things in the tree put a file into an initramfs, and only two. The archive
+    `boot-install` appends to a distribution's initrd embeds its files with
+    `include_str!`, so a name there is in every stick's archive. The dracut module
+    installs from its own directory with `inst`, `inst_simple` and `inst_hook`, naming
+    each file as `$moddir/<name>`; only those lines count, not comments, which the
+    module's own header has reason to write the word in. The installer image is not an
+    installer in this sense: it copies files into a live root, and a file there that no
+    initramfs loads is a file nothing calls.
+    """
+    embedded = set(
+        re.findall(r'include_str!\("\.\./\.\./\.\./boot/initramfs/([\w.\-]+)"\)', archive_src)
+    )
+    instd: set[str] = set()
+    for line in module_src.splitlines():
+        if re.match(r"\s*inst(_simple|_multiple|_hook)?\s", line):
+            instd.update(re.findall(r"\$moddir/([\w.\-]+)", line))
+    return embedded, instd
+
+
+def unshipped_boot_scripts(files: set[str], embedded: set[str], instd: set[str]) -> list[str]:
+    """Every file under boot/initramfs that reaches no initramfs, and every inst of a file not there.
+
+    `boot/initramfs/oubliette-askpass` sat in that directory for the life of the
+    project as "the duress check, at the point where a passphrase is actually typed",
+    and docs/DURESS.md's Status section credited it with duress at boot on the
+    initramfs-tools family. Nothing installed it. The archive cannot move the
+    distribution's askpass aside, which is how the diversion worked; the dracut module
+    had stopped installing it, since dracut never calls that path; and image/build.sh
+    copied it into the installer image at a path nothing called. The one check that
+    runs at boot, on both families, is the helper's `--open`, which both hooks reach
+    through prompt.sh. A script in this directory that no installer names is that
+    mistake waiting to be described again, so the directory may hold only what the
+    archive embeds, what the module installs, and the module itself.
+
+    The other direction is cheaper still and in the same spirit: an `inst` of a name
+    that is not in the directory is a module that fails on the machine that builds the
+    initramfs, which nothing in this tree ever does.
+    """
+    problems: list[str] = []
+    module = Path(DRACUT_MODULE).name
+    for name in sorted(files - embedded - instd - {module}):
+        problems.append(
+            f"{INITRAMFS_DIR}/{name} is installed into no initramfs: {ARCHIVE_SOURCE} does "
+            f"not embed it and {DRACUT_MODULE} does not inst it, so nothing at boot can "
+            f"run it; install it or remove it"
+        )
+    for name in sorted(instd - files):
+        problems.append(
+            f"{DRACUT_MODULE} installs $moddir/{name}, which is not in {INITRAMFS_DIR}"
+        )
+    return problems
+
+
+# A boot/initramfs path as prose names one: the directory, a slash, a file name, with
+# any trailing full stop left to the sentence. The bare directory matches nothing.
+BOOT_SCRIPT = re.compile(r"boot/initramfs/([\w\-]+(?:\.[\w\-]+)*)")
+
+
+def missing_boot_scripts_named_in(text: str, name: str, files: set[str]) -> list[str]:
+    """Every `boot/initramfs/<file>` a document names that is not in the directory.
+
+    The other half of the guard above: a file that is gone can still be credited with
+    a check by a sentence nobody re-read. Together the two mean a document can only
+    name a file that exists, and a file can only exist if something installs it.
+    """
+    problems: list[str] = []
+    for hit in BOOT_SCRIPT.finditer(text):
+        if hit.group(1) not in files:
+            line = text.count("\n", 0, hit.start()) + 1
+            problems.append(
+                f"{name}:{line}: names {hit.group(0)}, which is not in the tree"
+            )
+    return problems
+
+
+def boot_scripts_are_shipped() -> list[str]:
+    directory = REPO / INITRAMFS_DIR
+    archive = REPO / ARCHIVE_SOURCE
+    module = REPO / DRACUT_MODULE
+    for path in (directory, archive, module):
+        if not path.exists():
+            return [f"{path.relative_to(REPO)}: missing, so nothing checks what reaches an initramfs"]
+    files = {p.name for p in directory.iterdir() if p.is_file()}
+    embedded, instd = initramfs_installers(archive.read_text("utf-8"), module.read_text("utf-8"))
+    problems = unshipped_boot_scripts(files, embedded, instd)
+    for path in sorted(REPO.glob("docs/*.md")) + [REPO / "README.md", REPO / IMAGE_README]:
+        if path.exists():
+            problems.extend(
+                missing_boot_scripts_named_in(path.read_text("utf-8"), str(path.relative_to(REPO)), files)
+            )
+    return problems
+
+
 def main() -> int:
     broken = self_check()
     if broken:
@@ -506,6 +629,7 @@ def main() -> int:
     problems.extend(build_record_hint_names_the_suite())
     problems.extend(duress_entries_say_what_they_open())
     problems.extend(initramfs_hooks_get_the_files_they_source())
+    problems.extend(boot_scripts_are_shipped())
     problems.extend(http_server_size_is_roughly_right())
     problems.extend(build_knobs_are_documented())
 
@@ -527,6 +651,7 @@ def main() -> int:
     print("checked that build.sh's record hint names the suite it built from")
     print("checked every duress and read-only container example")
     print("checked that every boot hook is installed with the files it sources")
+    print("checked that every file under boot/initramfs reaches an initramfs, and every one the documents name exists")
     print("checked the HTTP server's quoted size against the file, in both documents")
     print("checked the image's build-options table against what build.sh defaults")
     print("the documentation agrees with the repository")

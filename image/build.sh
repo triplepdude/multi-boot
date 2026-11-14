@@ -857,8 +857,6 @@ cp -a "$HERE/overlay/." "$ROOT/"
 install -D -m 0755 "$BIN_DIR/oubliette" "$ROOT/usr/bin/oubliette"
 install -D -m 0755 "$BIN_DIR/oubliette-installer" "$ROOT/usr/bin/oubliette-installer"
 install -D -m 0755 "$UNLOCK_BIN" "$ROOT/usr/lib/oubliette/oubliette-unlock"
-install -D -m 0755 "$REPO/boot/initramfs/oubliette-askpass" \
-    "$ROOT/usr/lib/oubliette/oubliette-askpass"
 
 # The customize step again, so an edited unit is actually enabled and the hostname,
 # the masks and the locale follow the tree.
@@ -891,8 +889,7 @@ HOOKS=(
     --customize-hook="upload '$BIN_DIR/oubliette-installer' /usr/bin/oubliette-installer"
     --customize-hook='mkdir -p "$1/usr/lib/oubliette"'
     --customize-hook="upload '$UNLOCK_BIN' /usr/lib/oubliette/oubliette-unlock"
-    --customize-hook="upload '$REPO/boot/initramfs/oubliette-askpass' /usr/lib/oubliette/oubliette-askpass"
-    --customize-hook='chmod 0755 "$1/usr/bin/oubliette" "$1/usr/bin/oubliette-installer" "$1/usr/lib/oubliette/oubliette-unlock" "$1/usr/lib/oubliette/oubliette-askpass"'
+    --customize-hook='chmod 0755 "$1/usr/bin/oubliette" "$1/usr/bin/oubliette-installer" "$1/usr/lib/oubliette/oubliette-unlock"'
     --customize-hook="copy-in '$CUSTOMIZE' /tmp"
     --customize-hook='chroot "$1" /tmp/customize.sh'
     --customize-hook='rm "$1/tmp/customize.sh"'

@@ -322,7 +322,7 @@ jobs:
           # Let shellcheck read each file's shebang rather than forcing a dialect:
           # the dracut module-setup is bash (dracut sources it with bash and provides
           # bash-only helpers) while the initramfs hooks must be POSIX sh.
-          found=$(find boot scripts image tests -type f \( -name '*.sh' -o -name 'oubliette-askpass' -o -path '*/usr/local/bin/*' \) 2>/dev/null || true)
+          found=$(find boot scripts image tests -type f \( -name '*.sh' -o -path '*/usr/local/bin/*' \) 2>/dev/null || true)
           if [ -n "$found" ]; then
             echo "$found"
             # shellcheck disable=SC2086
@@ -330,10 +330,6 @@ jobs:
           else
             echo "no shell scripts yet"
           fi
-      - name: shellcheck the test harness
-        run: shellcheck tests/askpass_hook.sh
-      - name: the duress hook behaves, against a stubbed helper
-        run: ./tests/askpass_hook.sh boot/initramfs/oubliette-askpass
       - name: the harness prints whole headers and rebuilds from the workspace
         run: ./tests/harness_checks.sh
       - name: the image build's settings, without building an image

@@ -124,11 +124,11 @@ def shell_scripts():
     """Every shell script in the tree: by extension, and by shebang.
 
     By extension alone this missed four of them, and they were the four where a 127
-    costs most. The repository's own definition of its shell scripts is the find
+    costs most. The repository's own definition of its shell scripts was the find
     expression in `scripts/ci.sh` and the workflow -- `*.sh`, `oubliette-askpass`, and
-    anything under `usr/local/bin/` -- which is 22 files, where `rglob('*.sh')` found 18.
-    Unchecked were `boot/initramfs/oubliette-askpass` (the duress check that runs in the
-    initramfs while someone is typing a passphrase under coercion),
+    anything under `usr/local/bin/` -- which was 22 files, where `rglob('*.sh')` found 18.
+    Unchecked were `boot/initramfs/oubliette-askpass` (a diversion of Debian's cryptsetup
+    askpass, since removed from the tree because nothing installed it anywhere),
     `image/overlay/usr/local/bin/oubliette-kiosk` (whose failure is the black screen its
     service's OnFailure= exists for), `oubliette-selftest` and `oubliette-kiosk-fallback`.
     Measured: adding a call above its definition in `oubliette-kiosk` left this script

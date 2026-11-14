@@ -9,17 +9,20 @@
 # that hook sources, and the helper with its boot.conf.
 #
 # Not installed, and it used to be: a diversion of /lib/cryptsetup/askpass, with the
-# distribution's binary moved to askpass.real and boot/initramfs/oubliette-askpass in its
+# distribution's binary moved to askpass.real and a script of this project's in its
 # place, described here as "the duress check, at the point a passphrase is typed". That
-# path is Debian's. /lib/cryptsetup/askpass is cryptsetup-initramfs's helper and is
-# called by its cryptroot scripts inside an initramfs-tools initramfs; dracut has no
-# such file and calls no such path -- its crypt module prompts through
-# systemd-ask-password and cryptsetup's own tty prompt, and grep over every module
-# shipped with dracut 060 finds the word askpass nowhere. So in a dracut initramfs the
-# diversion was two files nothing ever ran, and the claim that it performed the duress
-# check there was false. The duress policy on this family is applied by the helper
-# itself: `--open`, which the initqueue hook calls through prompt.sh, scrubs the other
-# slots before it maps anything when the passphrase it matched is a duress one.
+# path is Debian's. /lib/cryptsetup/askpass is the helper cryptsetup-initramfs's
+# cryptroot scripts call inside an initramfs-tools initramfs; dracut has no such file
+# and calls no such path -- its crypt module prompts through systemd-ask-password and
+# cryptsetup's own tty prompt, and grep over every module shipped with dracut 060 finds
+# the word askpass nowhere. So in a dracut initramfs the diversion was two files nothing
+# ever ran, and the claim that it performed the duress check there was false. The script
+# has since left the tree altogether: nothing on either family installed it, and no
+# distribution prompt asks for a oubliette passphrase in the first place, since the
+# container has no LUKS header on the medium for a crypttab to name. The duress policy
+# on this family is applied by the helper itself: `--open`, which the initqueue hook
+# calls through prompt.sh, scrubs the other slots before it maps anything when the
+# passphrase it matched is a duress one.
 #
 # The settled queue is the one stage that is early enough, and this used to be wrong.
 # dmsquash-live-root is itself a settled initqueue job -- `dmsquash-live-genrules.sh`

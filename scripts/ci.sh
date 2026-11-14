@@ -184,7 +184,7 @@ no_prebuilt_binaries() {
 
 shellcheck_everything() {
     found=$(find boot scripts image tests -type f \
-        \( -name '*.sh' -o -name 'oubliette-askpass' -o -path '*/usr/local/bin/*' \) \
+        \( -name '*.sh' -o -path '*/usr/local/bin/*' \) \
         2> /dev/null) || true
     if [ -z "$found" ]; then
         # The workflow prints "no shell scripts yet" and passes. Here that would mean
@@ -366,9 +366,6 @@ run_check 'the local runner covers the workflow' "$NO_PYTHON" python3 scripts/ch
 section 'shell scripts'
 covers 'shellcheck'
 run_check 'shellcheck every script' "$NO_SHELLCHECK" shellcheck_everything
-run_check 'shellcheck the test harness' "$NO_SHELLCHECK" shellcheck tests/askpass_hook.sh
-run_check 'the duress hook, against a stubbed helper' '' \
-    ./tests/askpass_hook.sh boot/initramfs/oubliette-askpass
 # The plumbing the other checks stand on: --help prints a whole header, and the
 # end-to-end scripts rebuild from the workspace wherever they are run from.
 run_check 'the harness: help text and the rebuild helper' '' ./tests/harness_checks.sh
