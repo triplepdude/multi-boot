@@ -131,6 +131,21 @@ fn load_catalog(
     let bytes =
         std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
 
+    // Parsed before `--unsigned-catalog` is looked at, so a key that is not a key is
+    // reported whatever else was on the command line. This came after, and the
+    // unsigned path returned first, so `--unsigned-catalog --trust-catalog-key oops`
+    // loaded the catalog and said nothing about `oops`. That is also the likely order
+    // of events: the key is tried, the signature does not verify because the key was
+    // mistyped, and `--unsigned-catalog` is added to get past it -- at which point the
+    // one message that would have explained the first failure is the one skipped.
+    let mut trusted = oubliette_installer::trusted_catalog_keys()?;
+    for hex in extra_keys {
+        trusted.push(
+            signing::TrustedKey::from_hex(hex)
+                .map_err(|e| format!("--trust-catalog-key {hex:?}: {e}"))?,
+        );
+    }
+
     if unsigned {
         // Said every time, not once in a manual. Someone who passes this is giving up
         // the only protection against a catalog that lies about its own contents, and
@@ -156,14 +171,6 @@ fn load_catalog(
             .map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))?;
         return oubliette_catalog::Catalog::from_toml(&text)
             .map_err(|e| format!("the catalog is not usable: {e}"));
-    }
-
-    let mut trusted = oubliette_installer::trusted_catalog_keys()?;
-    for hex in extra_keys {
-        trusted.push(
-            signing::TrustedKey::from_hex(hex)
-                .map_err(|e| format!("--trust-catalog-key {hex:?}: {e}"))?,
-        );
     }
 
     let sig_path = {
@@ -484,6 +491,22 @@ tags = ["desktop"]
 
         let err = load_catalog(Some(&path), &["not-a-key".to_string()], false)
             .expect_err("a key that is not 64 hex characters is a usage error");
+        assert!(err.contains("--trust-catalog-key"), "{err}");
+    }
+
+    #[test]
+    fn unsigned_catalog_still_rejects_a_malformed_trust_key() {
+        let dir = scratch("unsigned-badkey");
+        let path = dir.join("cat.toml");
+        std::fs::write(&path, CATALOG).unwrap();
+
+        // The flag skips the signature check, not the parsing of the other arguments.
+        // A mistyped key with `--unsigned-catalog` beside it used to load the catalog
+        // and say nothing, which is the one order of events in which the typo is never
+        // reported: the key fails to verify, the flag is added to get past that, and
+        // the message that would have explained the first failure is gone with it.
+        let err = load_catalog(Some(&path), &["not-a-key".to_string()], true)
+            .expect_err("a key that is not a key is a usage error under any flag");
         assert!(err.contains("--trust-catalog-key"), "{err}");
     }
 
