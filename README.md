@@ -81,8 +81,9 @@ Each is pinned to an exact version with the SHA-256 its publisher published, and
 [`scripts/verify-catalog.py`](scripts/verify-catalog.py) re-checks every entry against
 that publisher's own file rather than asking anyone to take the list on trust: 72 of 72
 agreed the last time it ran. `crates/oubliette-installer/catalog.toml` is the list, and
-it says in its own header where each digest came from, which two entries are an
-exception and why, and what is left out on purpose.
+it says in its own header where each digest came from, how an entry whose publisher
+ships no SHA-256 would have to be marked and why none is today, and what is left out on
+purpose.
 
 It ships as a small bootable Linux image rather than as a native application, and the
 reason is worth being plain about: every privileged operation here is a call to a

@@ -146,10 +146,12 @@ const RESERVED_CONTAINER_NAMES: &[&str] = &["shared", "decoy", "duress"];
 pub enum DigestStrength {
     /// Weaker than a publisher-published SHA-256, and the note says how.
     ///
-    /// Parrot OS is the case this exists for: it publishes only MD5, so the SHA-256
-    /// here was computed from a download whose MD5 matched. Sound against a second
-    /// preimage, which MD5 still resists, and no use at all if the publisher's own
-    /// build was subverted.
+    /// Parrot OS was the case this existed for: through 7.3 it published only MD5, so
+    /// the SHA-256 here was computed from a download whose MD5 matched. Sound against a
+    /// second preimage, which MD5 still resists, and no use at all if the publisher's
+    /// own build was subverted. For 7.4 Parrot's `signed-hashes.txt` carries a sha256
+    /// section, so those entries are ordinary ones and nothing in the shipped catalog
+    /// claims this today. The variant stays for the next publisher that ships less.
     Weaker,
     /// At least as strong as a publisher-published SHA-256.
     ///
@@ -238,10 +240,13 @@ pub struct OsEntry {
     ///
     /// The rule for the shipped catalog is that every `sha256` is copied from the
     /// publisher's own checksum file, because a digest we computed ourselves is only
-    /// as trustworthy as whatever we checked it against. One distribution publishes no
-    /// SHA-256 at all, and leaving it out entirely is its own kind of answer, so the
+    /// as trustworthy as whatever we checked it against. A distribution that publishes
+    /// no SHA-256 at all is not left out, since that is its own kind of answer, so the
     /// exception is allowed and carries its explanation here rather than in a comment
-    /// nobody downstream can read. `None` means the rule held.
+    /// nobody downstream can read. `None` means the rule held -- and it holds for every
+    /// entry shipped today; Parrot OS was the exception until its 7.4 checksum file
+    /// gained a sha256 section, and `scripts/verify-catalog.py` reports a note whose
+    /// publisher has moved on like that rather than keeping it.
     ///
     /// This is shown in the interface beside the entry. It is deliberately a sentence
     /// rather than a flag: a reader deciding whether to trust a digest needs to know

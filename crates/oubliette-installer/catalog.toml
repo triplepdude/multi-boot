@@ -10,20 +10,24 @@
 # between a hostile mirror and a booted image, so a number we worked out ourselves is
 # worth only as much as whatever we checked it against.
 #
-# There is exactly one exception, and it carries its reason in the data rather than in
-# this comment: Parrot OS publishes no SHA-256 anywhere, only MD5. Those two entries
-# have a `digest_note` saying so, which the installer shows beside them. Forging a
-# different image with the same MD5 as one already published is a second preimage, and
-# MD5 has no practical attack there --- unlike collisions, which are trivial but need
-# both files crafted together. So the check is weaker than the rest of this file and
-# stronger than what Parrot's own instructions give you.
+# An entry whose publisher ships no SHA-256 may still be here, but it has to carry its
+# reason in the data rather than in this comment: a `digest_note` saying what the digest
+# was computed from and checked against, and a `digest_strength` saying how that
+# compares, which the installer shows beside the entry as a caution. No entry needs one
+# today. The two Parrot entries did, through 7.3: Parrot published only MD5, so their
+# SHA-256 was computed here from a download whose MD5 matched Parrot's signed
+# `signed-hashes.txt` -- sound against a second preimage, which MD5 still resists, and
+# weaker than the rest of this file. For 7.4 that file carries md5, sha256 and sha512
+# sections, so both entries are ordinary ones now, with the file recorded as their
+# `checksum_url`.
 #
 # None of that has to be taken on trust. `scripts/verify-catalog.py` fetches each
-# publisher's checksum file and compares every line below against it, and with
-# `--recheck-noted` it streams the two Parrot images and redoes exactly what their
-# note describes. Run it whenever this file changes. It is not in CI on purpose: a
-# build that goes red because a mirror was briefly down teaches people to ignore red
-# builds.
+# publisher's checksum file and compares every line below against it -- for a noted
+# entry too, so a note the publisher has made stale is reported rather than kept -- and
+# with `--recheck-noted` it streams any image that records an OpenPGP signature or
+# carries a note and re-establishes its digest from the bytes. Run it whenever this file
+# changes. It is not in CI on purpose: a build that goes red because a mirror was briefly
+# down teaches people to ignore red builds.
 #
 # ## Why these versions are pinned, and what that costs
 #
@@ -601,8 +605,7 @@ sha256 = "ca241282068701f481d96487dcd1af788bd897cd586ceb38ee16f61e387aa291"
 website = "https://parrotsec.org/download/"
 released = "2026-10"
 tags = ["security", "forensics", "privacy"]
-digest_note = "Parrot publishes only MD5 for its images, so this SHA-256 was computed here from a download whose MD5 matched Parrot's published signed-hashes.txt."
-digest_strength = "weaker"
+checksum_url = "https://download.parrot.sh/parrot/iso/7.4/signed-hashes.txt"
 
 [[os]]
 id = "parrot-home-7.4"
@@ -615,8 +618,7 @@ sha256 = "91fc24139e6adca1ea3f8e082f5f1df96a34d8d93eab65c196a7a69300b03ea4"
 website = "https://parrotsec.org/download/"
 released = "2026-10"
 tags = ["desktop", "privacy"]
-digest_note = "Parrot publishes only MD5 for its images, so this SHA-256 was computed here from a download whose MD5 matched Parrot's published signed-hashes.txt."
-digest_strength = "weaker"
+checksum_url = "https://download.parrot.sh/parrot/iso/7.4/signed-hashes.txt"
 
 [[os]]
 id = "lmde-7-cinnamon"

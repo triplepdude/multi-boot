@@ -26,9 +26,17 @@ to ignore red builds. What does run in CI is `--self-check`: this script's own e
 held to it through a fake curl with no network at all, so that the distinctions below
 cannot quietly go missing from the one tool that ever re-checks the shipped digests.
 
-Entries carrying a `digest_note` are the documented exception: their publisher ships
-no SHA-256 at all, so there is nothing to compare against and only the size is
-checked. The note is reprinted so a run shows what was and was not verified.
+Entries carrying a `digest_note` are the documented exception: their publisher shipped
+no SHA-256 when the entry was written, so the digest was computed here and the note says
+from what. The checksum files are still looked for -- the usual names, and the names a
+publisher that ships only a weaker digest uses -- and a SHA-256 found there is compared
+like any other. When it agrees, the note is what is wrong: the publisher now publishes
+the digest, the interface is showing a caution the entry no longer deserves, and the run
+says so and fails the entry until the note is dropped. When nothing is found, the note
+is reprinted so a run shows what was and was not verified. It used to return before
+looking, which is how Parrot's `signed-hashes.txt` grew sha256 and sha512 sections for
+7.4 while both Parrot entries went on saying "Parrot publishes only MD5" -- the only tool
+that ever re-checks the shipped digests had been told not to look at those two.
 
 `--recheck-noted` does check them, by redoing the work the note describes: it streams
 the image and confirms the SHA-256 in the catalog is what the bytes hash to, having
@@ -518,14 +526,20 @@ def digests(body: str) -> dict[str, str]:
     return found
 
 
-def checksum_urls(url: str, fetch: Fetcher, recorded: str | None = None) -> list[str]:
+def checksum_urls(
+    url: str, fetch: Fetcher, recorded: str | None = None, weak_too: bool = False
+) -> list[str]:
     """Where the publisher's checksum file for `url` might be.
 
     `recorded` is the entry's own `checksum_url` and comes first when it is set,
     because a publisher that says where its digests live beats any guess. The rest is
     the guess: the sibling names, each a single request, and then --- because Fedora
     names its file after the release rather than using a fixed name --- the directory
-    listing, trying anything that ends in CHECKSUM.
+    listing, trying anything that ends in CHECKSUM. With `weak_too`, the names a
+    publisher that ships only a weaker digest uses are tried as well, because that is
+    where such a publisher puts a SHA-256 when it starts shipping one: Parrot's
+    `signed-hashes.txt` is one file with an md5 section, and now a sha256 and a sha512
+    section, and `digests` reads the sha256 lines out of it.
     """
     out = [recorded] if recorded else []
     parts = urlsplit(url)
@@ -535,6 +549,8 @@ def checksum_urls(url: str, fetch: Fetcher, recorded: str | None = None) -> list
 
     out += [f"{base}{sibling}" for sibling in SIBLINGS]
     out.append(f"{base}{name}.sha256")
+    if weak_too:
+        out += [f"{base}{sibling}" for sibling in WEAK_SIBLINGS]
 
     listing = fetch.text(base)
     if listing:
@@ -623,11 +639,13 @@ def check(entry: dict, fetch: Fetcher) -> Verdict:
             f"records {entry['bytes']} bytes, the server serves {answer.length}"
         )
 
-    if entry.get("digest_note"):
-        return verdict
-
+    # A digest_note is not a reason to stop looking. It says the publisher shipped no
+    # SHA-256 when the entry was written; whether that is still so is exactly what a
+    # re-check is for, and returning here is how the Parrot entries kept a caution for
+    # a release whose signed-hashes.txt had a sha256 section all along.
+    noted = bool(entry.get("digest_note"))
     recorded = entry.get("checksum_url")
-    candidates = checksum_urls(url, fetch, recorded)
+    candidates = checksum_urls(url, fetch, recorded, weak_too=noted)
     read_any = False
     for candidate in candidates:
         body = fetch.text(candidate)
@@ -641,6 +659,12 @@ def check(entry: dict, fetch: Fetcher) -> Verdict:
             verdict.problems.append(
                 f"records {entry['sha256']}, {candidate} publishes {published[name]}"
             )
+        elif noted:
+            verdict.problems.append(
+                f"the publisher now publishes SHA-256 for {name} at {candidate}, and it is "
+                f"the digest this entry records, so the digest_note is stale: drop the "
+                f"note and digest_strength, and record {candidate} as checksum_url"
+            )
         if recorded and candidate != recorded and recorded in fetch.refused:
             # A sibling answered for the image, so the digest is confirmed -- but the
             # URL the entry records is dead, and that is a claim in the catalog that is
@@ -653,6 +677,11 @@ def check(entry: dict, fetch: Fetcher) -> Verdict:
     # the wrong one sends the reader to the wrong file. The 404 case used to fall into
     # the "was read but lists no" sentence below, because `unreachable` held only
     # transport failures and curl's exit 22 counted as having read something.
+    if noted and not recorded and (read_any or not any(c in fetch.unreachable for c in candidates)):
+        # The documented case: the publisher still ships no SHA-256, and the guesses
+        # above were only to see whether that had changed. A recorded checksum_url on
+        # a noted entry is still a claim, and is judged below like any other.
+        return verdict
     if recorded and recorded in fetch.unreachable:
         verdict.unverified.append(
             f"could not reach {recorded} after {ATTEMPTS} attempts, so the digest is not "
@@ -849,11 +878,46 @@ EXAMPLES: list[tuple[str, dict[str, tuple], dict, str | None, str | None]] = [
         f"could not reach the publisher to look for a checksum file beside {EXAMPLE_IMAGE}",
     ),
     (
-        "an entry whose note says its publisher ships no SHA-256",
-        {EXAMPLE_IMAGE: image_of()},
+        "an entry whose note says its publisher ships no SHA-256, and it still does not",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}MD5SUMS": ("body", f"{'c' * 32}  x-1.0.iso\n".encode(), {})},
         example_entry(digest_note="only MD5", digest_strength="weaker"),
         None,
         None,
+    ),
+    (
+        "a note that has gone stale: the publisher now ships the SHA-256 the entry records",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(digest_note="only MD5", digest_strength="weaker"),
+        f"the publisher now publishes SHA-256 for x-1.0.iso at {EXAMPLE_BASE}SHA256SUMS, and it is the digest this entry records, so the digest_note is stale: drop the note",
+        None,
+    ),
+    (
+        "a stale note whose publisher keeps the SHA-256 in the file that used to hold only MD5",
+        {
+            EXAMPLE_IMAGE: image_of(),
+            f"{EXAMPLE_BASE}signed-hashes.txt": (
+                "body",
+                f"md5\n{'c' * 32}  x-1.0.iso\n\nsha256\n{EXAMPLE_SUM}  x-1.0.iso\n\nsha512\n{'d' * 128}  x-1.0.iso\n".encode(),
+                {},
+            ),
+        },
+        example_entry(digest_note="only MD5", digest_strength="weaker"),
+        f"the publisher now publishes SHA-256 for x-1.0.iso at {EXAMPLE_BASE}signed-hashes.txt",
+        None,
+    ),
+    (
+        "a noted entry whose publisher now ships a SHA-256 that disagrees",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS.replace(b"a", b"b"), {})},
+        example_entry(digest_note="only MD5", digest_strength="weaker"),
+        f"records {EXAMPLE_SUM}, {EXAMPLE_BASE}SHA256SUMS publishes {'b' * 64}",
+        None,
+    ),
+    (
+        "a noted entry whose publisher's host answers for the image and for nothing else",
+        {EXAMPLE_IMAGE: image_of(), **{u: ("down", 7) for u in EXAMPLE_SIBLINGS}, **{f"{EXAMPLE_BASE}{w}": ("down", 7) for w in WEAK_SIBLINGS}},
+        example_entry(digest_note="only MD5", digest_strength="weaker"),
+        None,
+        f"could not reach the publisher to look for a checksum file beside {EXAMPLE_IMAGE}",
     ),
 ]
 

@@ -231,12 +231,8 @@ it, so that is `oubliette catalog-sign` and then
 `--unsigned-catalog` to accept the risk explicitly. The default trust list is empty,
 so an unsigned catalog is refused rather than quietly accepted.
 
-Four entries are worth knowing about before you pick them:
+Three entries are worth knowing about before you pick them:
 
-- **Parrot OS** publishes no SHA-256 for its images, only MD5. Those two entries carry
-  a note saying so, shown on the card: the digest was computed from a download whose
-  MD5 matched Parrot's own `signed-hashes.txt`. That is a weaker check than every other
-  entry here and a stronger one than Parrot's own instructions give you.
 - **Kali Linux** is pinned to 2025.3, which is the last release Kali published over
   HTTPS — newer ones are distributed by BitTorrent only, and nothing here downloads
   torrents. It is a live system with `apt`, so it updates itself once booted. If you
@@ -253,9 +249,13 @@ Four entries are worth knowing about before you pick them:
 
 **Checking the catalog yourself.** `python3 scripts/verify-catalog.py` fetches each
 publisher's checksum file and compares every entry against it — digest and size, 72 for
-72 the last time it ran. `--deep` additionally streams the two Parrot images and redoes
-the MD5 check their note describes, and streams any entry that records an OpenPGP
-signature and verifies it. It needs the network, so it is not part of the build.
+72 the last time it ran. An entry whose publisher shipped no SHA-256 when it was written
+carries a `digest_note` saying what its digest was checked against instead, shown on the
+card as a caution; none does today, and the tool looks for a SHA-256 for such an entry
+anyway, so a note the publisher has made stale is reported rather than kept. `--deep`
+additionally streams any entry that records an OpenPGP signature and verifies it, and
+any entry with a note and redoes the check the note describes. It needs the network, so
+it is not part of the build.
 
 **On passphrases.** One per container, and they must all differ. Unlocking tries every
 vault slot and takes the first that opens, so two containers sharing a passphrase
