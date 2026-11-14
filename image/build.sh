@@ -910,10 +910,14 @@ fi
 if [ -x "$ROOT/usr/bin/cog" ]; then
     say "checking the libraries the browser loads by name"
     chroot "$ROOT" ldconfig
+    # Into a file, then grepped: the same pipefail trap as the squashfs check below,
+    # the other way round. `grep -q` exiting at a match left ldconfig with SIGPIPE
+    # whenever the listing outran the pipe, and a present library was then counted
+    # missing.
+    chroot "$ROOT" /sbin/ldconfig -p > "$OUBLIETTE_WORK/ldconfig.list" 2> /dev/null || true
     missing_gl=()
     for lib in libEGL.so.1 libGLESv2.so.2 libgbm.so.1; do
-        chroot "$ROOT" /sbin/ldconfig -p 2> /dev/null | grep -q "	$lib " ||
-            missing_gl+=("$lib")
+        grep -q "	$lib " "$OUBLIETTE_WORK/ldconfig.list" || missing_gl+=("$lib")
     done
     if [ ${#missing_gl[@]} -ne 0 ]; then
         die "the image has no ${missing_gl[*]}, which WPE WebKit loads by name at runtime.
@@ -1021,9 +1025,14 @@ mksquashfs "$ROOT" "$STAGE/live/filesystem.squashfs" \
     -wildcards -e boot/vmlinuz-\* boot/initrd.img-\*
 
 # Measured, not assumed. unsquashfs ships with mksquashfs, so this costs a metadata
-# read and nothing else.
-if unsquashfs -l "$STAGE/live/filesystem.squashfs" 2>/dev/null \
-        | grep -qE 'boot/(vmlinuz|initrd\.img)-'; then
+# read and nothing else. Listed into a file and grepped there, not piped: `grep -q`
+# exits at its first match, unsquashfs then dies of SIGPIPE writing the rest of a
+# listing of hundreds of thousands of names, and under pipefail the pipeline's status
+# is 141 -- so the `if` was false in exactly the case it exists to catch, and the
+# guard could never fire.
+unsquashfs -l "$STAGE/live/filesystem.squashfs" > "$OUBLIETTE_WORK/squashfs.list" 2>/dev/null ||
+    die "unsquashfs could not list $STAGE/live/filesystem.squashfs"
+if grep -qE 'boot/(vmlinuz|initrd\.img)-' "$OUBLIETTE_WORK/squashfs.list"; then
     die "the squashfs still contains the kernel or the initramfs, so the exclusion
 above is not working and the image would carry both twice. Check that -wildcards
 precedes -e."
