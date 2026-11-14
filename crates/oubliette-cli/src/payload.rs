@@ -90,7 +90,10 @@ impl PayloadMount {
         }
         let method = exfat_mount_method().ok_or(PayloadError::NoExfatSupport)?;
 
-        let partition = find_exfat_partition(device)?;
+        // Resolved before the partition paths are composed from it, for the reason
+        // `device::resolve` gives: `/dev/disk/by-id/...` is a link, and a partition path
+        // built by appending to the link's name does not exist.
+        let partition = find_exfat_partition(&crate::device::resolve(device))?;
         let mountpoint = scratch.join("payload");
         std::fs::create_dir_all(&mountpoint).map_err(|source| PayloadError::Io {
             what: format!("creating {}", mountpoint.display()),
@@ -256,6 +259,11 @@ pub fn kernel_supports_exfat() -> bool {
 /// whether the stick was made with a BIOS boot partition: the layout puts the payload
 /// third normally and fourth when `legacy_bios` is set. Reading the actual filesystem
 /// is both simpler and right in either case.
+///
+/// `device` is the disk's own node, as [`crate::device::resolve`] returns it. The
+/// partition paths are composed by appending to it, so a `/dev/disk/by-id/...` link
+/// passed here unresolved would be probed at eight names that exist nowhere and
+/// reported as having no payload.
 pub fn find_exfat_partition(device: &Path) -> Result<PathBuf, PayloadError> {
     let mut sys = Sys::new(Live);
     for number in 1..=8u32 {

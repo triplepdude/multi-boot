@@ -623,16 +623,20 @@ pub fn run<R: Runner>(
     // inserted as well). `size_of` follows the link and succeeds, so the size
     // pre-flight passed: the run wiped the partition table, wrote three partitions and
     // then failed in `wait_for_partition_nodes`, naming a path the user never typed.
-    if let Ok(resolved) = std::fs::canonicalize(&opts.device) {
-        if resolved != opts.device {
-            let note = format!(
-                "{} is {}, which is what will be written",
-                opts.device.display(),
-                resolved.display()
-            );
-            (opts.progress)(&note);
-            opts.device = resolved;
-        }
+    //
+    // Through `device::resolve`, which every other command that composes a partition
+    // path from `--device` also uses: this was the one place that resolved, and the
+    // same link handed to `boot-install`, `unlock`, `status` or `copy-images` failed on
+    // the same invented node.
+    let resolved = crate::device::resolve(&opts.device);
+    if resolved != opts.device {
+        let note = format!(
+            "{} is {}, which is what will be written",
+            opts.device.display(),
+            resolved.display()
+        );
+        (opts.progress)(&note);
+        opts.device = resolved;
     }
 
     recipe.validate()?;

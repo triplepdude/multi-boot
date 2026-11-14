@@ -721,6 +721,11 @@ fn cmd_boot_install(
     let layout = oubliette_layout::plan(&recipe.layout_request())?;
     let manifest = recipe.public_manifest()?;
 
+    // The ESP and payload paths below are composed from this by appending to it, so a
+    // `/dev/disk/by-id/...` link has to be followed first or they name nodes that do
+    // not exist. Provisioning did this and this did not.
+    let device = resolve_device(&device, &mut |s| println!("{s}"));
+
     // The refusal provisioning makes, made here too, and ahead of the dry run as well.
     // `boot-install` writes BOOTX64.EFI, grub.cfg, boot.conf and the unlock archive
     // onto partition 1 of whatever disk it is named, with mtools, straight at the block
@@ -1392,6 +1397,10 @@ fn cmd_unlock(
     passphrase_file: Option<PathBuf>,
     passphrase_stdin: bool,
 ) -> Result<(), CliError> {
+    // Followed to the node it names before the persistence partition's path is
+    // composed from it: see `resolve_device`. On stderr, like the progress lines, so
+    // stdout stays the one line it is meant to be.
+    let device = resolve_device(&device, &mut |s| eprintln!("{s}"));
     let manifest = load_stick_manifest(&device, None)?;
     let layout = oubliette_layout::plan(&manifest_layout_request(&manifest))?;
     let persistence = provision::partition_path(&device, layout.persistence().number);
@@ -1417,6 +1426,23 @@ fn cmd_unlock(
         println!("{}", m.display());
     }
     Ok(())
+}
+
+/// Follow `--device` to the node it names, and say so when that is a different path.
+///
+/// `/dev/disk/by-id/usb-...` is a link to `/dev/sdb`, and every partition path this
+/// binary composes is the disk's path with a number appended -- so composed from the
+/// link it is a name that exists nowhere. Only `provision` resolved the link; the other
+/// commands that compose partition paths went through `provision::partition_path` with
+/// the path as typed. `device::resolve` is the one place that follows it now, and this
+/// adds the line `provision` already prints, because a message that then names
+/// `/dev/sdb3` should have been preceded by what `/dev/sdb` was resolved from.
+fn resolve_device(given: &Path, say: &mut dyn FnMut(&str)) -> PathBuf {
+    let resolved = device::resolve(given);
+    if resolved != given {
+        say(&format!("{} is {}", given.display(), resolved.display()));
+    }
+    resolved
 }
 
 fn manifest_layout_request(m: &PublicManifest) -> oubliette_layout::LayoutRequest {

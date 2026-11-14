@@ -476,6 +476,25 @@ fn check_bounds(path: &Path, offset: u64, len: u64) -> Result<(), DeviceError> {
     Ok(())
 }
 
+/// The device node a path names, with any symbolic links followed.
+///
+/// `/dev/disk/by-id/usb-Vendor_Model-0:0` is the habit a careful person brings to
+/// destructive disk work, and it is a symbolic link to `/dev/sdb`. Everything in this
+/// crate that works out a partition's path does so by appending to the disk's path as a
+/// string -- [`crate::provision::partition_path`] -- so composed from the link it yields
+/// `/dev/disk/by-id/usb-Vendor_Model-0:0p1`, which does not exist. Provisioning resolved
+/// the link at the top of `run`, and nothing else did: `boot-install`, `unlock`, `status`
+/// and `copy-images` all composed from the literal path and failed on a node they had
+/// invented, naming a path the user never typed.
+///
+/// One helper, so the four cannot resolve differently. When the path cannot be resolved
+/// -- most often because nothing exists at it -- it is returned as given, so the error a
+/// caller then produces names what was typed rather than failing here with a second,
+/// less specific message.
+pub fn resolve(given: &Path) -> PathBuf {
+    std::fs::canonicalize(given).unwrap_or_else(|_| given.to_path_buf())
+}
+
 /// The device's logical sector size, which is the unit `sgdisk` speaks in.
 ///
 /// Read from sysfs for a block device. Falls back to 512 for a regular file (an image
@@ -495,8 +514,7 @@ pub fn logical_sector_size(path: &Path) -> u64 {
 /// The resolution and the lookup together, so a test can pin both: the public function
 /// reads the real `/sys`, where a fixture cannot reach.
 fn sector_size_under(roots: &[PathBuf], path: &Path) -> u64 {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    sector_size_in(roots, &resolved)
+    sector_size_in(roots, &resolve(path))
 }
 
 /// The two sysfs trees a block device's queue attributes may live under.
@@ -1249,6 +1267,42 @@ mod tests {
             4096,
             "the link should reach the device's own sysfs entry"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_by_id_link_composes_partition_paths_of_the_device_it_names() {
+        // The same habit, one layer up. `partition_path` appends to the disk's path as
+        // a string, so handed the link it produced `/dev/disk/by-id/usb-...-0:0p1`,
+        // which does not exist; provisioning resolved the link first and the four other
+        // commands that compose partition paths did not. Every one of them must go
+        // through `resolve`, and this pins what `resolve` does.
+        let root =
+            std::env::temp_dir().join(format!("oubliette-resolve-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("by-id")).unwrap();
+        let disk = root.join("sdz");
+        std::fs::write(&disk, b"").unwrap();
+        let link = root.join("by-id/usb-Vendor_Model-0:0");
+        std::os::unix::fs::symlink(&disk, &link).unwrap();
+
+        // The shape of the bug, so the assertion below is seen to be about something.
+        assert_eq!(
+            crate::provision::partition_path(&link, 1),
+            root.join("by-id/usb-Vendor_Model-0:0p1"),
+            "composed from the link itself, the partition path is a name that exists \
+             nowhere -- with a `p` thrown in because the link's name ends in a digit"
+        );
+        assert_eq!(
+            crate::provision::partition_path(&resolve(&link), 1),
+            root.join("sdz1"),
+            "resolved first, the partition path names the device the link points at"
+        );
+
+        // Nothing at the path: given back as typed, so the error that follows names
+        // what the user wrote rather than a resolution failure.
+        let absent = root.join("by-id/usb-Nothing_Here-0:0");
+        assert_eq!(resolve(&absent), absent);
         let _ = std::fs::remove_dir_all(&root);
     }
 
