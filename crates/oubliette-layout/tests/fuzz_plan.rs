@@ -31,7 +31,7 @@
 
 use oubliette_layout::{
     plan, ContainerRequest, LayoutRequest, GPT_BACKUP_RESERVE, GPT_PRIMARY_RESERVE,
-    MIN_CONTAINER_BYTES, MIN_ESP_BYTES, MIN_PAYLOAD_BYTES, SLOT_SIZE,
+    MIN_CONTAINER_BYTES, MIN_ESP_BYTES, MIN_PAYLOAD_BYTES, SECTOR_BYTES, SLOT_SIZE,
 };
 
 /// xorshift64*, so the sequence is fixed and needs no dependency.
@@ -98,7 +98,9 @@ const SIZES: &[u64] = &[
     u64::MAX,
 ];
 
-const ALIGNMENTS: &[u64] = &[0, 1, 2, 512, 4096, 4 << 20, 1 << 30, 1 << 62, 3, 7];
+// 1, 2 and 256 are powers of two below a sector. They are kept here because they used
+// to plan, and `check` now asserts the sector property that shows why they must not.
+const ALIGNMENTS: &[u64] = &[0, 1, 2, 256, 512, 4096, 4 << 20, 1 << 30, 1 << 62, 3, 7];
 
 /// Sizes and shapes a real stick has, for the half of the generator that is meant to
 /// succeed.
@@ -262,6 +264,30 @@ fn check(req: &LayoutRequest, round: usize) {
             "{}",
             why(format!("{} starts unaligned at {}", p.name, p.start))
         );
+        // And on a sector, which the line above does not imply: with an alignment of
+        // 1 it holds for every byte. sgdisk takes sector numbers, so a start or a size
+        // that is not a whole number of sectors is a table nothing can write. This is
+        // the assertion that was missing when alignments of 1, 2 and 256 were accepted:
+        // the suite's ALIGNMENTS list had them in it, and it saw nothing wrong with the
+        // layouts they produced because every check was relative to the alignment.
+        assert_eq!(
+            p.start % SECTOR_BYTES,
+            0,
+            "{}",
+            why(format!(
+                "{} starts at byte {}, not on a sector",
+                p.name, p.start
+            ))
+        );
+        assert_eq!(
+            p.bytes % SECTOR_BYTES,
+            0,
+            "{}",
+            why(format!(
+                "{} is {} bytes, not a whole number of sectors",
+                p.name, p.bytes
+            ))
+        );
     }
 
     // Ascending and non-overlapping. The one that silently corrupts a stick.
@@ -359,6 +385,22 @@ fn check(req: &LayoutRequest, round: usize) {
             0,
             "{}",
             why(format!("container {} is unaligned", asked.name))
+        );
+        // `cryptsetup --header` takes the container's offset in sectors too.
+        assert_eq!(
+            planned.extent.offset % SECTOR_BYTES,
+            0,
+            "{}",
+            why(format!("container {} starts off a sector", asked.name))
+        );
+        assert_eq!(
+            planned.extent.length % SECTOR_BYTES,
+            0,
+            "{}",
+            why(format!(
+                "container {} is not a whole number of sectors",
+                asked.name
+            ))
         );
         assert!(
             layout.container(&asked.name).is_some(),

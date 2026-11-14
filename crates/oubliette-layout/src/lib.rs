@@ -84,6 +84,25 @@ pub mod type_guid {
     pub const LINUX_DATA: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 }
 
+/// The unit a GPT counts in: one logical sector, 512 bytes on every USB stick this
+/// project has met.
+///
+/// It is the floor for [`LayoutRequest::alignment`], and the reason is that every
+/// boundary this planner emits is a multiple of the alignment and of nothing else.
+/// Partition starts and sizes go to `sgdisk` as sector numbers, so a boundary that is
+/// not a whole number of sectors is not a partition table anybody can write. An
+/// alignment below a sector let one through: with `alignment = 1` -- or 2, or 256,
+/// all powers of two and all accepted -- and `esp_bytes = 500000000`, a round decimal
+/// 500 MB, the payload partition was planned to start at byte 501048576, which is
+/// 978610 sectors and a half. Nothing refused it until `oubliette-sys` converted the
+/// offset for `sgdisk`, which is after the planning, the confirmation and the start of
+/// the write. Measured on this tree, before the floor.
+///
+/// A 4Kn device would need 4096 here and the planner cannot know which device it is
+/// planning for; `oubliette-sys` checks the real logical sector size when it writes the
+/// table. This floor refuses what no device could take.
+pub const SECTOR_BYTES: u64 = 512;
+
 /// Default alignment for every partition and container boundary: 4 MiB.
 ///
 /// Flash media erase in large blocks, commonly 2 MiB or 4 MiB, and a misaligned write
@@ -336,8 +355,15 @@ pub enum LayoutError {
     /// The requested ESP is below [`MIN_ESP_BYTES`].
     #[error("ESP of {0} bytes is below the {MIN_ESP_BYTES}-byte minimum for dependable FAT32")]
     EspTooSmall(u64),
-    /// Alignment is zero or not a power of two.
-    #[error("alignment {0} must be a non-zero power of two")]
+    /// Alignment is below one sector or not a power of two.
+    ///
+    /// Zero is covered by the floor. Below [`SECTOR_BYTES`] the planner would emit a
+    /// boundary that is not a whole number of sectors, which `sgdisk` cannot write; see
+    /// the constant for the geometry that got through before the floor existed.
+    #[error(
+        "alignment {0} must be a power of two of at least {SECTOR_BYTES} bytes, one disk \
+         sector, because partition boundaries are written as sector numbers"
+    )]
     BadAlignment(u64),
     /// Zero vault slots were requested.
     #[error("a vault needs at least one slot")]
@@ -420,7 +446,14 @@ fn align_down(value: u64, align: u64) -> u64 {
 /// the payload is what should grow to fill the device.
 pub fn plan(request: &LayoutRequest) -> Result<Layout, LayoutError> {
     let align = request.alignment;
-    if align == 0 || !align.is_power_of_two() {
+    // At least a sector, not merely non-zero. Every boundary below is `align_up` or
+    // `align_down` of something, so the alignment is the only guarantee that a boundary
+    // lands on a sector at all; a power of two of 512 or more is a multiple of 512,
+    // and a power of two below it is not. The sizes in the request need no such check:
+    // each is rounded up to the alignment before it is placed, which is what
+    // `unaligned_container_sizes_are_rounded_up_not_truncated` pins, and a round
+    // decimal size such as 500000000 is a legitimate thing to write in a recipe.
+    if align < SECTOR_BYTES || !align.is_power_of_two() {
         return Err(LayoutError::BadAlignment(align));
     }
     if request.vault_slots == 0 {
@@ -1276,6 +1309,55 @@ mod tests {
             plan(&req).expect_err("should fail"),
             LayoutError::NoVaultSlots
         );
+    }
+
+    #[test]
+    fn an_alignment_smaller_than_a_sector_is_refused_before_a_boundary_is_computed() {
+        // The check was `align == 0 || !align.is_power_of_two()`, so 1, 2 and 256
+        // passed it. Every boundary the planner emits is a multiple of the alignment
+        // and of nothing else, so with `alignment = 1` and an ESP of 500000000 bytes --
+        // a round decimal 500 MB, the sort of number a person writes in a recipe -- the
+        // payload partition was planned to start at byte 501048576, which is 978610.5
+        // sectors. The plan was accepted, printed and confirmed, and the first thing to
+        // refuse it was `oubliette-sys` converting that offset into a sector number for
+        // `sgdisk`, with the write already under way.
+        for align in [1u64, 2, 256] {
+            let mut r = LayoutRequest::new(64 * GIB);
+            r.alignment = align;
+            r.esp_bytes = 500_000_000;
+            assert_eq!(
+                plan(&r).expect_err("an alignment below a sector must be refused"),
+                LayoutError::BadAlignment(align),
+                "alignment {align} is smaller than a sector and must be refused"
+            );
+        }
+
+        // The message has to say what the floor is, or the next reader lowers it again.
+        let msg = LayoutError::BadAlignment(256).to_string();
+        assert!(
+            msg.contains("512") && msg.contains("sector"),
+            "the refusal must name the sector floor: {msg}"
+        );
+
+        // One sector is the floor, not merely below it: 512 plans, and with the same
+        // odd ESP every boundary lands on a sector because the size is rounded up to
+        // the alignment first. The sizes themselves are not the problem and are not
+        // refused; a recipe saying 500 MB gets a 500 MB-and-a-bit ESP, as it always did.
+        let mut r = LayoutRequest::new(64 * GIB).with_container("odd", 2_500_000_000);
+        r.alignment = SECTOR_BYTES;
+        r.esp_bytes = 500_000_000;
+        let layout = plan(&r).expect("one sector is an acceptable alignment");
+        for p in &layout.partitions {
+            assert_eq!(p.start % SECTOR_BYTES, 0, "{} starts off a sector", p.name);
+            assert_eq!(p.bytes % SECTOR_BYTES, 0, "{} ends off a sector", p.name);
+        }
+        assert!(layout.esp().bytes >= 500_000_000);
+
+        // And the defaults every recipe and the installer use are untouched: 4 MiB
+        // alignment, 512 MiB ESP, sizes in whole GiB.
+        let r = LayoutRequest::new(64 * GIB).with_container("real", 16 * GIB);
+        assert_eq!(r.alignment, DEFAULT_ALIGNMENT);
+        plan(&r).expect("the defaults must still plan");
     }
 
     #[test]
