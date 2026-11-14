@@ -55,36 +55,145 @@ const MEDIUM_MOUNTPOINTS: &[&str] = &["/run/live/medium", "/run/initramfs/live"]
 ///
 /// Every ambiguous case answers `false`, which costs a one-stick install and nothing
 /// else.
+///
+/// `mounts` is either of the two tables [`mount_entries`] reads.
 pub fn medium_released(mounts: &str) -> bool {
     let mut saw_tmpfs = false;
-    for line in mounts.lines() {
-        let mut f = line.split_whitespace();
-        let (Some(source), Some(target), Some(fstype)) = (f.next(), f.next(), f.next()) else {
-            continue;
-        };
+    for m in mount_entries(mounts) {
         // Compared exactly, not by prefix. The reason string above uses `starts_with`
         // because it is only choosing a message; here a `/run/live/medium-copy` that
         // happened to be a tmpfs would answer "the stick is free" about a stick that is
-        // still mounted. `/proc/mounts` octal-escapes any space or tab in a path, so a
+        // still mounted. Both tables octal-escape any space or tab in a path, so a
         // crafted mountpoint fails this comparison rather than passing it -- strict,
         // which is the safe direction.
-        if !MEDIUM_MOUNTPOINTS.contains(&target) {
+        if !MEDIUM_MOUNTPOINTS.contains(&m.target) {
             continue;
         }
         // A block device on the medium's mountpoint means the stick is still mounted,
         // whatever else is stacked above it. Checked across every matching line rather
-        // than only the last, so a stack cannot hide one.
-        if source.starts_with("/dev/") {
+        // than only the last, so a stack cannot hide one. Known by its device number
+        // where the table gives one, because that is what the mount *is*, and by the
+        // path otherwise; a source spelled some other way -- `/dev/root` is how the
+        // kernel names a root it mounted itself -- carries a real number all the same.
+        if m.source.starts_with("/dev/") || m.is_block_device() {
             return false;
         }
         // And positive evidence rather than merely the absence of a device: the copy
         // landed on a tmpfs. An NFS or 9p root reaches neither branch, and answers
         // false by falling out of the loop.
-        if fstype == "tmpfs" {
+        if m.fstype == "tmpfs" {
             saw_tmpfs = true;
         }
     }
     saw_tmpfs
+}
+
+/// One line of a mount table, in whichever of the kernel's two formats it came.
+///
+/// `/proc/self/mountinfo` is the one worth reading, because its third field is the
+/// `MAJ:MIN` of the device the filesystem is on, and a device number is what a mount
+/// *is*. The mount source beside it is only the string whoever called `mount(2)`
+/// passed, and that string is not always a name sysfs knows: the kernel records a root
+/// it mounted itself, with no initramfs in between, as `/dev/root`, which is no device
+/// at all; an initramfs that mounted by `/dev/disk/by-uuid/...` or by `/dev/<vg>/<lv>`
+/// leaves that spelling in the table, and the last component of either is nothing
+/// `/sys/block` has heard of. Every one of those traced to no disk, was dropped without
+/// a word, and left the running system's own disk on offer for repartitioning.
+///
+/// `/proc/mounts` has no device number, so it is read for what it has -- the path --
+/// and is what the fixtures in this module are mostly written in. Which format a line
+/// is in is decided per line from its shape, so a table in either reads the same way.
+struct Mount<'a> {
+    /// `MAJ:MIN` of the device the filesystem is on, when the line carries one.
+    dev: Option<&'a str>,
+    /// The mount source: a device path, or a name for a pseudo-filesystem.
+    source: &'a str,
+    /// Where it is mounted.
+    target: &'a str,
+    /// The filesystem type.
+    fstype: &'a str,
+}
+
+impl Mount<'_> {
+    /// Whether the device number names a real block device.
+    ///
+    /// Major 0 is the kernel's pool of anonymous numbers: every tmpfs, proc and sysfs
+    /// has one, and so does every btrfs and ZFS mount, which is why those two are
+    /// still traced by path and by their own member lists.
+    fn is_block_device(&self) -> bool {
+        self.dev
+            .and_then(|d| d.split_once(':'))
+            .is_some_and(|(major, _)| major != "0")
+    }
+}
+
+/// Whether `s` has the `MAJ:MIN` shape: digits, a colon, digits.
+///
+/// The third field of a `/proc/mounts` line is the filesystem type, which never has
+/// that shape, so this is what tells the two formats apart.
+fn is_device_number(s: &str) -> bool {
+    s.split_once(':').is_some_and(|(major, minor)| {
+        !major.is_empty()
+            && !minor.is_empty()
+            && major.bytes().all(|b| b.is_ascii_digit())
+            && minor.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// Every mount a table describes, whichever format each line is in.
+fn mount_entries(table: &str) -> impl Iterator<Item = Mount<'_>> {
+    table.lines().filter_map(parse_mount_line)
+}
+
+/// One line of either table. `None` for a line too short to be a mount.
+fn parse_mount_line(line: &str) -> Option<Mount<'_>> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    // mountinfo(5): "36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw".
+    // Six fixed fields, any number of optional ones, a lone "-" to end them, then the
+    // type, the source and the per-superblock options; ten fields at the least.
+    if f.len() >= 10 && is_device_number(f[2]) {
+        if let Some(sep) = f.iter().skip(6).position(|x| *x == "-").map(|i| i + 6) {
+            if let (Some(fstype), Some(source)) = (f.get(sep + 1), f.get(sep + 2)) {
+                return Some(Mount {
+                    dev: Some(f[2]),
+                    source,
+                    target: f[4],
+                    fstype,
+                });
+            }
+        }
+    }
+    // /proc/mounts: "source target fstype options dump pass".
+    Some(Mount {
+        dev: None,
+        source: f.first()?,
+        target: f.get(1)?,
+        fstype: f.get(2).copied().unwrap_or_default(),
+    })
+}
+
+/// The kernel name of the device a mount is from.
+///
+/// By device number first, because that is the one thing the kernel states rather
+/// than repeats: `/sys/dev/block/MAJ:MIN` is a link to the device's own sysfs node,
+/// whose name is the kernel name, whatever the mount source was spelled as. By the
+/// source's path only where there is no number to go by -- a `/proc/mounts` table, or
+/// an anonymous number, which is what every btrfs mount carries. `None` for a source
+/// that is not a device by either reading: a pseudo-filesystem.
+fn mounted_device(sys: &Path, m: &Mount<'_>) -> Option<String> {
+    if let Some(name) = m.dev.and_then(|n| device_by_number(sys, n)) {
+        return Some(name);
+    }
+    m.source.strip_prefix("/dev/").map(str::to_string)
+}
+
+/// The kernel name behind a `MAJ:MIN`, from `/sys/dev/block`.
+///
+/// `None` for an anonymous number, which has no entry there, and for a fixture that
+/// has not been given one.
+fn device_by_number(sys: &Path, devno: &str) -> Option<String> {
+    let node = std::fs::canonicalize(sys.join("dev/block").join(devno)).ok()?;
+    Some(node.file_name()?.to_string_lossy().into_owned())
 }
 
 /// Why the installer's own medium must not be written.
@@ -112,7 +221,10 @@ const LIVE_MEDIUM_CAUTION: &str = concat!(
 /// disks, which is the check here that matters most.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InUse<'a> {
-    /// Contents of `/proc/mounts`.
+    /// Contents of `/proc/self/mountinfo`, or of `/proc/mounts` where that could not
+    /// be read. Either format is understood, line by line; the first carries the
+    /// device number each mount is on, which is how a mount whose source is spelled
+    /// `/dev/root` or `/dev/disk/by-uuid/...` is still traced to its disk.
     pub mounts: &'a str,
     /// Contents of `/proc/swaps`.
     pub swaps: &'a str,
@@ -406,26 +518,24 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Verdict {
             }
         }
     }
-    for line in in_use.mounts.lines() {
-        let mut f = line.split_whitespace();
-        let (Some(source), Some(target)) = (f.next(), f.next()) else {
+    for m in mount_entries(in_use.mounts) {
+        // A ZFS mount source is a pool or dataset name, not a device, and the number
+        // beside it is anonymous, so nothing below resolves it -- but a pool whose
+        // members cannot be named is still a pool whose disks must not be erased.
+        zfs_imported |= m.fstype == "zfs";
+        // The device, by number where the table gives one and by path otherwise. A
+        // source that resolves neither way is a pseudo-filesystem, and there is
+        // nothing to block for it. What this still cannot reach is a btrfs root the
+        // kernel mounted itself: its source is `/dev/root`, its number is anonymous,
+        // and which filesystem under /sys/fs/btrfs it is cannot be told from here.
+        let Some(member) = mounted_device(sys, &m) else {
             continue;
         };
-        let fstype = f.next().unwrap_or_default();
-        if !source.starts_with("/dev/") {
-            // Not a device, so there is nothing here to resolve -- with one exception
-            // that matters: a ZFS mount source is a pool or dataset name, and a pool
-            // whose members cannot be named is still a pool whose disks must not be
-            // erased.
-            zfs_imported |= fstype == "zfs";
-            continue;
-        }
-        let member = source.trim_start_matches("/dev/");
-        let mut disks = backing_disks(sys, member);
-        if fstype == "btrfs" {
+        let mut disks = backing_disks(sys, &member);
+        if m.fstype == "btrfs" {
             // btrfs reports one device as the mount source however many it spans,
             // which is why `btrfs filesystem show` exists.
-            for sibling in btrfs_siblings(sys, member) {
+            for sibling in btrfs_siblings(sys, &member) {
                 for disk in backing_disks(sys, &sibling) {
                     if !disks.contains(&disk) {
                         disks.push(disk);
@@ -436,6 +546,7 @@ fn disks_in_use(sys: &Path, in_use: InUse<'_>) -> Verdict {
         if disks.is_empty() {
             continue;
         }
+        let target = m.target;
         // The live medium gets the specific message, because that is the one a user
         // needs explained. live-boot mounts it at /run/live/medium; dracut's
         // dmsquash-live at /run/initramfs/live.
@@ -764,7 +875,8 @@ pub fn what_it_costs(sys: &Path, in_use: InUse<'_>, device: &Path) -> Option<Str
 /// have to outlive the borrow, and because getting the order of two same-typed strings
 /// wrong would quietly stop blocking mounted disks -- the check here that matters most.
 pub struct Committed {
-    /// Contents of `/proc/mounts`.
+    /// Contents of `/proc/self/mountinfo`, or of `/proc/mounts` as a fallback. See
+    /// [`InUse::mounts`].
     pub mounts: String,
     /// Contents of `/proc/swaps`.
     pub swaps: String,
@@ -799,10 +911,18 @@ impl Committed {
 /// every disk, and the interface polls the list every three seconds; the medium does
 /// not change under a running installer, so re-reading it would be two hundred reads
 /// an hour to learn nothing. The mount table, which does change, is read every time.
+///
+/// The mount table is `/proc/self/mountinfo`, for its device numbers -- see [`Mount`]
+/// -- and `/proc/mounts` only on a kernel that has no mountinfo, which is none since
+/// 2.6.26 but costs nothing to allow for.
 pub fn committed_here() -> Committed {
     static MEDIA: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     Committed {
-        mounts: std::fs::read_to_string("/proc/mounts").unwrap_or_default(),
+        mounts: std::fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .or_else(|| std::fs::read_to_string("/proc/mounts").ok())
+            .unwrap_or_default(),
         swaps: std::fs::read_to_string("/proc/swaps").unwrap_or_default(),
         media: MEDIA
             .get_or_init(|| {
@@ -1038,6 +1158,17 @@ mod tests {
             std::fs::create_dir_all(&p).unwrap();
             std::fs::write(p.join("partition"), "1\n").unwrap();
             let _ = std::os::unix::fs::symlink(&p, self.root.join("class/block").join(part));
+            self
+        }
+
+        /// Give `dev` -- a disk or a partition already in the tree -- the device
+        /// number `number`, as `/sys/dev/block/MAJ:MIN` records it: a symlink to the
+        /// device's own sysfs node.
+        fn devno(&self, dev: &str, number: &str) -> &Self {
+            let node = std::fs::canonicalize(self.root.join("class/block").join(dev)).unwrap();
+            let links = self.root.join("dev/block");
+            std::fs::create_dir_all(&links).unwrap();
+            std::os::unix::fs::symlink(node, links.join(number)).unwrap();
             self
         }
 
@@ -2303,6 +2434,208 @@ mod tests {
     #[test]
     fn a_missing_sysfs_is_an_empty_list_not_a_crash() {
         assert!(enumerate(Path::new("/nonexistent-sysfs"), InUse::mounted("")).is_empty());
+    }
+
+    #[test]
+    fn a_mount_is_traced_to_its_disk_by_device_number_whatever_its_source_says() {
+        /* `disks_in_use` knew a mount's device only through the string in the source
+         * column, and only when that string was `/dev/<kernel name>` or
+         * `/dev/mapper/<name>`. A root the kernel mounted itself -- no initramfs, a
+         * `root=/dev/sda2` on the command line -- is recorded as `/dev/root`, which
+         * sysfs has never heard of; an initramfs that mounted by
+         * `/dev/disk/by-uuid/...` or by `/dev/<vg>/<lv>` leaves that spelling in the
+         * table, and the last component of either names nothing under /sys/block.
+         * Each traced to no disk, was dropped with `continue` and no log, and the disk
+         * the running system lives on was offered as a target. Reproduced against this
+         * fixture before the change: all three spellings left sda usable.
+         *
+         * mountinfo's third field is the device number, `/sys/dev/block/MAJ:MIN` is a
+         * link to the device's sysfs node, and the node's name is the kernel name --
+         * so the mount is traced by what it is rather than by what it was called. */
+        let f = Fixture::new("by-devno");
+        f.disk("sda", 1 << 21, false, "System")
+            .partition("sda", "sda2")
+            .partition("sda", "sda3")
+            .devno("sda", "8:0")
+            .devno("sda2", "8:2")
+            .devno("sda3", "8:3")
+            .disk("sdb", 1 << 21, true, "Stick")
+            .partition("sdb", "sdb1")
+            .devno("sdb", "8:16")
+            .devno("sdb1", "8:17")
+            .dm("dm-0", "vg-lv", &["sda3"])
+            .devno("dm-0", "253:0");
+        let pseudo = "22 27 0:21 / /proc rw,relatime - proc proc rw\n\
+                      23 27 0:22 / /sys rw,relatime - sysfs sysfs rw\n\
+                      24 27 0:6 / /dev rw,relatime - devtmpfs devtmpfs rw,size=8k\n";
+        for root in [
+            "27 1 8:2 / / rw,relatime - ext4 /dev/root rw,errors=remount-ro\n",
+            "27 1 8:2 / / rw,relatime - ext4 /dev/disk/by-uuid/3f1c-0a9f rw\n",
+            "27 1 253:0 / / rw,relatime shared:1 - ext4 /dev/vg/lv rw\n",
+        ] {
+            let table = format!("{pseudo}{root}");
+            let disks = enumerate(&f.root, InUse::mounted(&table));
+            let sda = disks.iter().find(|d| d.name == "sda").unwrap();
+            assert_eq!(
+                sda.blocked.as_deref(),
+                Some("in use: something is mounted from it at /"),
+                "the running system's disk was offered for a root mounted as {root:?}"
+            );
+            // And the stick is still offered: the number says which disk, not "all".
+            let sdb = disks.iter().find(|d| d.name == "sdb").unwrap();
+            assert!(sdb.usable(), "{:?}", sdb.blocked);
+        }
+
+        // The command line asks the same question and must get the same answer.
+        let table = format!("{pseudo}27 1 8:2 / / rw,relatime - ext4 /dev/root rw\n");
+        assert!(
+            why_not(&f.root, InUse::mounted(&table), Path::new("/dev/sda"))
+                .is_some_and(|w| w.contains("mounted from it at /")),
+            "provision --yes would have written the disk the system runs on"
+        );
+
+        // The number wins over the path when both are there and disagree, because the
+        // number is what the kernel states and the path is what somebody typed.
+        let table = format!("{pseudo}27 1 8:17 / /mnt rw,relatime - vfat /dev/sda2 rw\n");
+        let disks = enumerate(&f.root, InUse::mounted(&table));
+        assert!(!disks.iter().find(|d| d.name == "sdb").unwrap().usable());
+        assert!(disks.iter().find(|d| d.name == "sda").unwrap().usable());
+
+        // The live medium is still recognized by its mountpoint through this format,
+        // and the stick that is mounted there is still blocked with the message a
+        // reader needs.
+        let table = format!("{pseudo}40 27 8:17 / /run/live/medium ro - iso9660 /dev/sdb1 ro\n");
+        let disks = enumerate(&f.root, InUse::mounted(&table));
+        assert_eq!(
+            disks
+                .iter()
+                .find(|d| d.name == "sdb")
+                .unwrap()
+                .blocked
+                .as_deref(),
+            Some(LIVE_MEDIUM_REASON)
+        );
+
+        /* And the real system's reader asks for the table that carries numbers. A
+         * parser that only the fixtures feed mountinfo to is a rule that never runs. */
+        let me = include_str!("disks.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let built = code
+            .split_once("pub fn committed_here()")
+            .map(|(_, rest)| rest)
+            .expect("committed_here is in this file")
+            .split_once("\n}")
+            .map(|(body, _)| body)
+            .expect("it has a body");
+        assert!(
+            built.contains("\"/proc/self/mountinfo\""),
+            "committed_here does not read /proc/self/mountinfo, so on a real machine \
+             no mount carries a device number and /dev/root is dropped again"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_device_number_falls_back_to_the_path() {
+        // btrfs (and ZFS, and every pseudo-filesystem) sits on an anonymous number,
+        // major 0, which has no entry under /sys/dev/block. For btrfs the path still
+        // names a real partition, and the sibling lookup still runs from it; for a
+        // pseudo-filesystem neither says anything, and nothing is blocked.
+        let f = Fixture::new("devno-anon");
+        f.disk("sda", 2048, false, "Half A")
+            .disk("sdb", 2048, false, "Half B")
+            .disk("sdc", 1024, true, "Stick")
+            .partition("sda", "sda1")
+            .partition("sdb", "sdb1")
+            .btrfs("3f1c-uuid", &["sda1", "sdb1"]);
+        let table = "22 27 0:21 / /proc rw,relatime - proc proc rw\n\
+                     27 1 0:31 / / rw,relatime - btrfs /dev/sda1 rw,subvol=/@\n";
+        let disks = enumerate(&f.root, InUse::mounted(table));
+        for name in ["sda", "sdb"] {
+            let d = disks.iter().find(|d| d.name == name).unwrap();
+            assert_eq!(
+                d.blocked.as_deref(),
+                Some("in use: something is mounted from it at /"),
+                "{name}"
+            );
+        }
+        assert!(disks.iter().any(|d| d.name == "sdc" && d.usable()));
+    }
+
+    #[test]
+    fn the_two_table_formats_are_told_apart_line_by_line() {
+        // What decides is the third field: a device number in mountinfo, a filesystem
+        // type in /proc/mounts, and no filesystem type has digits around a colon.
+        let long = parse_mount_line(
+            "36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 shared:2 - ext3 /dev/root rw,errors=continue",
+        )
+        .unwrap();
+        assert_eq!(long.dev, Some("98:0"));
+        assert_eq!(long.target, "/mnt2");
+        assert_eq!(long.fstype, "ext3");
+        assert_eq!(long.source, "/dev/root");
+        assert!(long.is_block_device());
+
+        let short = parse_mount_line("/dev/sdb1 /run/live/medium iso9660 ro 0 0").unwrap();
+        assert_eq!(short.dev, None);
+        assert_eq!(short.source, "/dev/sdb1");
+        assert_eq!(short.target, "/run/live/medium");
+        assert_eq!(short.fstype, "iso9660");
+        assert!(!short.is_block_device());
+
+        let anonymous = parse_mount_line("25 24 0:23 / /dev/shm rw - tmpfs tmpfs rw").unwrap();
+        assert_eq!(anonymous.dev, Some("0:23"));
+        assert!(!anonymous.is_block_device());
+
+        // A line too short to be a mount in either format.
+        assert!(parse_mount_line("tmpfs").is_none());
+        assert!(parse_mount_line("").is_none());
+
+        // The shape test itself.
+        for yes in ["8:0", "253:17", "0:23"] {
+            assert!(is_device_number(yes), "{yes}");
+        }
+        for no in ["ext4", "8:", ":0", "8:a", "", "8-0", "proc"] {
+            assert!(!is_device_number(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_medium_still_mounted_is_not_released_whatever_its_source_is_called() {
+        // The release rule read the same source column, and took "begins with /dev/"
+        // for "is a block device". A node is a block device wherever it was made --
+        // an initramfs that mounted the medium through a node of its own under /run,
+        // or a bind-mounted /dev, leaves a source the old test misses -- and the
+        // number beside it says what it is. The cost of a wrong "released" here is the
+        // running installer erased, so the number is read too.
+        //
+        // The stack is what makes the number decisive: with a tmpfs on the same
+        // mountpoint, "no device here" plus "a tmpfs here" is exactly the shape of a
+        // completed toram, and the stick is still mounted underneath.
+        for table in [
+            "40 27 8:17 / /run/live/medium ro - iso9660 /run/initramfs/sdb1 ro\n\
+             41 27 0:40 / /run/live/medium ro - tmpfs tmpfs ro\n",
+            "41 27 0:40 / /run/live/medium ro - tmpfs tmpfs ro\n\
+             40 27 8:17 / /run/live/medium ro,noatime - iso9660 /run/initramfs/sdb1 ro\n",
+            "40 27 8:17 / /run/live/medium ro - iso9660 /dev/sdb1 ro\n\
+             41 27 0:40 / /run/live/medium ro - tmpfs tmpfs ro\n",
+        ] {
+            assert!(
+                !medium_released(table),
+                "a stick still mounted under a tmpfs read as released: {table:?}"
+            );
+        }
+        // The kernel's own spelling of a root it mounted itself: a device by both
+        // readings.
+        assert!(!medium_released(
+            "40 27 8:17 / /run/live/medium ro - iso9660 /dev/root ro\n"
+        ));
+        // And a completed toram in this format still reads as released.
+        assert!(medium_released(
+            "41 27 0:40 / /run/live/medium ro,size=2G - tmpfs tmpfs ro\n"
+        ));
     }
 
     #[test]
