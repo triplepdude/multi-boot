@@ -407,6 +407,22 @@ fn same_disk(was: &crate::disks::Disk, now: &crate::disks::Disk) -> Result<(), S
 
 /// Start an install, if one is not already running.
 pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
+    // A passphrase with a line break in it could never be typed at the boot prompt,
+    // which reads one line -- and the two cryptsetup calls read it differently too:
+    // luksFormat is given `-` as a key file and takes the whole of stdin, newline
+    // included, while `open` reads stdin as a passphrase and stops at the first
+    // newline. So a passphrase "pa\nss" from the page formatted a container that no
+    // entry at the prompt, and not even the installer's own open, could unlock -- and
+    // provisioning found that out after the wipe and the fill. Refused before anything
+    // else, since it needs no plan to see.
+    for (name, p) in &req.passphrases {
+        if p.contains(['\n', '\r']) {
+            return Err(format!(
+                "the passphrase for the {name} container contains a line break, which the \
+                 boot prompt could never read: it takes one line"
+            ));
+        }
+    }
     if req.confirm_device != req.plan.device || req.plan.device.is_empty() {
         return Err("the confirmation did not match the disk to be erased".to_string());
     }
@@ -1150,6 +1166,38 @@ mod tests {
         assert_eq!(state.events[1]["text"], "downloading fedora.iso");
     }
 
+    /// A passphrase with a line break can never be typed at the boot prompt, and the
+    /// two cryptsetup calls read it differently, so it is refused before anything is
+    /// looked at -- here with a device that does not exist, which is the next refusal.
+    #[test]
+    fn a_passphrase_with_a_line_break_is_refused_before_anything_else() {
+        let app = Arc::new(crate::api::App::new(
+            oubliette_catalog::Catalog::from_toml(crate::BUILTIN_CATALOG)
+                .expect("the built-in catalog parses"),
+            std::env::temp_dir().join("oubliette-linebreak-test"),
+        ));
+        let mut passphrases = std::collections::HashMap::new();
+        passphrases.insert("work".to_string(), Zeroizing::new("pa\nss".to_string()));
+        let req = JobRequest {
+            plan: crate::api::PlanRequest {
+                device: "/dev/sdb".into(),
+                name: "test".into(),
+                selections: Vec::new(),
+                shared_persistence_bytes: 0,
+                include_duress: false,
+                decoy_bytes: 0,
+                vault_slots: 8,
+                device_bytes: 64 * 1024 * 1024 * 1024,
+            },
+            passphrases,
+            confirm_device: "/dev/sdb".into(),
+            overwrite_installer: false,
+        };
+        let why = start(&app, req).expect_err("a line break in a passphrase must be refused");
+        assert!(why.contains("line break"), "{why}");
+        assert!(why.contains("work"), "it should name the container: {why}");
+    }
+
     #[test]
     fn the_install_request_shape_deserializes_from_what_the_page_sends() {
         let body = br#"{
@@ -1181,7 +1229,8 @@ mod tests {
          * make the whole confirmation decorative, and nothing here noticed.
          *
          * Reached without a disk, a catalog hit or device-mapper, because this is the
-         * first statement in `start`: everything expensive is behind it.
+         * first check in `start` after the passphrases' line breaks: everything
+         * expensive is behind it.
          */
         let app = Arc::new(crate::api::App::new(
             oubliette_catalog::Catalog::from_toml(crate::BUILTIN_CATALOG)
