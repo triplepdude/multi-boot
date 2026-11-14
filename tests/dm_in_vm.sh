@@ -304,7 +304,11 @@ case "$suite" in
             echo "DMVM result $suite skip 0 (no $script)"
         else
             mkdir -p "$root/out"
-            OUBLIETTE_QEMU_BOOT_STAGE=provision \
+            # OUBLIETTE_REQUIRE_QEMU is the flag this script's require() reads; without
+            # it a missing tool inside the machine would print "skipping" and exit 0,
+            # and the line below would report the stage ok. The two flags exported above
+            # are the other suites' names for the same thing.
+            OUBLIETTE_REQUIRE_QEMU=1 OUBLIETTE_QEMU_BOOT_STAGE=provision \
                 OUBLIETTE_QEMU_BOOT_ISO="$root/qemu-boot/test.iso" \
                 OUBLIETTE_QEMU_BOOT_STICK="$root/out/qemu-boot-stick.img" "$script"
             rc=$?
