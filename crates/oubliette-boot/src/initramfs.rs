@@ -634,6 +634,41 @@ mod tests {
     }
 
     #[test]
+    fn the_casper_hook_waits_for_the_stick_within_rootdelay() {
+        /* ORDER puts the casper hook first in the premount stage, and casper's mountroot
+         * runs that stage before its own sixty-pass wait for the live medium. So on a
+         * slow USB bus the hook ran before udev had produced
+         * /dev/disk/by-uuid/<payload uuid>, which is where the helper looks for the
+         * stick before it reads a passphrase; the helper failed with "stick not found"
+         * three times and the person was told persistence could not be unlocked while
+         * nothing was wrong with it. The hook now waits for the link before it asks,
+         * bounded by rootdelay= from the command line, initramfs-tools' own convention
+         * for how long to wait for a device. The behaviour is driven in
+         * tests/initramfs_sandbox.sh, which needs root; this pins the two pieces of
+         * text the sandbox exercises, so a tree without root still notices them gone.
+         * Comments stripped first, since the header of the hook explains all of this
+         * and names both. */
+        let code: String = PREMOUNT_HOOK
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains("/dev/disk/by-uuid/$OUBLIETTE_PAYLOAD_UUID"),
+            "the casper hook does not wait for the payload partition the helper finds \
+             the stick by, so on a slow bus it spends its attempts before the stick \
+             has arrived"
+        );
+        assert!(
+            code.contains("rootdelay=*"),
+            "the casper hook's wait is not bounded by rootdelay= from the command line, \
+             which is the convention initramfs-tools' own device wait follows"
+        );
+        // And the dracut hook already waited, in its own way: it returns to the queue
+        // and is sourced again on the next pass. Held by the test above this one.
+    }
+
+    #[test]
     fn the_dracut_module_installs_no_askpass_diversion() {
         /* The module's header said three things were installed, the first of them "the
          * askpass diversion that performs the duress check", and its install() moved

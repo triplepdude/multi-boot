@@ -55,7 +55,7 @@ MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <yes|no> <pw> <s
 # outside binds what each one needs, and the inside refuses to start with one missing
 # -- naming it -- rather than failing at its first use, deep in a check, with the
 # shell's "not found".
-NEEDED="blkid cat chmod cmp cp cryptsetup cut grep mkdir mknod mount mv rm sed sh tr umount wc"
+NEEDED="blkid cat chmod cmp cp cryptsetup cut date grep mkdir mknod mount mv rm sed sh tr umount wc"
 
 # --- building the sandbox ----------------------------------------------------------
 
@@ -403,6 +403,32 @@ reset_stub() {
     : > /tmp/stub-stdin
 }
 
+# Whether the stick is there, as both hooks see it: /dev/disk/by-uuid/<payload uuid>,
+# the link the helper finds the stick by. Both hooks wait for it before asking for
+# anything, so from here on the checks say when it arrives and when it is gone. In the
+# real tier it is the caller's symlink to the loop partition; in the no-stick tier a
+# block node is planted, because the hooks test the type of what the path resolves to
+# and the decision under test is theirs, not the device's. Leaving moves whichever it is
+# aside rather than deleting it, so arriving can put the same thing back.
+PAYLOAD_UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$CONF" | cut -d= -f2)
+[ -n "$PAYLOAD_UUID" ] ||
+    fail "boot.conf names no payload UUID, so the hooks have nothing to wait for"
+BY_UUID="/dev/disk/by-uuid/$PAYLOAD_UUID"
+PLANTED_NODE=no
+stick_arrives() {
+    if [ -e /tmp/by-uuid-link ]; then
+        mv /tmp/by-uuid-link "$BY_UUID"
+    elif ! [ -e "$BY_UUID" ]; then
+        mknod "$BY_UUID" b 7 250 || fail "could not plant a block node at $BY_UUID"
+        PLANTED_NODE=yes
+    fi
+}
+stick_leaves() {
+    if [ -e "$BY_UUID" ]; then
+        mv "$BY_UUID" /tmp/by-uuid-link
+    fi
+}
+
 # Nothing asked for persistence. The hook must not prompt, must not call the helper, and
 # must not fail: one file is the hook for casper and for live-boot, and on a plain live
 # boot it has no business doing anything at all.
@@ -413,6 +439,9 @@ run_hook < /dev/null
 [ "$(prompts)" = "0" ] || fail "the hook prompted on a boot that asked for no persistence"
 [ ! -s /tmp/stub-argv ] || fail "the hook called the helper on a non-persistent boot"
 ok "a boot that asks for no persistence is left alone"
+
+# From here on the stick is there, unless a check says otherwise.
+stick_arrives
 
 # live-boot spells the parameter `persistence`; casper spells it `persistent`. The same
 # file is installed as a hook for both, so both have to be recognized.
@@ -479,6 +508,71 @@ session's persistence, not the session."
 [ "$(sed -n 3p /tmp/stub-stdin)" = "three" ] || fail "the third attempt sent the wrong line"
 ok "a refused passphrase is retried three times, each with the next line typed"
 
+# --- the casper hook waits for the stick -------------------------------------------
+#
+# ORDER puts the hook first in the premount stage, and casper runs that stage before
+# its own sixty-second wait for the live medium, so on a slow USB bus the hook ran
+# before udev had produced the by-uuid link the helper finds the stick through. The
+# helper then failed with "stick not found" before it had read a passphrase, three
+# times, and the person was told persistence could not be unlocked. The hook now waits
+# for the link, bounded by rootdelay= from the command line -- initramfs-tools' own
+# convention, 30 seconds by default -- which the sandbox sets to 2 so the bound can be
+# measured without waiting out the default. /proc/cmdline is the shadow file here, so
+# the hook reads the parameter exactly as it would at boot.
+
+stick_leaves
+echo "BOOT_IMAGE=/casper/vmlinuz boot=casper persistent rootdelay=2 quiet" > /etc/fake-cmdline
+reset_stub 0
+printf 'typed too early\n' > /tmp/typed
+began=$(date +%s)
+run_hook < /tmp/typed
+took=$(($(date +%s) - began))
+[ "$hook_status" = "0" ] ||
+    fail "the casper hook exited $hook_status when the stick never appeared; a premount \
+hook that exits non-zero takes the boot with it"
+[ "$(prompts)" = "0" ] ||
+    fail "the casper hook prompted before the payload partition existed, spending an \
+attempt on a stick that has not arrived"
+[ ! -s /tmp/stub-argv ] ||
+    fail "the casper hook called the helper before the payload partition existed"
+grep -q 'did not appear' /tmp/err ||
+    fail "the casper hook gave up on the stick without saying so:
+$(cat /tmp/err)"
+[ "$took" -ge 2 ] ||
+    fail "the casper hook gave up after ${took}s, but rootdelay=2 asks it to wait 2"
+[ "$took" -le 12 ] ||
+    fail "the casper hook waited ${took}s with rootdelay=2 on the command line; the \
+bound is not being honoured"
+ok "the casper hook waits for the stick, bounded by rootdelay=, and says so when it never comes"
+
+# The stick arrives while the hook is waiting: one prompt, one call, as if it had been
+# there all along. The move happens in the background a second in, from the place
+# stick_leaves put it, which is the same in both tiers.
+reset_stub 0
+printf 'a passphrase\n' > /tmp/typed
+(
+    sleep 1
+    mv /tmp/by-uuid-link "$BY_UUID"
+) &
+began=$(date +%s)
+run_hook < /tmp/typed
+wait
+took=$(($(date +%s) - began))
+[ "$hook_status" = "0" ] || fail "the casper hook exited $hook_status after the stick arrived"
+[ "$(prompts)" = "1" ] ||
+    fail "the stick arrived during the wait and the casper hook drew $(prompts) prompts, expected 1"
+[ "$(wc -l < /tmp/stub-argv | tr -d ' ')" = "1" ] ||
+    fail "the stick arrived during the wait and the casper hook called the helper \
+$(wc -l < /tmp/stub-argv) times, expected 1"
+[ "$(sed -n 1p /tmp/stub-stdin)" = "a passphrase" ] ||
+    fail "the casper hook handed the helper [$(sed -n 1p /tmp/stub-stdin)] after waiting"
+[ "$took" -ge 1 ] ||
+    fail "the casper hook took ${took}s, so it did not wait for the stick to arrive"
+[ -e "$BY_UUID" ] || fail "the background arrival did not put the stick back"
+ok "a stick that arrives during the wait is unlocked with one prompt, as if it had been there"
+
+echo "BOOT_IMAGE=/casper/vmlinuz boot=casper persistent quiet" > /etc/fake-cmdline
+
 # --- the dracut hook, sourced the way dracut's queue sources it --------------------
 #
 # The casper hook above is executed once. dracut's initqueue *sources* every job in its
@@ -505,11 +599,6 @@ if [ -e "$LEGACY_DHOOK" ]; then
     cmp -s "$DHOOK" "$LEGACY_DHOOK" || fail "the two spellings of the dracut hook differ"
 fi
 
-PAYLOAD_UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$CONF" | cut -d= -f2)
-[ -n "$PAYLOAD_UUID" ] ||
-    fail "boot.conf names no payload UUID, so the dracut hook has nothing to wait for"
-BY_UUID="/dev/disk/by-uuid/$PAYLOAD_UUID"
-
 # One pass of dracut's queue over the hook: sourced, never executed, stdin as given.
 # SURVIVED is printed after the dot so that a hook which `exit`s is told apart from one
 # that returns; the status alone cannot, when both are 0.
@@ -526,10 +615,7 @@ $(cat /tmp/err)"
 # No stick yet: the by-uuid link is not there. Nothing may be asked and nothing
 # remembered, because the next pass has to be free to ask when the stick arrives.
 rm -f /run/oubliette/asked
-PLANTED_NODE=no
-if [ -e "$BY_UUID" ]; then
-    mv "$BY_UUID" /tmp/by-uuid-link
-fi
+stick_leaves
 reset_stub 0
 printf 'typed too early\n' > /tmp/typed
 pass_over_dracut_hook < /tmp/typed
@@ -542,14 +628,8 @@ attempt on a stick that has not arrived"
     fail "the dracut hook marked the passphrase as asked for on a pass where it could not ask"
 ok "the dracut hook waits for the stick instead of asking before udev has produced it"
 
-# The stick arrives. Any block node will do here: the hook tests the type of what the
-# link points at, and the decision under test is the hook's, not the device's.
-if [ -e /tmp/by-uuid-link ]; then
-    mv /tmp/by-uuid-link "$BY_UUID"
-else
-    mknod "$BY_UUID" b 7 250 || fail "could not plant a block node at $BY_UUID"
-    PLANTED_NODE=yes
-fi
+# The stick arrives.
+stick_arrives
 reset_stub 0
 printf '%s\n' "$AWKWARD" > /tmp/typed
 pass_over_dracut_hook < /tmp/typed

@@ -10,6 +10,19 @@
 #
 # Must run before casper's own setup_overlay, hence the 05 prefix.
 #
+# # Being first means being early, and the stick may not be there yet
+#
+# ORDER puts this hook first in the premount stage, and casper's mountroot runs that
+# stage before its own wait for the live medium -- the sixty-pass `find_livefs` loop in
+# scripts/casper, one second a pass, which is what gives a slow USB bus time to
+# enumerate. So this hook can run before udev has produced
+# /dev/disk/by-uuid/<payload uuid>, and that link is exactly where the helper looks for
+# the stick, before it has even read the passphrase. Run then, the helper failed with
+# "stick not found", the loop spent all three attempts on a stick that had not arrived,
+# and the person was told persistence could not be unlocked while nothing was wrong.
+# Hence the wait below, bounded by rootdelay= the way initramfs-tools' own device wait
+# is, before anything is asked.
+#
 # # Dropping this file in is NOT enough, and the prefix is not what orders it
 #
 # initramfs-tools does not glob the hook directory at runtime. Its run_scripts(), in
@@ -80,9 +93,6 @@ if [ -b "/dev/mapper/$OUBLIETTE_MAPPER" ]; then
     exit 0
 fi
 
-# As in the dracut hook: the prompt is in prompt.sh because the helper reads stdin and
-# never prompts, and the duress policy is the helper's so that nothing in this
-# readable script behaves differently for a duress passphrase.
 # Tell the person, on the console if there is one and on stderr if there is not.
 #
 # The message has to reach a screen, so stderr alone will not do: under systemd this
@@ -95,6 +105,64 @@ oubliette_notice() {
     (echo "oubliette: $1" > /dev/console) 2> /dev/null || echo "oubliette: $1" >&2
 }
 
+# Wait for the stick before asking for anything. The helper finds it through this very
+# link, and this hook runs before casper's own wait for the medium (see the header), so
+# on a slow bus the link is not there yet and three attempts would be spent on nothing.
+#
+# The bound is rootdelay=, or its alias roottimeout=, from the kernel command line:
+# initramfs-tools' own convention for "how long mountroot waits for root to appear",
+# documented in initramfs-tools(7) with a default of 30 seconds, which is the default
+# here too. Its scripts/local takes the larger of 30 and the value; here the value is
+# the bound itself, so that someone who sets it short gets a short wait rather than a
+# floor they cannot lower. A fractional value is truncated, anything that is not a
+# number is ignored, and the last one on the line wins, as in init.
+#
+# `udevadm settle` first, where there is one: it returns as soon as udev has worked
+# through the events it already holds, which on a machine where the stick is enumerated
+# but not yet processed is the whole of the wait. It cannot see a device the bus has
+# not reported yet, so the poll after it is what covers a slow enumeration. Its own
+# timeout is the same bound, so it cannot stretch the wait past it on its own.
+#
+# A boot.conf with no UUID at all falls through to the helper, whose own message says
+# what is missing. If the link never appears, say so and leave persistence off -- the
+# session boots without it, which is the outcome the three failed attempts produced,
+# minus the three futile prompts and the misleading message about the passphrase.
+if [ -n "${OUBLIETTE_PAYLOAD_UUID:-}" ]; then
+    oubliette_link="/dev/disk/by-uuid/$OUBLIETTE_PAYLOAD_UUID"
+    oubliette_wait=30
+    read -r oubliette_cmdline < /proc/cmdline || oubliette_cmdline=""
+    # The command line is a list of words, so word splitting is the point here.
+    # shellcheck disable=SC2086
+    for oubliette_word in $oubliette_cmdline; do
+        case "$oubliette_word" in
+        rootdelay=* | roottimeout=*)
+            oubliette_value=${oubliette_word#*=}
+            oubliette_value=${oubliette_value%%.*}
+            case "$oubliette_value" in
+            '' | *[!0-9]*) ;;
+            *) oubliette_wait=$oubliette_value ;;
+            esac
+            ;;
+        esac
+    done
+    if ! [ -b "$oubliette_link" ] && command -v udevadm > /dev/null 2>&1; then
+        udevadm settle --timeout="$oubliette_wait" 2> /dev/null || true
+    fi
+    oubliette_waited=0
+    while ! [ -b "$oubliette_link" ] && [ "$oubliette_waited" -lt "$oubliette_wait" ]; do
+        sleep 1
+        oubliette_waited=$((oubliette_waited + 1))
+    done
+    if ! [ -b "$oubliette_link" ]; then
+        oubliette_notice "the stick's payload partition did not appear within \
+${oubliette_wait}s; persistence not unlocked and this session will not be saved"
+        exit 0
+    fi
+fi
+
+# As in the dracut hook: the prompt is in prompt.sh because the helper reads stdin and
+# never prompts, and the duress policy is the helper's so that nothing in this
+# readable script behaves differently for a duress passphrase.
 if [ -r /usr/lib/oubliette/prompt.sh ]; then
     . /usr/lib/oubliette/prompt.sh
     oubliette_unlock_loop /etc/oubliette/boot.conf "$OUBLIETTE_MAPPER" || {

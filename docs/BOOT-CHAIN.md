@@ -320,8 +320,8 @@ persistence entry in the generated menu. Eight files:
 | `/scripts/live-premount/05oubliette` | live-boot's equivalent, the same file |
 | `/conf/conf.d/oubliette` | rewrites initramfs-tools' `ORDER` at runtime, which is the only way the two hooks above ever run |
 
-Four details that were measured rather than assumed, each of which costs a boot if got
-wrong:
+Five details that were measured rather than assumed, each of which costs a boot, or a
+session's persistence, if got wrong:
 
 - **`/usr/lib`, not `/lib`.** `/lib` is a symlink in a Fedora initramfs, and a cpio
   entry for a *directory* at a symlink's path is a conflict.
@@ -333,6 +333,19 @@ wrong:
   baked-in copy would silently drop whichever hooks that release has and ours does not.
   `/conf/conf.d/*` is sourced by `init` before the premount stage, which is where that
   rewrite happens.
+- **Both hooks wait for the stick before they ask.** The helper finds it through
+  `/dev/disk/by-uuid/<payload uuid>`, before it reads a passphrase, and neither hook
+  runs after the distribution's own device wait: the dracut hook is a settled-queue job
+  sourced on every pass, so it returns until the link is there, as `iso-scan` does for
+  the image; the casper hook is first in the premount stage, which casper runs *before*
+  its sixty-second loop for the live medium, so on a slow USB bus it used to run before
+  udev had produced the link, the helper failed with "stick not found" three times, and
+  the person was told persistence could not be unlocked. It now polls for the link,
+  after a `udevadm settle`, bounded by `rootdelay=` (or its alias `roottimeout=`) from
+  the kernel command line -- initramfs-tools' convention for how long to wait for a
+  device, 30 seconds when absent -- and if the link never appears it says so on the
+  console and exits 0 without prompting. `tests/initramfs_sandbox.sh` drives that with
+  `rootdelay=2` and a link that arrives a second in.
 - **The hooks prompt; the helper never does.** `oubliette-unlock` reads the passphrase
   from stdin and nothing else, so it never appears in `argv`, which is world-readable
   through `/proc`. The prompt reads `/dev/console` rather than stdin because a dracut
