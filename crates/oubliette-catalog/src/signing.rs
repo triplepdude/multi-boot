@@ -277,9 +277,19 @@ impl CatalogSigner {
 
     /// Load from a 64-character hex secret key.
     pub fn from_hex(hex_secret: &str) -> Result<Self, SigError> {
-        let bytes = hex::decode(hex_secret.trim()).map_err(|_| SigError::MalformedSecretKey)?;
-        let secret: [u8; 32] = bytes.try_into().map_err(|_| SigError::MalformedSecretKey)?;
-        let secret = Zeroizing::new(secret);
+        // Decoded straight into a zeroizing buffer. The `Vec` from `hex::decode` used
+        // to be consumed by `try_into`, which frees its heap block without clearing it,
+        // so the secret key stayed readable in freed memory until something happened
+        // to reuse that block -- the same bytes `secret_hex()` takes care to wipe.
+        let bytes = Zeroizing::new(
+            hex::decode(hex_secret.trim()).map_err(|_| SigError::MalformedSecretKey)?,
+        );
+        let secret: Zeroizing<[u8; 32]> = Zeroizing::new(
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| SigError::MalformedSecretKey)?,
+        );
         Ok(Self {
             inner: SigningKey::from_bytes(&secret),
         })
