@@ -306,6 +306,14 @@ jobs:
         # said: scripts/screenshots.sh needs root, a browser and a mount namespace, and
         # calls itself a documentation tool that is deliberately outside CI.)
         run: python3 scripts/sbom.py --check
+      - name: the catalog verifier recognizes its own examples
+        # scripts/verify-catalog.py is the only thing that ever re-checks the shipped
+        # digests, and it is kept out of CI because it needs a dozen publishers to be
+        # up. What makes its verdicts worth reading is that it tells a bad digest from a
+        # dead URL from a server that never answered, and that is decidable with no
+        # network at all: this holds the script's own examples to it through a fake
+        # curl. The verifier itself is run by hand, before a release.
+        run: python3 scripts/verify-catalog.py --self-check
       - name: shell functions are defined before they are called
         # bash resolves function names at call time, so a helper defined below its
         # first call site is "command not found" when that line runs -- and invisible

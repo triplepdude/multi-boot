@@ -122,6 +122,10 @@ the drop-ins too: a `<unit>.d/*.conf` for a unit nothing starts changes nothing,
 that gives a service a second `ExecStart=` without first clearing the one it ships with is
 a unit systemd refuses. And `check-ci-parity.py` checks that `scripts/ci.sh` runs
 everything the workflow runs, so the answer is obtainable without a runner.
+`verify-catalog.py` is kept out of CI because it needs the publishers to be up, but its
+`--self-check` runs there, holding the script's own examples to it through a fake curl, so
+the one tool that re-checks the shipped digests cannot quietly lose the distinction between
+a bad digest, a dead URL and a server that never answered.
 
 What none of them do is check prose. A sentence that describes the design wrongly passes
 every one of them, which is why the claims in these documents are worth re-reading

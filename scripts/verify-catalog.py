@@ -22,7 +22,9 @@ Run it when the catalog changes, and before a release:
 
 It is deliberately out of CI. Every run downloads a dozen checksum files from a dozen
 distributions, and a build that fails because a mirror was briefly down teaches people
-to ignore red builds.
+to ignore red builds. What does run in CI is `--self-check`: this script's own examples,
+held to it through a fake curl with no network at all, so that the distinctions below
+cannot quietly go missing from the one tool that ever re-checks the shipped digests.
 
 Entries carrying a `digest_note` are the documented exception: their publisher ships
 no SHA-256 at all, so there is nothing to compare against and only the size is
@@ -36,17 +38,34 @@ is the OpenPGP signature, verified against the key and the fingerprint the entry
 records. It downloads gigabytes and writes none of them to disk, so it is opt-in
 rather than part of a normal run — but it means the exception is something anyone can
 audit rather than something they have to take on trust.
+
+What a run says, and what it does not. Three things can stop an entry being confirmed,
+and they are kept apart because each sends the reader somewhere different. A
+disagreement -- a digest or a size the publisher's own answer contradicts, an image URL
+that answers 404, a recorded checksum_url that is dead or that no longer lists the
+image -- is a FAIL against the entry, with what to do about it. A server that never
+answered, or that answered with its own failure (a 5xx, a 429), is nobody's fault here:
+the entry is printed as `net` with the reason, counted as unverified rather than as
+agreeing, and the run exits 2 when that was the only thing wrong -- so a reset on one
+publisher's host is neither read as a fault in the catalog nor counted as a pass. It
+used to be both at once: every failure to learn a size, from a reset to a 404 to a
+genuine missing Content-Length, printed as "the server would not say how big X is",
+which blamed the publisher for a network blip and described a removed image as coyness.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
 import time
 import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
+from subprocess import CompletedProcess
+from typing import Callable
 from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parent.parent
@@ -73,20 +92,40 @@ BSD_LINE = re.compile(r"^SHA256 \((?P<name>.+?)\) = (?P<hash>[0-9a-fA-F]{64})\s*
 GNU_LINE = re.compile(r"^(?P<hash>[0-9a-fA-F]{64})\s+\*?(?P<name>.+?)\s*$")
 
 
-# curl exit codes that mean the request never got an answer, as opposed to getting
-# one that said no. 22 is --fail on a 4xx or 5xx, which is an answer.
-TRANSPORT_FAILURES = {
-    6,   # could not resolve host
-    7,   # could not connect
-    18,  # transfer closed with outstanding data
-    28,  # timed out
-    35,  # TLS connect error, which is what a reset during the handshake looks like
-    52,  # empty reply
-    55,  # failure sending data
-    56,  # failure receiving data
-}
+# The options every request shares. HTTPS only, following redirects only to HTTPS, and
+# --fail, which turns a 4xx or 5xx into exit 22 instead of an error page that looks like
+# a checksum file.
+CURL = [
+    "curl",
+    "--proto",
+    "=https",
+    "--proto-redir",
+    "=https",
+    "--location",
+    "--fail",
+    "--silent",
+    "--show-error",
+    "--max-time",
+    TIMEOUT,
+]
 
 ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What a HEAD request came back with, told apart the way `check` needs.
+
+    `reached` says whether the server answered at all: an HTTP error is an answer and a
+    reset is not. `code` is the HTTP status when it did. `length` is Content-Length on
+    a success, or None when the server sent none -- the one case the sentence "the
+    server would not say how big it is" was ever right about. It used to be said for a
+    reset, a timeout and a 404 as well, because `size` returned None for all of them.
+    """
+
+    reached: bool
+    code: int | None = None
+    length: int | None = None
 
 
 class Fetcher:
@@ -98,88 +137,121 @@ class Fetcher:
     file lists caine14.0.iso" --- which blames the catalog for a network blip and is
     exactly the kind of false accusation that teaches people to ignore the tool. A
     request that *is* answered, with a 404, is not retried: that is an answer.
+
+    Three outcomes are kept apart, for `check` to word differently. A body or a
+    Content-Length is the answer wanted. An HTTP error is recorded in `refused` with
+    its status, because a 404 on an image means the file is gone and a 404 on a
+    checksum_url means the recorded URL is dead, and those are different remedies. No
+    answer at all is recorded in `unreachable`, and is the only outcome that is nobody's
+    fault here. "No answer" is a non-zero exit from curl with no HTTP status to show
+    for it: a failed lookup (exit 6), a refused connection (7), a timeout (28), a reset
+    during the handshake (35), an empty reply (52), a failure mid-body (56) -- and also
+    a proxy that could not connect onward, which curl reports as exit 22 with a status
+    of 000, measured here through one. The status is read from `--write-out`, not from
+    the wording of curl's messages, so a translation or a new curl does not change what
+    this decides. Before this, `size` recorded nothing and told its caller nothing but
+    None, and `text` recorded only a fixed table of exit codes.
+
+    `run` and `sleep` are parameters so that the self-check can stand a fake curl in for
+    the real one and not wait between retries.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        run: Callable[..., CompletedProcess] = subprocess.run,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.run = run
+        self.sleep = sleep
         self.cache: dict[str, str | None] = {}
-        # URLs that could not be reached at all, as opposed to answering 404.
+        # URLs that could not be reached at all, as opposed to answering.
         self.unreachable: set[str] = set()
+        # URLs that answered with an HTTP error, and which.
+        self.refused: dict[str, int] = {}
 
-    def _curl(self, args: list[str]) -> subprocess.CompletedProcess:
-        last = None
+    def _request(
+        self, args: list[str], url: str, status_in: Callable[[CompletedProcess], int]
+    ) -> tuple[CompletedProcess, int]:
+        """Run curl, retrying while it gets no answer. The result and the HTTP status,
+        which is 0 when there was none."""
+        done: CompletedProcess | None = None
+        code = 0
         for attempt in range(ATTEMPTS):
-            last = subprocess.run(args, capture_output=True)
-            if last.returncode == 0 or last.returncode not in TRANSPORT_FAILURES:
-                return last
+            done = self.run([*CURL, *args, url], capture_output=True)
+            code = status_in(done)
+            if done.returncode == 0 or code:
+                break
             if attempt + 1 < ATTEMPTS:
-                time.sleep(1 + attempt)
-        assert last is not None
-        return last
+                self.sleep(1 + attempt)
+        assert done is not None
+        return done, code
 
     def text(self, url: str) -> str | None:
-        """The body at `url`, or None if it is not there."""
+        """The body at `url`, or None if it is not there -- `refused` and `unreachable`
+        say which."""
         if url in self.cache:
             return self.cache[url]
-        done = self._curl(
-            [
-                "curl",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--location",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                TIMEOUT,
-                url,
-            ]
+        # The status goes to stderr after whatever --show-error wrote, so stdout is the
+        # body and nothing else.
+        done, code = self._request(
+            ["--write-out", "%{stderr}%{http_code}\n"], url, lambda d: last_status(d.stderr)
         )
-        body = done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
-        if body is None and done.returncode in TRANSPORT_FAILURES:
-            self.unreachable.add(url)
+        body: str | None
+        if done.returncode == 0:
+            body = done.stdout.decode("utf-8", "replace")
+        else:
+            body = None
+            if code:
+                self.refused[url] = code
+            else:
+                self.unreachable.add(url)
         self.cache[url] = body
         return body
 
-    def size(self, url: str) -> int | None:
-        """`Content-Length` after redirects, or None if the server did not say."""
-        done = self._curl(
-            [
-                "curl",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--location",
-                "--head",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                TIMEOUT,
-                "--write-out",
-                "%{size_download}\n%{header_json}",
-                "--output",
-                "/dev/null",
-                url,
-            ]
+    def size(self, url: str) -> Answer:
+        """What a HEAD request says about `url`, after redirects."""
+        done, code = self._request(
+            ["--head", "--write-out", "%{http_code}\n%{header_json}", "--output", "/dev/null"],
+            url,
+            lambda d: first_status(d.stdout),
         )
+        if done.returncode != 0 and not code:
+            self.unreachable.add(url)
+            return Answer(reached=False)
         if done.returncode != 0:
-            return None
-        import json
-
+            self.refused[url] = code
+            return Answer(reached=True, code=code)
         try:
-            headers = json.loads(done.stdout.decode().split("\n", 1)[1])
+            headers = json.loads(done.stdout.decode("utf-8", "replace").split("\n", 1)[1])
         except (ValueError, IndexError):
-            return None
+            return Answer(reached=True, code=code)
         for key, value in headers.items():
             if key.lower() == "content-length":
                 try:
-                    return int(value[-1] if isinstance(value, list) else value)
-                except (ValueError, TypeError):
-                    return None
-        return None
+                    return Answer(
+                        reached=True,
+                        code=code,
+                        length=int(value[-1] if isinstance(value, list) else value),
+                    )
+                except (ValueError, TypeError, IndexError):
+                    return Answer(reached=True, code=code)
+        return Answer(reached=True, code=code)
+
+
+def last_status(stderr: bytes) -> int:
+    """The HTTP status `--write-out '%{stderr}%{http_code}'` left as the last line of
+    stderr, or 0 when there was none -- curl writes 000 then, and so does a request
+    that never got that far."""
+    lines = [line.strip() for line in stderr.decode("utf-8", "replace").splitlines()]
+    lines = [line for line in lines if line]
+    return int(lines[-1]) if lines and lines[-1].isdigit() else 0
+
+
+def first_status(stdout: bytes) -> int:
+    """The HTTP status `--write-out '%{http_code}'` put on the first line of stdout,
+    ahead of the headers, or 0 when there was none."""
+    first = stdout.decode("utf-8", "replace").split("\n", 1)[0].strip()
+    return int(first) if first.isdigit() else 0
 
 
 def weak_digests(body: str) -> dict[str, str]:
@@ -401,8 +473,6 @@ def json_digests(body: str) -> dict[str, str]:
     Walks the whole document rather than a fixed path, because the shape is the
     publisher's to change and the pairing of a digest with a name is what matters.
     """
-    import json
-
     try:
         doc = json.loads(body)
     except ValueError:
@@ -473,42 +543,123 @@ def checksum_urls(url: str, fetch: Fetcher, recorded: str | None = None) -> list
     return out
 
 
-def check(entry: dict, fetch: Fetcher) -> list[str]:
-    """Everything wrong with one entry, as sentences. Empty means it checks out."""
-    problems: list[str] = []
+@dataclass
+class Verdict:
+    """What one entry's check came to.
+
+    `problems` are claims against the entry or its publisher, each with what to do about
+    it. `unverified` are checks the network did not let this run make, reported as such
+    and never as a failure of the entry. Two lists rather than one because a single list
+    printed a reset on www.caine-live.net as FAIL beside a transcription mistake, in the
+    same words, and a reader has to be able to tell a bad digest from a bad afternoon.
+    """
+
+    problems: list[str] = field(default_factory=list)
+    unverified: list[str] = field(default_factory=list)
+
+    def add(self, sentence: str, blame: bool) -> None:
+        """File `sentence` under the entry when `blame`, under the network when not."""
+        (self.problems if blame else self.unverified).append(sentence)
+
+
+def refusal(url: str, code: int, role: str) -> tuple[str, bool]:
+    """A sentence about an HTTP error from `url`, and whether it is the entry's problem.
+
+    `role` is "the image" or "the checksum_url", and the status decides the remedy. A
+    404 or 410 on the image means the publisher moved on and the entry has to be
+    re-pinned. On a checksum_url it means the recorded URL is dead, and the URL, not the
+    entry, is what to fix -- the image may be exactly where it was, and is reported on
+    its own. A 401 or 403 is a server refusing this client, which a person has to look
+    at before changing anything. A 5xx or a 429 is the server's own trouble, so it is
+    unverified rather than a failure.
+    """
+    if code in (404, 410) and role == "the image":
+        return (
+            f"{url} answers HTTP {code}: the image is gone from where this entry says it "
+            f"is, so the publisher has most likely moved on to a newer release; re-pin "
+            f"this entry"
+        ), True
+    if code in (404, 410):
+        return (
+            f"{url} answers HTTP {code}: the recorded checksum_url is dead, so find where "
+            f"the publisher keeps its checksums now and fix the checksum_url; the image "
+            f"itself is a separate question and is reported on its own"
+        ), True
+    if code in (401, 403):
+        return (
+            f"{url} answers HTTP {code}: the server refuses to serve {role} to this "
+            f"client; look at it in a browser before changing the entry, since a mirror "
+            f"that wants a referrer is the publisher's business and a moved file is this "
+            f"entry's"
+        ), True
+    if code == 429 or code >= 500:
+        return (
+            f"{url} answers HTTP {code}, which is the server's own trouble rather than "
+            f"the entry's; try again later"
+        ), False
+    return f"{url} answers HTTP {code} for {role}; look at it before changing the entry", True
+
+
+def check(entry: dict, fetch: Fetcher) -> Verdict:
+    """Everything wrong with one entry, and everything this run could not check."""
+    verdict = Verdict()
     url = entry["url"]
     name = urlsplit(url).path.rsplit("/", 1)[1]
 
-    actual = fetch.size(url)
-    if actual is None:
-        problems.append(f"the server would not say how big {name} is")
-    elif actual != entry["bytes"]:
-        problems.append(
-            f"records {entry['bytes']} bytes, the server serves {actual}"
+    answer = fetch.size(url)
+    if not answer.reached:
+        verdict.unverified.append(
+            f"could not reach {url} after {ATTEMPTS} attempts, so its size is not checked"
+        )
+    elif answer.code is not None and answer.code >= 400:
+        verdict.add(*refusal(url, answer.code, "the image"))
+    elif answer.length is None:
+        verdict.problems.append(
+            f"the server would not say how big {name} is: it answered without a "
+            f"Content-Length"
+        )
+    elif answer.length != entry["bytes"]:
+        verdict.problems.append(
+            f"records {entry['bytes']} bytes, the server serves {answer.length}"
         )
 
     if entry.get("digest_note"):
-        return problems
+        return verdict
 
-    for candidate in checksum_urls(url, fetch, entry.get("checksum_url")):
+    recorded = entry.get("checksum_url")
+    candidates = checksum_urls(url, fetch, recorded)
+    read_any = False
+    for candidate in candidates:
         body = fetch.text(candidate)
         if body is None:
             continue
+        read_any = True
         published = digests(body)
         if name not in published:
             continue
         if published[name] != entry["sha256"].lower():
-            problems.append(
+            verdict.problems.append(
                 f"records {entry['sha256']}, {candidate} publishes {published[name]}"
             )
-        return problems
+        if recorded and candidate != recorded and recorded in fetch.refused:
+            # A sibling answered for the image, so the digest is confirmed -- but the
+            # URL the entry records is dead, and that is a claim in the catalog that is
+            # wrong today whatever the sibling says.
+            verdict.add(*refusal(recorded, fetch.refused[recorded], "the checksum_url"))
+        return verdict
 
-    recorded = entry.get("checksum_url")
+    # Distinguished on purpose: one is a claim about the network, one about the
+    # recorded URL, one about the publisher and one about the catalog, and reporting
+    # the wrong one sends the reader to the wrong file. The 404 case used to fall into
+    # the "was read but lists no" sentence below, because `unreachable` held only
+    # transport failures and curl's exit 22 counted as having read something.
     if recorded and recorded in fetch.unreachable:
-        # Distinguished from the cases below on purpose: one is a claim about the
-        # catalog, one about the network and one about the publisher, and reporting the
-        # wrong one sends the reader to the wrong file.
-        problems.append(f"could not reach {recorded} after {ATTEMPTS} attempts")
+        verdict.unverified.append(
+            f"could not reach {recorded} after {ATTEMPTS} attempts, so the digest is not "
+            f"checked"
+        )
+    elif recorded and recorded in fetch.refused:
+        verdict.add(*refusal(recorded, fetch.refused[recorded], "the checksum_url"))
     elif recorded:
         # Read, parsed, and it simply does not mention this image. Which is what
         # happens to every publisher who keeps one "latest" file and moves it on. The
@@ -518,17 +669,243 @@ def check(entry: dict, fetch: Fetcher) -> list[str]:
         # is how that was found rather than what is happening.) The old message
         # told the reader to record a `checksum_url` that was already recorded two lines
         # above it in the same file -- a remedy for a problem they did not have.
-        problems.append(
+        verdict.problems.append(
             f"{recorded} was read but lists no {name}; the publisher has most likely "
             f"moved on to a newer release, so either re-pin this entry or record a "
             f"checksum_url for the version it names"
         )
+    elif not read_any and any(c in fetch.unreachable for c in candidates):
+        verdict.unverified.append(
+            f"could not reach the publisher to look for a checksum file beside {url} "
+            f"({ATTEMPTS} attempts each), so the digest is not checked"
+        )
     else:
-        problems.append(
+        verdict.problems.append(
             f"no publisher checksum file lists {name}; if the publisher keeps it "
             f"somewhere other than beside {url}, record it as this entry's checksum_url"
         )
-    return problems
+    return verdict
+
+
+class FakeCurl:
+    """A stand-in for curl, for the self-check: answers from a table, in curl's shape.
+
+    Keyed by URL. An entry is `("body", bytes, {header: value})` for a 200, `("http",
+    code)` for a server that answered no, or `("down", exit)` for one that never
+    answered; a URL not in the table is a 404. What it puts on stdout and stderr is what
+    curl 8.5 puts there for the exact `--write-out` strings the Fetcher passes, measured
+    against download.parrot.sh for a 200, a 404 and a connection the proxy could not
+    make -- so the parsing of those strings is what the self-check exercises, not a
+    convenient abstraction of it. `calls` counts the requests per URL, so the self-check
+    can see that no answer is retried and an answer is not.
+    """
+
+    def __init__(self, table: dict[str, tuple]) -> None:
+        self.table = table
+        self.calls: dict[str, int] = {}
+
+    def __call__(self, args: list[str], capture_output: bool = True) -> CompletedProcess:
+        url = args[-1]
+        head = "--head" in args
+        self.calls[url] = self.calls.get(url, 0) + 1
+        kind, *rest = self.table.get(url, ("http", 404))
+        if kind == "body":
+            body, headers = rest
+            if head:
+                listed = json.dumps({k: [v] for k, v in headers.items()}).encode()
+                return CompletedProcess(args, 0, b"200\n" + listed, b"")
+            return CompletedProcess(args, 0, body, b"200\n")
+        if kind == "http":
+            code = rest[0]
+            err = f"curl: (22) The requested URL returned error: {code}\n".encode()
+            if head:
+                return CompletedProcess(args, 22, f"{code}\n{{}}".encode(), err)
+            return CompletedProcess(args, 22, b"", err + f"{code}\n".encode())
+        exit_code = rest[0]
+        err = f"curl: ({exit_code}) Recv failure: Connection reset by peer\n".encode()
+        if head:
+            return CompletedProcess(args, exit_code, b"000\n{}", err)
+        return CompletedProcess(args, exit_code, b"", err + b"000\n")
+
+
+# The examples `self_check` holds this file to: each a situation, the table a fake curl
+# answers from, the entry, and the phrase a run has to say about it -- under `problems`
+# when it is the entry's fault and under `unverified` when it is the network's. A list
+# with no phrase expected has to come back empty.
+EXAMPLE_BASE = "https://pub.example/iso/"
+EXAMPLE_IMAGE = f"{EXAMPLE_BASE}x-1.0.iso"
+EXAMPLE_SUM = "a" * 64
+EXAMPLE_SUMS = f"{EXAMPLE_SUM}  x-1.0.iso\n".encode()
+EXAMPLE_SIBLINGS = [f"{EXAMPLE_BASE}{s}" for s in SIBLINGS] + [f"{EXAMPLE_BASE}x-1.0.iso.sha256", EXAMPLE_BASE]
+
+
+def example_entry(**over: object) -> dict:
+    entry: dict = {"id": "x", "url": EXAMPLE_IMAGE, "bytes": 5, "sha256": EXAMPLE_SUM}
+    entry.update(over)
+    return entry
+
+
+def image_of(length: str | None = "5") -> tuple:
+    return ("body", b"", {} if length is None else {"content-length": length})
+
+
+EXAMPLES: list[tuple[str, dict[str, tuple], dict, str | None, str | None]] = [
+    (
+        "an entry that agrees with its publisher",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(),
+        None,
+        None,
+    ),
+    (
+        "a size the server contradicts",
+        {EXAMPLE_IMAGE: image_of("6"), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(),
+        "records 5 bytes, the server serves 6",
+        None,
+    ),
+    (
+        "a digest the publisher contradicts",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS.replace(b"a", b"b"), {})},
+        example_entry(),
+        f"records {EXAMPLE_SUM}, {EXAMPLE_BASE}SHA256SUMS publishes {'b' * 64}",
+        None,
+    ),
+    (
+        "a server that never answers for the image",
+        {EXAMPLE_IMAGE: ("down", 35), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(),
+        None,
+        f"could not reach {EXAMPLE_IMAGE} after {ATTEMPTS} attempts, so its size is not checked",
+    ),
+    (
+        "an image that is gone",
+        {EXAMPLE_IMAGE: ("http", 404), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(),
+        f"{EXAMPLE_IMAGE} answers HTTP 404: the image is gone from where this entry says it is",
+        None,
+    ),
+    (
+        "a server that refuses to serve the image",
+        {EXAMPLE_IMAGE: ("http", 403), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(),
+        f"{EXAMPLE_IMAGE} answers HTTP 403: the server refuses to serve the image to this client",
+        None,
+    ),
+    (
+        "a server failing on its own side",
+        {EXAMPLE_IMAGE: ("http", 503), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(),
+        None,
+        f"{EXAMPLE_IMAGE} answers HTTP 503, which is the server's own trouble",
+    ),
+    (
+        "a 200 without a Content-Length",
+        {EXAMPLE_IMAGE: image_of(None), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(),
+        "the server would not say how big x-1.0.iso is: it answered without a Content-Length",
+        None,
+    ),
+    (
+        "a recorded checksum_url that is dead",
+        {EXAMPLE_IMAGE: image_of()},
+        example_entry(checksum_url=f"{EXAMPLE_BASE}sums.txt"),
+        f"{EXAMPLE_BASE}sums.txt answers HTTP 404: the recorded checksum_url is dead, so find where",
+        None,
+    ),
+    (
+        "a recorded checksum_url that could not be reached",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}sums.txt": ("down", 56)},
+        example_entry(checksum_url=f"{EXAMPLE_BASE}sums.txt"),
+        None,
+        f"could not reach {EXAMPLE_BASE}sums.txt after {ATTEMPTS} attempts, so the digest is not checked",
+    ),
+    (
+        "a recorded checksum_url that was read and lists another image",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}sums.txt": ("body", f"{'b' * 64}  x-2.0.iso\n".encode(), {})},
+        example_entry(checksum_url=f"{EXAMPLE_BASE}sums.txt"),
+        f"{EXAMPLE_BASE}sums.txt was read but lists no x-1.0.iso; the publisher has most likely moved on",
+        None,
+    ),
+    (
+        "a dead checksum_url beside a sibling that agrees",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS, {})},
+        example_entry(checksum_url=f"{EXAMPLE_BASE}sums.txt"),
+        f"{EXAMPLE_BASE}sums.txt answers HTTP 404: the recorded checksum_url is dead",
+        None,
+    ),
+    (
+        "no checksum file anywhere beside the image",
+        {EXAMPLE_IMAGE: image_of()},
+        example_entry(),
+        "no publisher checksum file lists x-1.0.iso; if the publisher keeps it somewhere other than beside",
+        None,
+    ),
+    (
+        "a publisher whose host answers for the image and for nothing else",
+        {EXAMPLE_IMAGE: image_of(), **{u: ("down", 7) for u in EXAMPLE_SIBLINGS}},
+        example_entry(),
+        None,
+        f"could not reach the publisher to look for a checksum file beside {EXAMPLE_IMAGE}",
+    ),
+    (
+        "an entry whose note says its publisher ships no SHA-256",
+        {EXAMPLE_IMAGE: image_of()},
+        example_entry(digest_note="only MD5", digest_strength="weaker"),
+        None,
+        None,
+    ),
+]
+
+
+def self_check() -> list[str]:
+    """The examples above, through the same decision the catalog is held to, and the
+    Fetcher's own classification of what curl came back with."""
+    broken: list[str] = []
+
+    def says(items: list[str], phrase: str | None, what: str, which: str) -> None:
+        if phrase is None and items:
+            broken.append(f"self-check: {what} was reported under {which}: {items}")
+        elif phrase is not None and not any(phrase in item for item in items):
+            broken.append(f"self-check: {what} was not reported under {which} (expected {phrase!r}, got {items})")
+
+    for what, table, entry, problem, unverified in EXAMPLES:
+        fetch = Fetcher(run=FakeCurl(table), sleep=lambda _s: None)
+        verdict = check(entry, fetch)
+        says(verdict.problems, problem, what, "problems")
+        says(verdict.unverified, unverified, what, "unverified")
+
+    # What the Fetcher makes of curl's exits, and how often it asks.
+    curl = FakeCurl({
+        "https://pub.example/down.iso": ("down", 35),
+        "https://pub.example/gone.iso": ("http", 404),
+        "https://pub.example/mute.iso": image_of(None),
+        "https://pub.example/sized.iso": image_of("5"),
+        "https://pub.example/body.txt": ("body", b"text", {}),
+        "https://pub.example/down.txt": ("down", 35),
+    })
+    fetch = Fetcher(run=curl, sleep=lambda _s: None)
+    down = fetch.size("https://pub.example/down.iso")
+    if down.reached or "https://pub.example/down.iso" not in fetch.unreachable:
+        broken.append(f"self-check: a reset was not recorded as unreachable: {down}")
+    if curl.calls["https://pub.example/down.iso"] != ATTEMPTS:
+        broken.append(f"self-check: a reset was asked {curl.calls['https://pub.example/down.iso']} times, not {ATTEMPTS}")
+    gone = fetch.size("https://pub.example/gone.iso")
+    if gone != Answer(reached=True, code=404) or fetch.refused.get("https://pub.example/gone.iso") != 404:
+        broken.append(f"self-check: a 404 was not recorded as an answer of 404: {gone}")
+    if curl.calls["https://pub.example/gone.iso"] != 1:
+        broken.append("self-check: an answered request was retried")
+    if fetch.size("https://pub.example/mute.iso") != Answer(reached=True, code=200):
+        broken.append("self-check: a 200 without Content-Length was not reported as reached with no length")
+    if fetch.size("https://pub.example/sized.iso") != Answer(reached=True, code=200, length=5):
+        broken.append("self-check: a Content-Length of 5 was not read as 5")
+    if fetch.text("https://pub.example/body.txt") != "text":
+        broken.append("self-check: a body was not read")
+    if fetch.text("https://pub.example/gone.txt") is not None or fetch.refused.get("https://pub.example/gone.txt") != 404:
+        broken.append("self-check: a 404 on a text fetch was not recorded as refused with 404")
+    if fetch.text("https://pub.example/down.txt") is not None or "https://pub.example/down.txt" not in fetch.unreachable:
+        broken.append("self-check: a reset on a text fetch was not recorded as unreachable")
+    return broken
 
 
 def main() -> int:
@@ -548,7 +925,24 @@ def main() -> int:
         "one, the publisher's weaker digest for the other. Downloads gigabytes; "
         "stores none of them.",
     )
+    ap.add_argument(
+        "--self-check",
+        action="store_true",
+        help="judge this script's own examples through a fake curl and stop; touches "
+        "neither the network nor the catalog. This is what CI runs.",
+    )
     args = ap.parse_args()
+
+    broken = self_check()
+    if broken:
+        print("verify-catalog.py no longer recognizes its own examples:", file=sys.stderr)
+        for line in broken:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+    if args.self_check:
+        print(f"self-check: {len(EXAMPLES)} situations judged as they should be, through a fake curl")
+        print("a bad digest, a dead URL and a server that never answered are told apart")
+        return 0
 
     catalog = tomllib.loads(CATALOG.read_text(encoding="utf-8"))
     entries = catalog.get("os", [])
@@ -561,8 +955,9 @@ def main() -> int:
     fetch = Fetcher()
     bad = 0
     noted = 0
+    unreached = 0
     for entry in entries:
-        problems = check(entry, fetch)
+        verdict = check(entry, fetch)
         # Not gated on `check` having found nothing, which is how the one check that
         # could settle the question became unreachable in exactly the state where it was
         # needed. A digest lookup that comes up empty -- the publisher moved their
@@ -579,14 +974,23 @@ def main() -> int:
             # it reads the image the entry pins rather than a file that describes it.
             # Anything the lookup reported and this does not is reported by this run as
             # a note rather than a failure, so nothing is silently dropped.
-            for earlier in problems:
+            for earlier in verdict.problems:
                 print(f"     {entry['id']}: the digest lookup said: {earlier}")
-            problems = recheck_noted(entry, fetch)
-        if problems:
+            for earlier in verdict.unverified:
+                print(f"     {entry['id']}: the digest lookup could not: {earlier}")
+            verdict = Verdict(problems=recheck_noted(entry, fetch))
+        if verdict.problems:
             bad += 1
             print(f"FAIL {entry['id']}")
-            for problem in problems:
+            for problem in verdict.problems:
                 print(f"       {problem}")
+            for item in verdict.unverified:
+                print(f"       (not checked this run: {item})")
+        elif verdict.unverified:
+            unreached += 1
+            print(f"net  {entry['id']}")
+            for item in verdict.unverified:
+                print(f"       {item}")
         elif deep:
             print(f"ok   {entry['id']}  (streamed; the digest comes back the same)")
         elif entry.get("digest_note"):
@@ -597,18 +1001,27 @@ def main() -> int:
         else:
             print(f"ok   {entry['id']}")
 
-    checked = len(entries) - bad
-    print(
-        f"\n{checked} of {len(entries)} entries agree with their publisher"
-        f" ({noted} verified by size only)"
+    agreed = len(entries) - bad - unreached
+    summary = (
+        f"\n{agreed} of {len(entries)} entries agree with their publisher"
+        f" ({noted} verified by size only"
     )
+    if unreached:
+        summary += f", {unreached} not reachable this run"
+    print(summary + ")")
     if bad:
         print(
             "\nA disagreement is either a transcription mistake in catalog.toml or a "
             "new\npoint release upstream. Look before changing either.",
             file=sys.stderr,
         )
-    return 1 if bad else 0
+    if unreached:
+        print(
+            "\nAn entry its publisher did not answer for is unverified, not wrong. Run "
+            "this again\nbefore concluding anything about it.",
+            file=sys.stderr,
+        )
+    return 1 if bad else (2 if unreached else 0)
 
 
 if __name__ == "__main__":
