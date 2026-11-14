@@ -984,9 +984,43 @@ function follow() {
     }
   };
 
-  // On a reconnect the server replays from the beginning, so the log is cleared
-  // first to avoid showing everything twice.
-  stream.onopen = () => { $("#log").textContent = ""; };
+  /* Whether the connection to the installer is down, as far as this page can tell.
+     EventSource retries by itself after an error, forever and silently, and this
+     stream had no error handler at all: a server that died or was restarted left the
+     page saying "Installing" over a bar that never moved, with nothing to say that
+     nobody was listening. On the kiosk image that is the only screen there is. The
+     phase display is deliberately left alone -- the page knows that it cannot see the
+     install, not what became of it -- and the subtitle says so, then says the normal
+     thing again once the stream is back. */
+  let lost = false;
+  stream.onerror = () => {
+    lost = true;
+    const sub = $("#install-sub");
+    sub.hidden = false;
+    if (stream.readyState === EventSource.CLOSED) {
+      /* The browser retries after a dropped connection but gives up for good on some
+         answers -- a non-200, a wrong content type -- and then nothing here will ever
+         reconnect on its own. */
+      sub.textContent = "The connection to the installer was lost and the browser has \
+stopped retrying. Reload the page to reconnect, and leave the stick plugged in meanwhile.";
+    } else {
+      sub.textContent = "The connection to the installer was lost. This page keeps \
+trying to reconnect; leave the stick plugged in, since if the installer is still running \
+so is the install.";
+    }
+  };
+
+  /* On a reconnect the server replays from the beginning, so the log is cleared first
+     to avoid showing everything twice. The subtitle is put back only if it was this
+     stream that changed it: the first open of a fresh install finds the shipped text
+     and leaves it. */
+  stream.onopen = () => {
+    $("#log").textContent = "";
+    if (lost) {
+      lost = false;
+      $("#install-sub").textContent = INSTALL_SUB_DEFAULT;
+    }
+  };
 }
 
 /* ----------------------------------------------------------------- networking */

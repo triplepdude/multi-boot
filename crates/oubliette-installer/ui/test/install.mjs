@@ -488,6 +488,51 @@ test("a progress event with no stamp shows the bytes and promises no time", asyn
     assert.ok(!/left/.test(note), `an estimate was made from a sample with no stamp: ${note}`);
 });
 
+test("a lost connection to the installer is said in the subtitle, and unsaid when it is back", async () => {
+    /* The bug. EventSource retries on its own after an error, forever and silently, and
+     * the stream had no error handler: a server that died or was restarted left the
+     * page saying "Installing" over a bar that never moved. On the kiosk image that is
+     * the only screen, so there was nothing to tell the operator that nobody was
+     * listening any more. */
+    const page = await startInstall();
+    await stream(page, [PROVISIONING, FILL[0]]);
+    const before = page.shown("#install-sub");
+    assert.match(before, /Leave the stick plugged in/);
+
+    assert.ok(
+        await page.failStream(),
+        "the page set no error handler on the stream, so a dead installer is never noticed",
+    );
+    const lost = page.shown("#install-sub");
+    assert.match(lost, /connection to the installer was lost/i, `the subtitle did not say so: ${lost}`);
+    assert.match(lost, /reconnect/i, `the subtitle did not say what happens next: ${lost}`);
+    // The page knows it cannot see the install, not what became of it.
+    assert.equal(page.shown("#install-title"), "Installing", "the title claimed to know the install's fate");
+    assert.deepEqual(
+        page.phases().filter((p) => p.state === "current").map((p) => p.label),
+        ["Encrypting"],
+        "the phase display was touched by a connection failure",
+    );
+    assert.equal(page.shown("#install-error"), null, "a connection failure was shown as an install error");
+
+    assert.ok(await page.reopenStream());
+    assert.equal(
+        page.shown("#install-sub"),
+        before,
+        "the subtitle kept saying the connection was lost after it came back",
+    );
+});
+
+test("a connection the browser has given up on asks for a reload", async () => {
+    // EventSource stops retrying for good on some answers -- a non-200, a wrong content
+    // type -- and nothing in the page would ever reconnect on its own after that.
+    const page = await startInstall();
+    assert.ok(await page.failStream({ closed: true }));
+    const sub = page.shown("#install-sub");
+    assert.match(sub, /lost/i);
+    assert.match(sub, /reload/i, `a connection nothing will retry must ask for a reload: ${sub}`);
+});
+
 test("delivering an event to a page with no stream open reports that it did not", async () => {
     /* `page.send` is how every test of the install panel's running state drives the
      * handler, and a stub that reported success with nothing listening would let such a

@@ -110,16 +110,25 @@ export async function open(reply) {
         // everything the install panel shows while running arrives through it, so a
         // stub that only recorded the URL left the whole progress-and-error handler
         // untested. `page.send()` below is what drives it.
+        // `readyState` and the three constants are what the page's error handler
+        // reads to tell a dropped connection the browser will retry from one it has
+        // given up on; `failStream` below sets them the way a browser would.
         EventSource: class {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 2;
             constructor(url) {
                 streams.push(url);
                 this.onmessage = null;
                 this.onopen = null;
+                this.onerror = null;
+                this.readyState = 0;
                 opened.push(this);
             }
             addEventListener() {}
             close() {
                 this.closed = true;
+                this.readyState = 2;
             }
         },
         async fetch(path, opts) {
@@ -170,7 +179,24 @@ export async function open(reply) {
         async reopenStream() {
             const stream = opened[opened.length - 1];
             if (!stream || typeof stream.onopen !== "function") return false;
+            stream.readyState = 1;
             stream.onopen({});
+            await settle();
+            return true;
+        },
+        /** The progress stream failed, as `onerror` sees it.
+         *
+         * With `closed` false the browser is still retrying (`readyState` CONNECTING);
+         * with it true the browser has given up (`readyState` CLOSED), which it does for
+         * a fatal answer rather than a dropped connection. Returns false when the page
+         * has no stream open or set no error handler, so a test cannot pass on a
+         * handler that was never written.
+         */
+        async failStream({ closed = false } = {}) {
+            const stream = opened[opened.length - 1];
+            if (!stream || typeof stream.onerror !== "function") return false;
+            stream.readyState = closed ? 2 : 0;
+            stream.onerror({});
             await settle();
             return true;
         },
