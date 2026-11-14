@@ -406,6 +406,12 @@ run_check 'build the static initramfs helper' "${NO_CARGO:-$NO_MUSL}" \
     cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
 run_check 'build the loop-device suite' "$NO_CARGO" \
     cargo test -p oubliette-cli --test end_to_end --no-run
+# The initramfs archive suite reads its archive through this example. The suite builds
+# it itself when it runs here, but on the host --with-dm-vm exists for, the suite is
+# skipped for want of device-mapper and the machine has no cargo, so the harness found
+# the binary missing and the one check that was supposed to recover the suite failed.
+run_check 'build the archive dumper' "$NO_CARGO" \
+    cargo build -p oubliette-boot --example dump_archive
 run_check 'end to end on a loop device' "${NO_CARGO:-$NO_DM}" \
     as_root cargo test -p oubliette-cli --test end_to_end -- --test-threads=1
 run_check 'the duress chain, through the static helper' "$NO_DM" as_root ./tests/duress_e2e.sh
@@ -427,12 +433,15 @@ if [ "$WITH_IMAGE" = "0" ]; then
 else
     IMAGE_GATE="${NO_MMDEBSTRAP:-$NO_ROOT}"
     covers 'build the image'
+    failed_before_image=$FAILED
     run_check 'build the image' "$IMAGE_GATE" build_the_image
     # Both of these read what the build produced, so a build that did not run or did
     # not pass leaves them with nothing to read. The workflow gets this for free --
     # a failed step ends the job -- and here it has to be said out loud, or they report
-    # on an image from some previous run, or on no image at all.
-    if [ "$MODE" = "run" ] && [ -z "$IMAGE_GATE" ] && [ "$FAILED" -eq 0 ]; then
+    # on an image from some previous run, or on no image at all. Judged by whether the
+    # build check itself went red, not by the total: a formatting nit an hour earlier
+    # used to skip the boot test of an image that had just been built and passed.
+    if [ "$MODE" = "run" ] && [ -z "$IMAGE_GATE" ] && [ "$FAILED" -eq "$failed_before_image" ]; then
         IMAGE_BUILT=yes
     fi
     [ "$MODE" = "run" ] || IMAGE_BUILT=yes
