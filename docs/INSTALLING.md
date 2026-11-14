@@ -371,6 +371,13 @@ lines as there are containers and refuses duplicates.
 # A directory copies every .iso in it. --recipe also verifies each image against the
 # SHA-256 the recipe recorded, and writes the public manifest onto the stick.
 sudo $O copy-images --device /dev/sdX --recipe mine.toml ~/Downloads/isos/
+
+# After adding an image to the recipe, rebuild the boot chain so the menu lists it.
+# This overwrites the first partition's bootloader, so it refuses a disk whose ESP
+# does not carry /EFI/oubliette/boot.conf -- the file provisioning writes -- and names
+# the disk, the partition and the file. --yes overrides that, for an ESP you wiped on
+# purpose; --dry-run shows what would be written and asks nothing of the disk.
+sudo $O boot-install --recipe mine.toml --device /dev/sdX
 ```
 
 This is the one command here that mounts the payload partition — `status` mounts it

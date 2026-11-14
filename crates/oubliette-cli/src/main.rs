@@ -213,6 +213,15 @@ enum Command {
         /// Print what would happen and exit.
         #[arg(long)]
         dry_run: bool,
+        /// Write even if the target does not look like a provisioned stick.
+        ///
+        /// Without it, boot-install requires /EFI/oubliette/boot.conf on the target's
+        /// first partition -- the file provisioning writes there -- and refuses
+        /// otherwise, because it overwrites that partition's bootloader without asking
+        /// and a mistyped /dev/sdX is somebody else's ESP. With it, an ESP that was
+        /// wiped on purpose gets its boot chain back.
+        #[arg(long)]
+        yes: bool,
         /// Statically linked oubliette-unlock, for the initramfs archive.
         ///
         /// The persistence entries append this archive to the distribution's own
@@ -394,8 +403,9 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             recipe,
             device,
             dry_run,
+            yes,
             unlock_helper,
-        } => cmd_boot_install(&recipe, device, dry_run, unlock_helper),
+        } => cmd_boot_install(&recipe, device, dry_run, yes, unlock_helper),
     }
 }
 
@@ -694,6 +704,7 @@ fn cmd_boot_install(
     recipe_path: &PathBuf,
     device: PathBuf,
     dry_run: bool,
+    yes: bool,
     unlock_helper: Option<PathBuf>,
 ) -> Result<(), CliError> {
     // No placeholder salt here, which is what this did:
@@ -766,6 +777,21 @@ fn cmd_boot_install(
         }
     } else {
         let mut sys = Sys::new(Live);
+        // Before anything is read off the device, let alone written onto it. The
+        // in-use refusal above keeps this off the disk the system runs from; this keeps
+        // it off every other disk that is not a stick provisioning made, which a
+        // mistyped /dev/sdX names as readily. `provision` asks for --yes before it
+        // writes; this wrote the first partition's bootloader with no question asked.
+        // Not on the dry run, which is for seeing the plan and touches nothing.
+        let marker = boot::esp_marker(&mut sys, &esp)?;
+        boot::confirm_target(&marker, yes, &device, &esp)?;
+        if let boot::EspMarker::Absent(said) = &marker {
+            println!(
+                "{} does not carry {} ({said}); writing the boot chain anyway, as --yes asked",
+                esp.display(),
+                boot::BOOT_CONF_PATH
+            );
+        }
         let uuid = sys.fs_uuid(&payload)?;
         println!("payload filesystem UUID is {uuid}");
         boot::install(
@@ -2011,8 +2037,14 @@ mod tests {
 
         // And the next command in the sequence accepts it, which is the whole point.
         let helper = dir.join("fake-unlock");
-        cmd_boot_install(&recipe_path, PathBuf::from("/dev/sdx"), true, Some(helper))
-            .expect("boot-install must accept the recipe provision just wrote");
+        cmd_boot_install(
+            &recipe_path,
+            PathBuf::from("/dev/sdx"),
+            true,
+            false,
+            Some(helper),
+        )
+        .expect("boot-install must accept the recipe provision just wrote");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2062,7 +2094,7 @@ mod tests {
         let path = dir.join("r.toml");
         std::fs::write(&path, recipe.to_toml().unwrap()).unwrap();
 
-        let err = cmd_boot_install(&path, PathBuf::from(&mounted), true, None)
+        let err = cmd_boot_install(&path, PathBuf::from(&mounted), true, false, None)
             .expect_err("the disk the system runs from must be refused");
         assert!(
             matches!(
@@ -2070,6 +2102,77 @@ mod tests {
                 CliError::Provision(provision::ProvisionError::DiskInUse { .. })
             ),
             "{mounted}: {err:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A disk whose first partition carries no boot.conf is refused without --yes, and
+    /// written with it. Live, against /dev/sdx, which does not exist: the probe is a
+    /// read with mtype, the control with --yes gets as far as blkid and no further, and
+    /// nothing in either path writes.
+    #[test]
+    fn boot_install_refuses_a_disk_that_was_not_provisioned_unless_yes() {
+        // `boot-install` writes BOOTX64.EFI, grub.cfg, boot.conf and the unlock archive
+        // onto partition 1 of whatever disk it is named, with mtools, straight at the
+        // block device, and asked nothing. The in-use refusal keeps it off the disk the
+        // system runs from and off nothing else: a laptop's second drive, a camera
+        // card, somebody else's stick. `provision` asks for --yes; so does this now,
+        // unless the ESP carries the file provisioning writes.
+        let probe = std::process::Command::new("mtype")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if probe.is_err() {
+            eprintln!("mtype is not installed; the decision itself is tested in boot.rs");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "oubliette-bootinstall-marker-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut recipe = oubliette_manifest::Recipe::new("t", 64 * 1024 * 1024 * 1024);
+        recipe.containers = vec![oubliette_manifest::ContainerSpec {
+            name: "real".into(),
+            bytes: 8 * 1024 * 1024 * 1024,
+            slot: 0,
+            role: oubliette_manifest::RoleSpec::Normal,
+            opens: None,
+        }];
+        recipe.vault_salt = Some("ab".repeat(32));
+        let path = dir.join("r.toml");
+        std::fs::write(&path, recipe.to_toml().unwrap()).unwrap();
+
+        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), false, false, None)
+            .expect_err("a disk with no boot.conf on its ESP must be refused");
+        assert!(
+            matches!(
+                err,
+                CliError::BootInstall(boot::BootInstallError::NotAnOublietteStick { .. })
+            ),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        for needed in ["/dev/sdx", "/dev/sdx1", boot::BOOT_CONF_PATH, "--yes"] {
+            assert!(
+                msg.contains(needed),
+                "the refusal does not name {needed}: {msg}"
+            );
+        }
+
+        // The control: with --yes the refusal is not made, and the run gets past the
+        // probe to the next thing it needs from the device -- the payload's UUID, which
+        // blkid cannot read off a disk that is not there. Whatever that error is, it is
+        // not the marker's, which is what proves the refusal above was about the marker.
+        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), false, true, None)
+            .expect_err("/dev/sdx does not exist, so this cannot get far");
+        assert!(
+            !matches!(
+                err,
+                CliError::BootInstall(boot::BootInstallError::NotAnOublietteStick { .. })
+            ),
+            "--yes must override the marker: {err:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2098,7 +2201,7 @@ mod tests {
         // No salt: refused, and the message says where to get one.
         let path = dir.join("no-salt.toml");
         std::fs::write(&path, recipe.to_toml().unwrap()).unwrap();
-        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), true, None)
+        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), true, false, None)
             .expect_err("a recipe with no vault salt must be refused");
         assert!(
             matches!(
@@ -2118,7 +2221,7 @@ mod tests {
         let ok_path = dir.join("with-salt.toml");
         std::fs::write(&ok_path, recipe.to_toml().unwrap()).unwrap();
         if let Err(CliError::Manifest(oubliette_manifest::ManifestError::MissingVaultSalt)) =
-            cmd_boot_install(&ok_path, PathBuf::from("/dev/sdx"), true, None)
+            cmd_boot_install(&ok_path, PathBuf::from("/dev/sdx"), true, false, None)
         {
             panic!("a recipe that has a salt must not be refused for lacking one");
         }

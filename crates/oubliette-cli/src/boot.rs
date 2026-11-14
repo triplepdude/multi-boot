@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use oubliette_boot::{MenuOptions, PayloadLocation};
 use oubliette_manifest::PublicManifest;
-use oubliette_sys::{Runner, Sys};
+use oubliette_sys::{FatRead, Runner, Sys};
 
 /// Where the EFI binary is placed on the ESP.
 pub const EFI_FALLBACK_PATH: &str = "/EFI/BOOT/BOOTX64.EFI";
@@ -68,6 +68,85 @@ pub enum BootInstallError {
     /// The archive could not be built from the helper and the configuration.
     #[error("building the initramfs archive: {0}")]
     Archive(String),
+    /// The target's ESP does not carry the file provisioning writes, and `--yes` was
+    /// not given. See [`confirm_target`].
+    #[error(
+        "refusing to write the boot chain to {device} without --yes: partition {esp} does \
+         not carry {marker}, which provisioning writes onto every stick it makes, so this \
+         does not look like an oubliette stick -- mtools said: {said}. Pass --yes to write \
+         it anyway, or --dry-run to see what would be written."
+    )]
+    NotAnOublietteStick {
+        /// The disk as named on the command line, resolved.
+        device: String,
+        /// Its first partition, which is where the boot chain goes.
+        esp: String,
+        /// The file that was looked for.
+        marker: String,
+        /// What mtools said when asked for it.
+        said: String,
+    },
+}
+
+/// What a would-be target's ESP said about having been provisioned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EspMarker {
+    /// [`BOOT_CONF_PATH`] is there: provisioning wrote this ESP.
+    Present,
+    /// It is not, and this is what mtools said when asked for it.
+    Absent(String),
+}
+
+/// Look on `esp_device` for the file provisioning leaves on every stick it makes.
+///
+/// `boot-install` writes BOOTX64.EFI, grub.cfg, boot.conf and the unlock archive onto
+/// partition 1 of whatever disk it is named, with `mcopy -o`, straight at the block
+/// device. The disk the running system uses is refused by
+/// [`crate::provision::refuse_a_disk_in_use`]; that leaves every other disk with a FAT
+/// first partition -- a second machine's drive in a dock, a camera's card, a stick that
+/// is not this project's -- whose bootloader a mistyped /dev/sdX replaced without a
+/// word. `provision` asks for `--yes` before it writes anything. This writes less, and
+/// it writes.
+///
+/// The marker is [`BOOT_CONF_PATH`]. Provisioning writes it through [`install`]; it
+/// carries a payload UUID and a vault salt nothing else puts on an ESP; and it is read
+/// with the same mtools that write it, so asking needs no mount and no FAT driver. The
+/// ESP is located the way the install locates it, by partition number from the recipe's
+/// layout, so what is probed is what would be written.
+pub fn esp_marker<R: Runner>(
+    sys: &mut Sys<R>,
+    esp_device: &Path,
+) -> Result<EspMarker, BootInstallError> {
+    Ok(match sys.fat_read(esp_device, BOOT_CONF_PATH)? {
+        FatRead::Found(_) => EspMarker::Present,
+        FatRead::Missing(said) => EspMarker::Absent(said),
+    })
+}
+
+/// Whether the boot chain may be written onto `device`, given what its ESP carries.
+///
+/// The decision on its own, with the probe's answer and the flag as its inputs, so the
+/// four combinations are a unit test rather than something found out on a disk. An ESP
+/// carrying the marker needs no flag. One without it is refused, naming the device, the
+/// partition, the file looked for and what mtools said, unless `yes` -- which is for the
+/// one legitimate case, an ESP that was wiped or re-formatted and is being given its
+/// boot chain back.
+pub fn confirm_target(
+    marker: &EspMarker,
+    yes: bool,
+    device: &Path,
+    esp: &Path,
+) -> Result<(), BootInstallError> {
+    match marker {
+        EspMarker::Present => Ok(()),
+        EspMarker::Absent(_) if yes => Ok(()),
+        EspMarker::Absent(said) => Err(BootInstallError::NotAnOublietteStick {
+            device: device.display().to_string(),
+            esp: esp.display().to_string(),
+            marker: BOOT_CONF_PATH.to_string(),
+            said: said.clone(),
+        }),
+    }
 }
 
 /// Where the statically linked helper is looked for when no path is given.
@@ -626,6 +705,89 @@ mod tests {
         drop(helper);
         std::fs::remove_dir_all(scratch.dir()).ok();
         cfg
+    }
+
+    #[test]
+    fn an_esp_without_boot_conf_is_refused_unless_yes() {
+        // `boot-install` overwrote partition 1 of whatever disk it was named, with no
+        // confirmation and no check that the disk was a stick this tool had made. The
+        // decision is a function of two inputs, so all four answers are pinned here.
+        let device = Path::new("/dev/sdx");
+        let esp = Path::new("/dev/sdx1");
+        confirm_target(&EspMarker::Present, false, device, esp)
+            .expect("a provisioned stick needs no --yes");
+        confirm_target(&EspMarker::Present, true, device, esp)
+            .expect("and --yes on one is harmless");
+        confirm_target(&EspMarker::Absent("not found".into()), true, device, esp)
+            .expect("--yes is the override for an ESP that was wiped on purpose");
+
+        let said = "mtype: File \"::/EFI/oubliette/boot.conf\" not found";
+        let err = confirm_target(&EspMarker::Absent(said.into()), false, device, esp)
+            .expect_err("an ESP without boot.conf must be refused without --yes");
+        assert!(
+            matches!(err, BootInstallError::NotAnOublietteStick { .. }),
+            "{err:?}"
+        );
+        // The message has to let the reader check the three things that decide it:
+        // which disk, which partition, which file -- and offer the override.
+        let msg = err.to_string();
+        for needed in ["/dev/sdx", "/dev/sdx1", BOOT_CONF_PATH, "--yes", said] {
+            assert!(
+                msg.contains(needed),
+                "the refusal does not name {needed}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_marker_is_read_off_the_esp_with_mtools_and_no_mount() {
+        // The probe asks for the file provisioning writes, at the path provisioning
+        // writes it to, with the tool that wrote it. A dry run cannot see the medium, so
+        // it answers Present rather than refusing over what it did not look at -- and
+        // `cmd_boot_install` does not probe on a dry run at all.
+        let mut sys = Sys::new(DryRun::default());
+        let marker = esp_marker(&mut sys, Path::new("/dev/sdx1")).expect("dry run");
+        assert_eq!(marker, EspMarker::Present);
+        let lines = sys.into_runner().lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!("mtype -i /dev/sdx1 ::{BOOT_CONF_PATH}")),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].starts_with("mount"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn the_marker_probe_tells_a_missing_file_from_a_present_one() {
+        // What mtools said comes through, because "not found", "non DOS media" and
+        // "Can't open /dev/sdx1" are three different situations for the reader.
+        struct Says(Option<i32>, &'static str, &'static str);
+        impl oubliette_sys::Runner for Says {
+            fn run(
+                &mut self,
+                _inv: oubliette_sys::Invocation,
+            ) -> Result<oubliette_sys::Output, oubliette_sys::SysError> {
+                Ok(oubliette_sys::Output {
+                    code: self.0,
+                    stdout: self.1.into(),
+                    stderr: self.2.into(),
+                })
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+        let mut present = Sys::new(Says(Some(0), "OUBLIETTE_PAYLOAD_UUID=1A2B-3C4D\n", ""));
+        assert_eq!(
+            esp_marker(&mut present, Path::new("/dev/sdx1")).expect("probe"),
+            EspMarker::Present
+        );
+        let mut absent = Sys::new(Says(Some(1), "", "init :: non DOS media\n"));
+        assert_eq!(
+            esp_marker(&mut absent, Path::new("/dev/sdx1")).expect("probe"),
+            EspMarker::Absent("init :: non DOS media".into())
+        );
     }
 
     #[test]

@@ -151,6 +151,17 @@ impl Output {
     }
 }
 
+/// What [`Sys::fat_read`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FatRead {
+    /// The file is there, and these are its bytes read as text.
+    Found(String),
+    /// mtools could not read it, and this is what it said. The file is not there, or
+    /// the image is not a FAT filesystem, or there is nothing at the image's path: three
+    /// different diagnoses, and the message mtools prints tells them apart.
+    Missing(String),
+}
+
 /// Something went wrong running a command.
 #[derive(Debug, thiserror::Error)]
 pub enum SysError {
@@ -1018,6 +1029,59 @@ impl<R: Runner> Sys<R> {
         Ok(())
     }
 
+    /// Read a file off a FAT filesystem image without mounting it.
+    ///
+    /// The reading counterpart of [`Self::fat_copy`], through `mtype`, so that asking
+    /// what an ESP carries needs no FAT driver and no privileged mount either. A failure
+    /// to read is an answer rather than an error, because "is the file there" is the
+    /// question callers ask; what mtools said comes back with it, so the caller's
+    /// message can carry the diagnosis that applies. Measured with mtools 4.0.43:
+    ///
+    /// ```text
+    /// mtype -i /dev/sdx1 ::/EFI/oubliette/boot.conf     (no such device)
+    ///   Can't open /dev/sdx1: No such file or directory
+    ///   Cannot initialize '::'
+    /// mtype -i esp.img ::/EFI/oubliette/boot.conf       (FAT, file absent)
+    ///   mtype: File "::/EFI/oubliette/boot.conf" not found
+    /// mtype -i ext4.img ::/EFI/oubliette/boot.conf      (not FAT at all)
+    ///   init :: non DOS media
+    ///   Cannot initialize '::'
+    /// ```
+    ///
+    /// A dry run reports the file as present and empty. It cannot see the medium, and a
+    /// dry run must not refuse on account of something it did not look at; the same
+    /// reasoning gives [`Self::fs_uuid`] its placeholder.
+    pub fn fat_read(&mut self, image: &Path, path: &str) -> Result<FatRead, SysError> {
+        let live = self.runner.is_live();
+        let out = self.runner.run(
+            Invocation::new("mtype", format!("read {path} off the ESP"))
+                .arg("-i")
+                .arg(image)
+                .arg(format!("::{path}")),
+        )?;
+        if !live {
+            return Ok(FatRead::Found(String::new()));
+        }
+        if out.success() {
+            return Ok(FatRead::Found(out.stdout));
+        }
+        // On one line, because it is quoted inside a sentence: for a device that is not
+        // there mtools says "Can't open /dev/sdx1: No such file or directory" and then
+        // "Cannot initialize '::'" on a line of its own.
+        let said = out
+            .stderr
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        Ok(FatRead::Missing(if said.is_empty() {
+            format!("mtype {}", exit_status(out.code))
+        } else {
+            said
+        }))
+    }
+
     /// Flush buffers to the device.
     pub fn sync(&mut self) -> Result<(), SysError> {
         self.checked(Invocation::new("sync", "flush writes to the device"))?;
@@ -1805,6 +1869,90 @@ mod tests {
         assert!(
             !lines.iter().any(|l| l.starts_with("mount")),
             "a mount crept in"
+        );
+    }
+
+    #[test]
+    fn fat_reads_go_through_mtype_and_mount_nothing_either() {
+        // The read is what lets `boot-install` ask whether a disk is a provisioned stick
+        // before overwriting its first partition. It has to be mtools for the same
+        // reason the writes are: the host need not have a FAT driver or a mount.
+        let mut sys = dry();
+        let found = sys
+            .fat_read(Path::new("/dev/sdx1"), "/EFI/oubliette/boot.conf")
+            .expect("dry run");
+        // A dry run cannot see the medium and must not refuse over it.
+        assert_eq!(found, FatRead::Found(String::new()));
+        let lines = sys.runner().lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("mtype -i /dev/sdx1 ::/EFI/oubliette/boot.conf"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("mount")),
+            "a mount crept in"
+        );
+    }
+
+    #[test]
+    fn a_fat_read_reports_what_mtools_said_rather_than_failing() {
+        // Three failures look alike to an exit status and nothing alike to a reader:
+        // no such file, not a FAT filesystem, no such device. The caller's refusal
+        // quotes mtools, so mtools' words have to come back rather than an error.
+        struct Says(&'static str, Option<i32>, &'static str);
+        impl Runner for Says {
+            fn run(&mut self, _inv: Invocation) -> Result<Output, SysError> {
+                Ok(Output {
+                    code: self.1,
+                    stdout: self.0.into(),
+                    stderr: self.2.into(),
+                })
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+        let mut absent = Sys::new(Says(
+            "",
+            Some(1),
+            "mtype: File \"::/EFI/oubliette/boot.conf\" not found\n",
+        ));
+        assert_eq!(
+            absent
+                .fat_read(Path::new("/dev/sdx1"), "/EFI/oubliette/boot.conf")
+                .expect("an unreadable file is an answer"),
+            FatRead::Missing("mtype: File \"::/EFI/oubliette/boot.conf\" not found".into())
+        );
+        // Two lines from mtools become one clause, since the caller quotes them inside
+        // a sentence.
+        let mut gone = Sys::new(Says(
+            "",
+            Some(1),
+            "Can't open /dev/sdx1: No such file or directory\nCannot initialize '::'\n",
+        ));
+        assert_eq!(
+            gone.fat_read(Path::new("/dev/sdx1"), "/x")
+                .expect("an unreadable file is an answer"),
+            FatRead::Missing(
+                "Can't open /dev/sdx1: No such file or directory; Cannot initialize '::'".into()
+            )
+        );
+        let mut silent = Sys::new(Says("", Some(1), ""));
+        match silent
+            .fat_read(Path::new("/dev/sdx1"), "/x")
+            .expect("an unreadable file is an answer")
+        {
+            FatRead::Missing(said) => assert!(said.contains("status 1"), "{said}"),
+            other => panic!("{other:?}"),
+        }
+        let mut present = Sys::new(Says("OUBLIETTE_PAYLOAD_UUID=1234\n", Some(0), ""));
+        assert_eq!(
+            present
+                .fat_read(Path::new("/dev/sdx1"), "/EFI/oubliette/boot.conf")
+                .expect("read"),
+            FatRead::Found("OUBLIETTE_PAYLOAD_UUID=1234\n".into())
         );
     }
 
