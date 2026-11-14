@@ -32,6 +32,10 @@ pub struct PayloadMount {
     device: PathBuf,
     /// Set once unmounted, so drop does not try twice.
     released: bool,
+    /// The claim on the whole disk, taken before the mount and held until after the
+    /// unmount. See [`PayloadMount::open`] for why a mount without it can fail on a
+    /// disk that was provisioned a moment ago. Never read; dropping it releases it.
+    _claim: crate::device::DeviceClaim,
 }
 
 /// Why the payload could not be used.
@@ -40,6 +44,10 @@ pub enum PayloadError {
     /// An external command failed.
     #[error(transparent)]
     Sys(#[from] oubliette_sys::SysError),
+    /// The disk could not be claimed, which includes another run of this tool holding
+    /// it. Its message says what holds it and what to do.
+    #[error(transparent)]
+    Device(#[from] crate::device::DeviceError),
     /// Reading or writing failed.
     #[error("{what}: {source}")]
     Io {
@@ -93,6 +101,23 @@ impl PayloadMount {
     /// Find and mount the payload partition of `device`.
     ///
     /// `scratch` is where the mount point is created.
+    ///
+    /// The whole disk is claimed first -- the same advisory lock provisioning holds,
+    /// `device::claim` -- and held until the unmount, for a reason that is not the
+    /// obvious one of excluding another run. When `oubliette provision` exits, its
+    /// claim's descriptor closes, and that descriptor was open for writing; systemd's
+    /// block rules watch whole disks for exactly that close, and udevd answers it by
+    /// taking this very lock non-blocking and, when it gets it, having the kernel
+    /// re-read the partition table, which deletes and re-creates every partition
+    /// device. `provision` followed at once by `copy-images`, as a script or a
+    /// person retyping the next line does it, put this mount inside that moment. The
+    /// claim is what settles it: if udevd got the lock first, `device::claim` waits
+    /// for it to let go, by which time the re-read is done and the nodes are back; if
+    /// this got it first, udevd's non-blocking attempt fails and it leaves the table
+    /// alone. The graphical installer had the same race between its own provisioning
+    /// and its own mount, lost it on a slow machine with every byte of the stick
+    /// written, and keeps the provisioning claim across the copy for the same reason;
+    /// see `provision::Provisioned::claim`.
     pub fn open(device: &Path, scratch: &Path) -> Result<Self, PayloadError> {
         if !is_root() {
             return Err(PayloadError::NeedsRoot);
@@ -102,7 +127,9 @@ impl PayloadMount {
         // Resolved before the partition paths are composed from it, for the reason
         // `device::resolve` gives: `/dev/disk/by-id/...` is a link, and a partition path
         // built by appending to the link's name does not exist.
-        let partition = find_exfat_partition(&crate::device::resolve(device))?;
+        let disk = crate::device::resolve(device);
+        let claim = crate::device::claim(&disk)?;
+        let partition = find_exfat_partition(&disk)?;
         let mountpoint = scratch.join("payload");
         std::fs::create_dir_all(&mountpoint).map_err(|source| PayloadError::Io {
             what: format!("creating {}", mountpoint.display()),
@@ -115,6 +142,7 @@ impl PayloadMount {
             mountpoint,
             device: partition,
             released: false,
+            _claim: claim,
         })
     }
 
