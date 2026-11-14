@@ -156,6 +156,18 @@ that makes a duress passphrase scrub. The header is split exactly as above, so t
 read-only copy names only the read-only passphrase and the read-write copy only the
 read-write one.
 
+**At the boot prompt** a read-only passphrase does not give a read-only persistent
+session on every family, because the live scripts were not written for a read-only
+overlay device. casper's `setup_overlay` mounts the persistence device on `/cow` with
+`rw` spelled out and panics when that fails, so the casper hook closes a read-only
+mapping — loop device included — tells you this system needs a writable volume, and
+lets the session boot on a RAM overlay. dracut has a mode for it: the dracut hook
+writes `rd.live.overlay.readonly=1` into `/etc/cmdline.d`, and `dmsquash-live-root`
+then uses the volume as a read-only lower layer under a RAM upper, so the session sees
+everything saved so far and writes nothing back. On a running system, `oubliette
+unlock` with the read-only passphrase maps the volume read-only and you mount it as you
+like.
+
 **What this does and does not protect.** The read-only mapping is enforced by the
 kernel: nothing that goes through it can write, so a machine that would mount the
 filesystem and quietly replay a journal, run a repair, or update access times cannot. It

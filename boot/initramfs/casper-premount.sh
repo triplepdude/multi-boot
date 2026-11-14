@@ -177,6 +177,34 @@ if [ -r /usr/lib/oubliette/prompt.sh ]; then
         oubliette_notice "persistence not unlocked; this session will not be saved"
         exit 0
     }
+
+    # A read-only passphrase maps the volume read-only, and casper cannot use that:
+    # setup_overlay in scripts/casper runs
+    #
+    #     mount -t ${cow_fstype} -o ${cow_mountopt} ${cowdevice} /cow || panic "Can not mount $cowdevice on /cow"
+    #
+    # with cow_mountopt="rw,noatime" spelled out, so the kernel refuses the mount of a
+    # read-only device with EACCES and panic drops the boot into casper's rescue shell
+    # -- and had the mount gone through, `mount -t overlay -o upperdir=/cow/upper,...`
+    # a few lines later would have been refused instead, since overlayfs will not take
+    # a read-only upper. Either way the whole boot was lost to a passphrase whose only
+    # promise was that nothing would be written. So the mapping is closed, loop devices
+    # included, and the person is told; casper then finds no /dev/disk/by-label/writable
+    # and boots on a RAM overlay, which is what a live system does without persistence.
+    #
+    # live-boot, which runs this same file from /scripts/live-premount, is the one
+    # exception: with `persistence-read-only` on its command line it mounts the medium
+    # `ro,noatime` and uses it as it is (9990-misc-helpers.sh, mount_persistence_media).
+    # The menu this project generates never passes that parameter, but someone who
+    # typed it has asked for exactly a read-only volume, so the mapping is left for them.
+    if oubliette_mapping_is_read_only "$OUBLIETTE_MAPPER" &&
+        ! grep -qw 'persistence-read-only' /proc/cmdline; then
+        oubliette_notice "this passphrase opens persistence read-only, and this system \
+needs a writable volume; persistence not unlocked and this session will not be saved"
+        oubliette_close_mapping "$OUBLIETTE_MAPPER" ||
+            oubliette_notice "the read-only mapping could not be closed"
+        exit 0
+    fi
 else
     oubliette_notice "prompt.sh is missing; persistence not unlocked"
     exit 0

@@ -105,6 +105,33 @@ if [ -r /usr/lib/oubliette/prompt.sh ]; then
         oubliette_notice "persistence not unlocked; this session will not be saved"
         return 0
     }
+
+    # A read-only passphrase maps the volume read-only, and dracut has a mode for
+    # exactly that, which nothing else would switch on. Without
+    # rd.live.overlay.readonly, do_live_overlay mounts the device -- util-linux mount
+    # falls back to read-only when the kernel refuses read-write -- links its
+    # /overlayfs directory to /run/overlayfs and hands that to the overlayfs mount as
+    # the upper layer, which the kernel refuses because the upper is read-only: the
+    # root never mounts and the boot ends in the emergency shell. With the parameter,
+    # the same script links the directory to /run/overlayfs-r instead and
+    # dmsquash-generator builds `lowerdir=/run/overlayfs-r:/run/rootfsbase` under a
+    # RAM upper, so the session sees everything saved so far and writes nothing back.
+    #
+    # The parameter is given the way dracut takes parameters at runtime, as a file in
+    # /etc/cmdline.d: getcmdline() in dracut-lib.sh reads every *.conf there ahead of
+    # /proc/cmdline, and getarg() calls getcmdline() afresh on every call -- read off
+    # dracut-lib.sh in both 057 (RHEL 9) and 060, so the file alone is enough for
+    # either. CMDLINE is unset as well, which costs nothing and covers a dracut that
+    # cached it; dracut's own init.sh unsets it the same way before switch_root.
+    # dmsquash-live-root runs on a later pass of this same queue, as a child of the
+    # shell this hook is sourced into, so it sees both.
+    if oubliette_mapping_is_read_only "$OUBLIETTE_MAPPER"; then
+        mkdir -p /etc/cmdline.d
+        echo "rd.live.overlay.readonly=1" > /etc/cmdline.d/90-oubliette-readonly.conf
+        unset CMDLINE
+        oubliette_notice "this passphrase opens persistence read-only; changes made \
+this session will not be saved"
+    fi
 else
     oubliette_notice "prompt.sh is missing; persistence not unlocked"
     return 0

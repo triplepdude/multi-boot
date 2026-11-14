@@ -141,3 +141,87 @@ oubliette_unlock_loop() {
     unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try
     return 1
 }
+
+# # The mapping, after the unlock
+#
+# A `read-only` passphrase -- a second passphrase for a volume another entry owns, see
+# RoleSpec::ReadOnly in crates/oubliette-manifest -- makes the helper map the container
+# read-only: `losetup --read-only` and `cryptsetup open --readonly`, chosen by the role
+# byte sealed in the vault slot (crates/oubliette-unlock/src/main.rs, the `read_only`
+# line in the --open arm). Neither family's live scripts expect that. casper's
+# setup_overlay runs `mount -t ${cow_fstype} -o rw,noatime ${cowdevice} /cow || panic`,
+# with rw spelled out, so the kernel refuses with EACCES and the boot ends in casper's
+# panic shell; dracut's do_live_overlay mounts it read-only and then, without
+# rd.live.overlay.readonly, tries to use it as an overlayfs upper, which the kernel
+# refuses too. So both hooks look at the mapping they just made, and these are the few
+# lines they share for it. The questions are asked of sysfs rather than of a tool,
+# because sysfs is mounted in every initramfs and needs nothing installed: the kernel
+# names every device-mapper device in /sys/block/dm-N/dm/name and says whether it is
+# read-only in /sys/block/dm-N/ro.
+
+# Print the sysfs directory of the device-mapper device named $1. Returns 1 and prints
+# nothing when there is no such mapping.
+oubliette_mapping_sysfs() {
+    for _oubliette_dm in /sys/block/dm-*; do
+        [ -r "$_oubliette_dm/dm/name" ] || continue
+        IFS= read -r _oubliette_dm_name < "$_oubliette_dm/dm/name" || continue
+        if [ "$_oubliette_dm_name" = "$1" ]; then
+            printf '%s' "$_oubliette_dm"
+            unset _oubliette_dm _oubliette_dm_name
+            return 0
+        fi
+    done
+    unset _oubliette_dm _oubliette_dm_name
+    return 1
+}
+
+# Whether the mapping named $1 is read-only. A mapping that cannot be found, or whose
+# flag cannot be read, is treated as writable: the hooks already handled "no mapping"
+# before they got here, and the cost of a wrong answer there is the boot it was going
+# to have anyway.
+oubliette_mapping_is_read_only() {
+    _oubliette_sys=$(oubliette_mapping_sysfs "$1") || {
+        unset _oubliette_sys
+        return 1
+    }
+    IFS= read -r _oubliette_ro < "$_oubliette_sys/ro" 2> /dev/null || _oubliette_ro=0
+    unset _oubliette_sys
+    if [ "$_oubliette_ro" = "1" ]; then
+        unset _oubliette_ro
+        return 0
+    fi
+    unset _oubliette_ro
+    return 1
+}
+
+# Close the mapping named $1 and detach the loop devices it was built on.
+#
+# The loop devices matter as much as the mapping. The helper attaches one, bounded to
+# the container's extent on the persistence partition, and builds the mapping on it;
+# `cryptsetup close` alone leaves that loop device attached, and in a casper boot /dev
+# is carried into the running system, so `losetup -a` there would show a device sitting
+# on the stick at the one offset that says a hidden container exists. The slaves are
+# read off sysfs before the close, because the directory goes with the mapping.
+# `cryptsetup` and `losetup` are both here when this runs: the open that made the
+# mapping needed both.
+oubliette_close_mapping() {
+    _oubliette_loops=""
+    if _oubliette_sys=$(oubliette_mapping_sysfs "$1"); then
+        for _oubliette_slave in "$_oubliette_sys"/slaves/loop*; do
+            [ -e "$_oubliette_slave" ] || continue
+            _oubliette_loops="$_oubliette_loops /dev/${_oubliette_slave##*/}"
+        done
+    fi
+    unset _oubliette_sys _oubliette_slave
+    if ! cryptsetup close "$1"; then
+        unset _oubliette_loops
+        return 1
+    fi
+    # A list of device paths, so the splitting is the point.
+    # shellcheck disable=SC2086
+    for _oubliette_loop in $_oubliette_loops; do
+        losetup --detach "$_oubliette_loop" 2> /dev/null || true
+    done
+    unset _oubliette_loops _oubliette_loop
+    return 0
+}

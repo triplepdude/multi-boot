@@ -320,7 +320,7 @@ persistence entry in the generated menu. Eight files:
 | `/scripts/live-premount/05oubliette` | live-boot's equivalent, the same file |
 | `/conf/conf.d/oubliette` | rewrites initramfs-tools' `ORDER` at runtime, which is the only way the two hooks above ever run |
 
-Five details that were measured rather than assumed, each of which costs a boot, or a
+Six details that were measured rather than assumed, each of which costs a boot, or a
 session's persistence, if got wrong:
 
 - **`/usr/lib`, not `/lib`.** `/lib` is a symlink in a Fedora initramfs, and a cpio
@@ -346,6 +346,20 @@ session's persistence, if got wrong:
   device, 30 seconds when absent -- and if the link never appears it says so on the
   console and exits 0 without prompting. `tests/initramfs_sandbox.sh` drives that with
   `rootdelay=2` and a link that arrives a second in.
+- **A read-only mapping is not something either family can mount as it comes.** A
+  `read-only` passphrase makes the helper map the volume read-only, by the role byte in
+  its vault slot. casper's `setup_overlay` then runs `mount -t ext4 -o rw,noatime
+  /dev/mapper/<name> /cow || panic`, with `rw` spelled out, and the boot ends in its
+  panic shell; dracut's `do_live_overlay` mounts it read-only (util-linux falls back)
+  and hands the directory to overlayfs as the upper layer, which the kernel refuses, and
+  the boot ends in the emergency shell. So after a successful unlock both hooks read
+  `/sys/block/dm-N/ro` for their mapping. The casper hook closes a read-only one, loop
+  device and all, and says so -- unless live-boot's `persistence-read-only` is on the
+  command line, since live-boot can use it then. The dracut hook writes
+  `rd.live.overlay.readonly=1` to `/etc/cmdline.d/90-oubliette-readonly.conf`, which
+  `getarg` reads afresh on every call, so `dmsquash-live-root` links the volume to
+  `/run/overlayfs-r` and the generator builds `lowerdir=/run/overlayfs-r:/run/rootfsbase`
+  under a RAM upper. See [DURESS.md](DURESS.md#the-read-only-passphrase).
 - **The hooks prompt; the helper never does.** `oubliette-unlock` reads the passphrase
   from stdin and nothing else, so it never appears in `argv`, which is world-readable
   through `/proc`. The prompt asks plymouth first, when `plymouth --ping` says it is

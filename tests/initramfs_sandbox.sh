@@ -55,7 +55,7 @@ MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <yes|no> <pw> <s
 # outside binds what each one needs, and the inside refuses to start with one missing
 # -- naming it -- rather than failing at its first use, deep in a check, with the
 # shell's "not found".
-NEEDED="blkid cat chmod cmp cp cryptsetup cut date grep mkdir mknod mount mv rm sed sh tr umount wc"
+NEEDED="blkid blockdev cat chmod cmp cp cryptsetup cut date grep losetup mkdir mknod mount mv rm sed sh tr umount wc"
 
 # --- building the sandbox ----------------------------------------------------------
 
@@ -91,7 +91,7 @@ if [ "$MODE" = "outside" ]; then
     mkdir -p "$R"
     mount -t tmpfs tmpfs "$R"
     mkdir -p "$R/usr/bin" "$R/usr/sbin" "$R/usr/lib" "$R/usr/lib64" "$R/usr/share" \
-        "$R/etc" "$R/dev" "$R/proc" "$R/run" "$R/tmp"
+        "$R/etc" "$R/dev" "$R/proc" "$R/run" "$R/sys" "$R/tmp"
     # A merged-/usr layout, as every distribution this can boot on now has.
     ln -s usr/bin "$R/bin"
     ln -s usr/lib "$R/lib"
@@ -145,6 +145,17 @@ if [ "$MODE" = "outside" ]; then
         ln -s "$STICK_NODE" "$R/dev/disk/by-uuid/$STICK_UUID"
     fi
     mount -t proc proc "$R/proc"
+
+    # /sys, because the hooks ask it whether the mapping they made is read-only: the
+    # kernel names every device-mapper device in /sys/block/dm-N/dm/name and flags it
+    # in /sys/block/dm-N/ro, and every initramfs mounts sysfs before its hooks run. In
+    # the no-stick tier a tmpfs goes over /sys/block so the checks can plant a mapping
+    # that does not exist, read-only or not, and drive the hooks' decision without
+    # device-mapper. The real tier keeps the kernel's own.
+    mount -t sysfs sysfs "$R/sys"
+    if [ "$HAVE_STICK" = "no" ]; then
+        mount -t tmpfs -o mode=0755 tmpfs "$R/sys/block"
+    fi
 
     # /proc/cmdline, shadowed by a file the checks rewrite between runs. The bind
     # follows the inode, so rewriting the file changes what the hooks read.
@@ -218,12 +229,15 @@ HAVE_STICK="${2:?inside needs yes or no}"
 WORK_PASS=""
 COVER_PASS=""
 PANIC_PASS=""
+GLANCE_PASS=""
 if [ "$HAVE_STICK" = "yes" ]; then
     [ -r /etc/test-pw ] || fail "have-stick is yes but /etc/test-pw did not reach the sandbox"
     WORK_PASS=$(sed -n 1p /etc/test-pw)
     COVER_PASS=$(sed -n 2p /etc/test-pw)
     PANIC_PASS=$(sed -n 3p /etc/test-pw)
+    GLANCE_PASS=$(sed -n 4p /etc/test-pw)
     [ -n "$WORK_PASS" ] || fail "/etc/test-pw reached the sandbox empty"
+    [ -n "$GLANCE_PASS" ] || fail "/etc/test-pw has no fourth line, the read-only passphrase"
 fi
 
 # A device-mapper name is global: it outlives this chroot and the mount namespace
@@ -799,6 +813,69 @@ ok "when plymouth is not running, the console path is what runs"
 PATH=$SANDBOX_PATH
 export PATH
 
+# --- a read-only mapping, decided on a planted sysfs entry ------------------------
+#
+# A read-only passphrase makes the helper map the volume read-only, and neither
+# family's scripts can take that as it comes: casper's setup_overlay mounts /cow with
+# `rw` spelled out and panics when the mount fails, and dracut's do_live_overlay hands a
+# read-only device to overlayfs as the upper layer unless rd.live.overlay.readonly is
+# set. So after a successful unlock the casper hook closes a read-only mapping and says
+# so, and the dracut hook writes the parameter into /etc/cmdline.d. Both decide by
+# reading /sys/block/dm-N/dm/name and /sys/block/dm-N/ro, which in this tier is a
+# private tmpfs over /sys/block where a mapping can be planted without device-mapper.
+# The stub helper maps nothing, so the close that follows the decision fails here;
+# what is measured is the decision. The real tier below does the same with a real
+# read-only mapping, where the close is measured too.
+
+if [ "$HAVE_STICK" = "no" ]; then
+    mkdir -p "/sys/block/dm-9/dm" "/sys/block/dm-9/slaves"
+    echo "$MAPPER" > /sys/block/dm-9/dm/name
+    echo 1 > /sys/block/dm-9/ro
+    rm -f /etc/cmdline.d/90-oubliette-readonly.conf
+
+    reset_stub 0
+    printf 'a read-only passphrase\n' > /tmp/typed
+    run_hook < /tmp/typed
+    [ "$hook_status" = "0" ] ||
+        fail "the casper hook exited $hook_status on a read-only mapping; a premount hook \
+that exits non-zero takes the boot with it"
+    grep -q 'read-only' /tmp/err ||
+        fail "the casper hook kept a read-only mapping without a word, and casper's \
+setup_overlay will panic mounting it rw:
+$(cat /tmp/err)"
+    [ "$(wc -l < /tmp/stub-argv | tr -d ' ')" = "1" ] ||
+        fail "the read-only decision changed how often the helper was called: $(wc -l < /tmp/stub-argv)"
+    ok "the casper hook notices a read-only mapping and says the session will not be saved"
+
+    rm -f /run/oubliette/asked
+    reset_stub 0
+    pass_over_dracut_hook < /tmp/typed
+    [ -f /etc/cmdline.d/90-oubliette-readonly.conf ] ||
+        fail "the dracut hook left no /etc/cmdline.d/90-oubliette-readonly.conf for a \
+read-only mapping, so dmsquash-live-root will hand the device to overlayfs as a writable upper"
+    grep -qx 'rd.live.overlay.readonly=1' /etc/cmdline.d/90-oubliette-readonly.conf ||
+        fail "the dracut hook's cmdline.d file does not say rd.live.overlay.readonly=1:
+$(cat /etc/cmdline.d/90-oubliette-readonly.conf)"
+    ok "the dracut hook turns a read-only mapping into rd.live.overlay.readonly=1 for dmsquash-live-root"
+
+    # And a writable mapping leaves both hooks as they were.
+    echo 0 > /sys/block/dm-9/ro
+    rm -f /etc/cmdline.d/90-oubliette-readonly.conf /run/oubliette/asked
+    reset_stub 0
+    run_hook < /tmp/typed
+    grep -q 'read-only' /tmp/err &&
+        fail "the casper hook called a writable mapping read-only:
+$(cat /tmp/err)"
+    reset_stub 0
+    pass_over_dracut_hook < /tmp/typed
+    [ ! -e /etc/cmdline.d/90-oubliette-readonly.conf ] ||
+        fail "the dracut hook asked for a read-only overlay over a writable mapping"
+    ok "a writable mapping is left alone by both hooks"
+
+    rm -rf /sys/block/dm-9
+    rm -f /run/oubliette/asked
+fi
+
 # And a helper that is missing entirely must not take the boot down either.
 mv "$HELPER" /tmp/stub-helper
 run_hook < /dev/null
@@ -835,6 +912,8 @@ fi
     fail "the cover passphrase does not report 'decoy' through the unpacked helper"
 [ "$(role_of "$PANIC_PASS")" = "duress" ] ||
     fail "the panic passphrase does not report 'duress' through the unpacked helper"
+[ "$(role_of "$GLANCE_PASS")" = "read-only" ] ||
+    fail "the read-only passphrase does not report 'read-only' through the unpacked helper"
 [ -z "$(role_of 'definitely-not-a-passphrase')" ] ||
     fail "a wrong passphrase reported a role"
 ok "the helper from the archive opens every role of the stick it was installed for"
@@ -990,6 +1069,57 @@ ok "an open container keeps every later pass of the queue quiet"
 
 cryptsetup close "$MAPPER" || fail "could not close $MAPPER after the dracut hook opened it"
 
+# The read-only passphrase, through each hook, with a real read-only mapping. Before the
+# duress unlock below, which scrubs this slot along with the others.
+#
+# casper first: the hook must close the mapping, loop device included, and say why,
+# because casper's setup_overlay mounts /cow with `rw` spelled out and panics when the
+# mount of a read-only device fails. The loop devices are counted through sysfs before
+# and after, so a device left bound to the stick at the container's offset -- the one
+# artifact that says a hidden container exists -- shows up as a count that grew.
+loops() {
+    _loops=0
+    for _loop in /sys/block/loop*/loop; do
+        [ -e "$_loop" ] && _loops=$((_loops + 1))
+    done
+    echo "$_loops"
+}
+loops_before=$(loops)
+printf '%s\n' "$GLANCE_PASS" > /tmp/glance
+run_hook < /tmp/glance
+[ "$hook_status" = "0" ] || fail "the casper hook exited $hook_status for the read-only passphrase:
+$(cat /tmp/err)"
+[ "$(prompts)" = "1" ] ||
+    fail "the read-only passphrase drew $(prompts) prompts from the casper hook, expected 1"
+grep -q 'read-only' /tmp/err ||
+    fail "the casper hook said nothing about the mapping being read-only:
+$(cat /tmp/err)"
+[ ! -e "/dev/mapper/$MAPPER" ] ||
+    fail "/dev/mapper/$MAPPER is still there after the casper hook opened it read-only; \
+casper's setup_overlay will panic trying to mount it rw"
+[ "$(loops)" = "$loops_before" ] ||
+    fail "the casper hook closed the read-only mapping but left its loop device attached \
+($loops_before loop devices before, $(loops) after)"
+ok "the casper hook closes a read-only mapping, loop device included, and says so"
+
+# dracut: the mapping stays, read-only, and dmsquash-live-root is told so.
+rm -f /run/oubliette/asked /etc/cmdline.d/90-oubliette-readonly.conf
+pass_over_dracut_hook < /tmp/glance
+[ -b "/dev/mapper/$MAPPER" ] ||
+    fail "/dev/mapper/$MAPPER is not a block device after the dracut hook was given the \
+read-only passphrase:
+$(cat /tmp/err)"
+WE_OPENED_MAPPER=yes
+[ "$(blockdev --getro "/dev/mapper/$MAPPER")" = "1" ] ||
+    fail "the read-only passphrase produced a writable mapping"
+grep -qx 'rd.live.overlay.readonly=1' /etc/cmdline.d/90-oubliette-readonly.conf 2> /dev/null ||
+    fail "the dracut hook opened the mapping read-only and did not write \
+rd.live.overlay.readonly=1 to /etc/cmdline.d, so overlayfs will be handed a read-only upper"
+ok "the dracut hook keeps a read-only mapping and asks dmsquash-live-root for a read-only overlay"
+
+cryptsetup close "$MAPPER" || fail "could not close $MAPPER after the read-only unlock"
+rm -f /etc/cmdline.d/90-oubliette-readonly.conf
+
 # Duress, at the boot prompt. --open applies the policy itself, before it opens
 # anything, so that nothing in this readable hook behaves differently for a duress
 # passphrase -- which is the point, because anything that did would advertise the
@@ -1007,6 +1137,8 @@ ok "the duress passphrase unlocks like any other, at the boot prompt"
     fail "the real passphrase still opens a slot after a duress unlock at the prompt"
 [ -z "$(role_of "$COVER_PASS")" ] ||
     fail "the decoy passphrase still opens a slot after a duress unlock at the prompt"
+[ -z "$(role_of "$GLANCE_PASS")" ] ||
+    fail "the read-only passphrase still opens a slot after a duress unlock at the prompt"
 ok "the other passphrases open nothing afterwards"
 
 [ "$(role_of "$PANIC_PASS")" = "duress" ] ||

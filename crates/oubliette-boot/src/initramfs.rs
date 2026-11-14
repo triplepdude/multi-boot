@@ -634,6 +634,44 @@ mod tests {
     }
 
     #[test]
+    fn both_hooks_notice_a_read_only_mapping() {
+        /* A read-only passphrase makes the helper map the volume read-only, by the role
+         * byte in its vault slot, and neither family's live scripts can take that as
+         * it comes. casper's setup_overlay mounts /cow with `rw` spelled out and panics
+         * when the mount fails; dracut's do_live_overlay hands the device to overlayfs
+         * as a writable upper unless rd.live.overlay.readonly is set, and the kernel
+         * refuses. So the casper hook closes a read-only mapping and says so, and the
+         * dracut hook writes the parameter into /etc/cmdline.d. tests/initramfs_sandbox.sh
+         * drives both decisions, against a planted sysfs entry in the stub tier and a
+         * real read-only mapping where device-mapper exists; this pins the text those
+         * decisions are made of, outside the comments that explain them. */
+        let strip = |text: &str| -> String {
+            text.lines()
+                .filter(|l| !l.trim_start().starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            strip(PROMPT).contains("oubliette_mapping_is_read_only()"),
+            "prompt.sh no longer defines the read-only check the hooks share"
+        );
+        assert!(
+            strip(PREMOUNT_HOOK).contains("oubliette_mapping_is_read_only \"$OUBLIETTE_MAPPER\""),
+            "the casper hook no longer asks whether the mapping it made is read-only, so \
+             casper's setup_overlay will panic mounting one rw"
+        );
+        assert!(
+            strip(PREMOUNT_HOOK).contains("oubliette_close_mapping \"$OUBLIETTE_MAPPER\""),
+            "the casper hook no longer closes a read-only mapping"
+        );
+        assert!(
+            strip(DRACUT_HOOK).contains("rd.live.overlay.readonly=1"),
+            "the dracut hook no longer asks dmsquash-live-root for a read-only overlay, so \
+             overlayfs will be handed a read-only upper"
+        );
+    }
+
+    #[test]
     fn the_prompt_asks_plymouth_when_it_owns_the_display() {
         /* The persistence entries boot with `splash` after the `---` separator, on
          * purpose, so plymouth draws a splash screen -- and then plymouth owns the

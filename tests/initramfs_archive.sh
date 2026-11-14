@@ -326,9 +326,21 @@ bytes = 0
 slot = 7
 role = "duress"
 opens = "cover"
+
+# A read-only passphrase for the work volume: the same mechanism pointed the other way,
+# a second passphrase for a volume another entry owns, which the helper maps read-only.
+# The hooks have to notice that mapping, because neither casper nor dracut can use a
+# read-only overlay device as it comes.
+[[container]]
+name = "glance"
+bytes = 0
+slot = 5
+role = "read-only"
+opens = "work"
 EOF
 
-printf 'work-passphrase\ncover-passphrase\npanic-passphrase\n' > "$WORK/pw.txt"
+# One line per entry, in recipe order, which is what --passphrase-file has to contain.
+printf 'work-passphrase\ncover-passphrase\npanic-passphrase\nglance-passphrase\n' > "$WORK/pw.txt"
 
 truncate -s $((1024 * MIB)) "$WORK/stick.img"
 LOOP=$(losetup -fP --show "$WORK/stick.img")
