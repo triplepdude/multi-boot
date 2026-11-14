@@ -165,7 +165,7 @@ pub enum SysError {
         source: std::io::Error,
     },
     /// The program ran and failed.
-    #[error("{purpose} failed: {program} exited with {code:?}\n  stderr: {stderr}")]
+    #[error("{purpose} failed: {program} {}\n  stderr: {stderr}", exit_status(*code))]
     Failed {
         /// Program name.
         program: String,
@@ -1156,6 +1156,19 @@ impl<R: Runner> Sys<R> {
     }
 }
 
+/// How a child ended, in words.
+///
+/// `SysError::Failed` printed its `Option<i32>` with `{:?}`, so a user whose
+/// `cryptsetup` had just refused them read "cryptsetup exited with Some(1)", and one
+/// whose child was killed read "exited with None" -- a Rust type's debug form, in the
+/// one line of the whole run they were going to read closely.
+fn exit_status(code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exited with status {code}"),
+        None => "was killed by a signal before it could exit".to_string(),
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1166,6 +1179,30 @@ impl<R: Runner> Sys<R> {
 mod tests {
     use super::*;
     use oubliette_layout::{plan, LayoutRequest};
+
+    #[test]
+    fn a_failed_command_reports_its_exit_in_words_not_in_debug_form() {
+        let failed = |code| {
+            SysError::Failed {
+                program: "cryptsetup".into(),
+                purpose: "formatting the vault".into(),
+                code,
+                stderr: "Device busy".into(),
+            }
+            .to_string()
+        };
+        let one = failed(Some(1));
+        assert!(one.contains("cryptsetup exited with status 1"), "{one}");
+        assert!(!one.contains("Some("), "{one}");
+        let killed = failed(None);
+        assert!(
+            killed.contains("cryptsetup was killed by a signal"),
+            "{killed}"
+        );
+        assert!(!killed.contains("None"), "{killed}");
+        // And the child's own account still follows, whichever way it ended.
+        assert!(one.contains("Device busy") && killed.contains("Device busy"));
+    }
 
     fn dry() -> Sys<DryRun> {
         Sys::new(DryRun::default())
