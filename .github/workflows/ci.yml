@@ -133,6 +133,12 @@ jobs:
         run: cargo test -p oubliette-layout --test fuzz_plan
       - name: cryptsetup interop
         run: cargo test -p oubliette-vault --test cryptsetup_interop
+      - name: cryptsetup interop, through Sys
+        # The wrappers provisioning and unlocking actually call, formatting and then
+        # opening against the real binary. The dry runner can only record what was
+        # asked; whether cryptsetup reads a passphrase to the end or to the first
+        # newline is something only cryptsetup can answer.
+        run: cargo test -p oubliette-sys --test cryptsetup_interop
       - name: build the command-line tool and the static initramfs helper
         # Before anything below runs under sudo. Everything cargo compiles as root is
         # owned by root afterwards, and the next unprivileged `cargo build` fails on it

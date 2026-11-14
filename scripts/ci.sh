@@ -404,6 +404,11 @@ run_check 'planned layouts hold their invariants' "$NO_CARGO" \
     cargo test -p oubliette-layout --test fuzz_plan
 run_check 'cryptsetup interop' "${NO_CARGO:-$NO_CRYPTSETUP}" \
     cargo test -p oubliette-vault --test cryptsetup_interop
+# The same binary, through the wrappers provisioning and unlocking call. Whether
+# cryptsetup reads a passphrase to the end or to the first newline is a question the
+# dry runner cannot answer, and the two wrappers used to get different answers.
+run_check 'cryptsetup interop, through Sys' "${NO_CARGO:-$NO_CRYPTSETUP}" \
+    cargo test -p oubliette-sys --test cryptsetup_interop
 # Every build before anything runs as root. What cargo compiles under sudo is owned by
 # root afterwards, and the next plain `cargo build` fails on it with "Permission
 # denied" -- which is how the workflow went red on run 124, with the helper's build

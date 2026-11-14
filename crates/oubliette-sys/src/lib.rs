@@ -754,7 +754,12 @@ impl<R: Runner> Sys<R> {
                 .args(["--key-slot", "0"])
                 .arg("--batch-mode")
                 .arg(device)
-                .arg("-")
+                // The passphrase, on stdin and never in argv. Spelled as the flag rather
+                // than as luksFormat's positional `<key file>`, which means the same
+                // thing, so that this reads the same as `luks_open` and
+                // `luks_test_passphrase` below -- where the spelling is not a matter of
+                // taste. See the note on `luks_test_passphrase`.
+                .args(["--key-file", "-"])
                 .with_stdin_secret(passphrase.to_vec()),
         )?;
         Ok(())
@@ -764,6 +769,37 @@ impl<R: Runner> Sys<R> {
     ///
     /// Works unprivileged and without device-mapper, which is what lets the test suite
     /// verify unlocking in a container.
+    ///
+    /// # Why `--key-file -` and not a bare `-`
+    ///
+    /// cryptsetup has two ways of taking a secret on stdin, and they do not read the
+    /// same bytes. A key file -- `--key-file -`, or luksFormat's positional `<key
+    /// file>` -- is read to end of file, every byte of it. A *passphrase* -- which is
+    /// what `open` takes when given no key file, and what a bare trailing `-` used to
+    /// be here -- is read up to the first newline, as if typed at a prompt. So a
+    /// container formatted from bytes with a line break in them, which luksFormat took
+    /// whole, could never be opened by the same bytes through this function: cryptsetup
+    /// saw the first line and nothing after it.
+    ///
+    /// Measured with cryptsetup 2.7.0 against a 16 MiB header file and a 48 MiB data
+    /// file, formatting from `printf 'first line\nsecond line'` with the arguments
+    /// `luks_format` passes:
+    ///
+    /// ```text
+    /// cryptsetup open --header hdr --test-passphrase data -               -> exit 2
+    ///   No key available with this passphrase.
+    /// cryptsetup open --header hdr --test-passphrase data --key-file -    -> exit 0
+    /// ```
+    ///
+    /// The installer refuses a passphrase with a line break in it at its own boundary,
+    /// so nothing it provisions can reach this. The command-line tool reads one line
+    /// per passphrase. But the layers have to agree about what the bytes mean regardless
+    /// of who calls them, and the one that formats and the one that opens read them
+    /// differently. Both now read to end of file, which is what the bytes handed in
+    /// are: a passphrase is `&[u8]`, not a line. The static helper that opens at boot
+    /// (`oubliette_unlock::device`) makes the same change for the same reason;
+    /// `oubliette-sys`'s own interop test formats with such bytes through `luks_format`
+    /// and opens them through here, against the real binary.
     pub fn luks_test_passphrase(
         &mut self,
         header: &Path,
@@ -776,7 +812,7 @@ impl<R: Runner> Sys<R> {
             .arg(header)
             .arg("--test-passphrase")
             .arg(device)
-            .arg("-")
+            .args(["--key-file", "-"])
             .with_stdin_secret(passphrase.to_vec());
         let out = self.runner.run(inv)?;
         Ok(out.success())
@@ -806,7 +842,12 @@ impl<R: Runner> Sys<R> {
             // `-r, --readonly` -- so this is not a typo to tidy up later.
             inv = inv.arg("--readonly");
         }
-        self.checked(inv.arg("-").with_stdin_secret(passphrase.to_vec()))?;
+        // As a key file, read to end of file, and not as a bare `-`, which cryptsetup
+        // reads as a passphrase up to the first newline: see `luks_test_passphrase`.
+        self.checked(
+            inv.args(["--key-file", "-"])
+                .with_stdin_secret(passphrase.to_vec()),
+        )?;
         Ok(PathBuf::from(format!("/dev/mapper/{mapper_name}")))
     }
 
@@ -1463,6 +1504,91 @@ mod tests {
         let line = sys.runner().recorded[0].redacted();
         assert!(line.contains("--readonly"), "{line}");
         assert!(!line.contains("--read-only"), "{line}");
+    }
+
+    #[test]
+    fn every_passphrase_cryptsetup_is_handed_is_a_key_file_read_to_the_end() {
+        // cryptsetup reads a key file (`--key-file -`, or luksFormat's positional one)
+        // to end of file, and a passphrase (a bare `-` on `open`) up to the first
+        // newline. `luks_open` and `luks_test_passphrase` passed the bare form while
+        // `luks_format` passed a key file, so bytes with a line break in them
+        // formatted a container that the same bytes could not open -- measured with
+        // cryptsetup 2.7.0, and proven against the binary in
+        // tests/cryptsetup_interop.rs. This pins the argument shape on the dry runner,
+        // so the four callers cannot drift apart again without a test saying so.
+        let mut sys = dry();
+        sys.luks_format(
+            Path::new("/tmp/h"),
+            Path::new("/dev/loop0"),
+            b"p",
+            65536,
+            4,
+            1,
+        )
+        .expect("dry run");
+        assert!(sys
+            .luks_test_passphrase(Path::new("/tmp/h"), Path::new("/dev/loop0"), b"p")
+            .expect("dry run"));
+        sys.luks_open(
+            Path::new("/tmp/h"),
+            Path::new("/dev/loop0"),
+            "m",
+            b"p",
+            false,
+        )
+        .expect("dry run");
+        sys.luks_open(
+            Path::new("/tmp/h"),
+            Path::new("/dev/loop0"),
+            "m",
+            b"p",
+            true,
+        )
+        .expect("dry run");
+        sys.luks_add_key(
+            Path::new("/tmp/h"),
+            Path::new("/dev/loop0"),
+            b"p",
+            Path::new("/tmp/new"),
+            65536,
+            4,
+            1,
+        )
+        .expect("dry run");
+        sys.luks_kill_slot(Path::new("/tmp/h"), Path::new("/dev/loop0"), b"p", 1)
+            .expect("dry run");
+
+        let recorded = &sys.runner().recorded;
+        assert_eq!(recorded.len(), 6, "{recorded:?}");
+        for inv in recorded {
+            assert!(
+                matches!(inv.secret, Secret::Stdin(_)),
+                "{} carries no passphrase on stdin",
+                inv.redacted()
+            );
+            let args: Vec<String> = inv
+                .args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            let dash = args
+                .iter()
+                .position(|a| a == "-")
+                .unwrap_or_else(|| panic!("{} never names stdin", inv.redacted()));
+            assert_eq!(
+                args.get(dash.wrapping_sub(1)).map(String::as_str),
+                Some("--key-file"),
+                "{}: the `-` is positional, so cryptsetup reads the passphrase up to \
+                 the first newline instead of to end of file",
+                inv.redacted()
+            );
+            assert_eq!(
+                args.iter().filter(|a| *a == "-").count(),
+                1,
+                "{}: more than one `-`",
+                inv.redacted()
+            );
+        }
     }
 
     #[test]

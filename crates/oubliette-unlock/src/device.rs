@@ -39,6 +39,19 @@ use oubliette_vault::DataExtent;
 ///
 /// `oubliette_sys` was corrected for this and carries the same note. This copy, in the
 /// statically linked helper that is the one that actually runs at boot, was missed.
+///
+/// The passphrase is `--key-file -`, not a bare `-`. Both put it on stdin and never in
+/// argv, but cryptsetup reads them differently: a key file is read to end of file, and a
+/// bare `-` on `open` is a *passphrase*, read up to the first newline as if typed at a
+/// prompt. The container was formatted by `luksFormat`, which takes a key file and so
+/// took every byte it was given. A bare `-` here therefore opened only those containers
+/// whose passphrase had no line break in it, and the ones that did were silently
+/// unopenable with their own bytes. Measured with cryptsetup 2.7.0: a header formatted
+/// from `printf 'first line\nsecond line'` answers `open --test-passphrase <dev> -`
+/// with "No key available with this passphrase" and `--key-file -` with exit 0.
+/// `oubliette_sys::Sys::luks_open` reads the same way, and its interop test proves it
+/// against the binary; this is the copy of that decision in the helper that runs at
+/// boot, and it has to say the same thing.
 fn cryptsetup_open_args(
     header: &Path,
     loop_dev: &str,
@@ -55,7 +68,9 @@ fn cryptsetup_open_args(
     if read_only {
         args.push("--readonly".into());
     }
-    // The passphrase comes from stdin, never argv.
+    // The passphrase comes from stdin, never argv -- and as a key file, so that every
+    // byte written to stdin is the key, as it was when the container was formatted.
+    args.push("--key-file".into());
     args.push("-".into());
     args
 }
@@ -485,8 +500,23 @@ mod tests {
         assert_eq!(strs[3], "/dev/loop3");
         assert_eq!(strs[4], "oubl");
         // The passphrase is read from stdin, so "-" must be last and must be the only
-        // thing that could be mistaken for one.
+        // thing that could be mistaken for one -- and it must be named as a key file.
+        // A bare `-` is a passphrase to cryptsetup, read up to the first newline, while
+        // luksFormat took the whole of what it was given: a passphrase with a line
+        // break in it formatted a container this helper could not open. Measured with
+        // cryptsetup 2.7.0; the function's comment has the two commands.
         assert_eq!(strs.last().map(String::as_str), Some("-"));
+        assert_eq!(
+            strs.get(strs.len() - 2).map(String::as_str),
+            Some("--key-file"),
+            "the `-` is positional, so cryptsetup reads the passphrase up to the first \
+             newline rather than to end of file: {strs:?}"
+        );
+        assert_eq!(
+            strs.iter().filter(|a| *a == "-").count(),
+            1,
+            "more than one `-`: {strs:?}"
+        );
 
         // And a read-write open passes neither spelling.
         let rw = cryptsetup_open_args(Path::new("/run/h.hdr"), "/dev/loop3", "oubl", false);
