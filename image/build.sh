@@ -665,6 +665,9 @@ systemctl enable systemd-resolved.service >/dev/null
 systemctl enable getty@tty2.service >/dev/null
 # Inert unless `oubliette.selftest` is on the kernel command line.
 systemctl enable oubliette-selftest.service >/dev/null
+# Inert unless `oubliette.selftest.install=<disk>` is: it erases that disk, through the
+# installer's own API, for tests/image_boot.sh to boot afterwards.
+systemctl enable oubliette-selftest-install.service >/dev/null
 
 # systemd-resolved owns resolv.conf; on a read-only root the symlink has to exist
 # before boot or name resolution silently does not work.

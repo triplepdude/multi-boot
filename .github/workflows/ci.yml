@@ -186,7 +186,9 @@ jobs:
     # is metering.
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     # The longest job by a wide margin: it bootstraps a Debian system, compresses it,
-    # and then boots the result twice under emulated UEFI firmware without KVM.
+    # and then boots the result under emulated UEFI firmware without KVM: through the
+    # firmware, then on its own kernel to install a stick through its own API, then
+    # that stick.
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4

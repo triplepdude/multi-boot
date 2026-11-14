@@ -500,7 +500,8 @@ sudo ./tests/duress_e2e.sh                              # the duress chain, real
 sudo ./tests/initramfs_archive.sh                       # the boot-time unlock, in a chroot
 sudo ./tests/payload_e2e.sh                             # copy images on, read them back
 sudo ./tests/qemu_boot.sh                               # boots a stick under UEFI firmware
-sudo ./tests/image_boot.sh                              # boots the installer image
+sudo ./tests/image_boot.sh                              # boots the installer image,
+                                                        # installs with it, boots that
 ./tests/dm_in_vm.sh                                     # four of the five above, in a
                                                         # machine with device-mapper
 ```

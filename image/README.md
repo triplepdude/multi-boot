@@ -205,10 +205,18 @@ one format, parsed in one place.
 sudo ../tests/image_boot.sh
 ```
 
-Two runs under OVMF. The first goes through the firmware exactly as a stick does and
+Three runs under OVMF. The first goes through the firmware exactly as a stick does and
 checks the appended ESP, GRUB and the generated menu. The second takes the kernel and
 initramfs out of the image, boots them with the command line from the image's own
-`grub.cfg`, and asks the running system eighteen questions through the self-test.
+`grub.cfg`, asks the running system eighteen questions through the self-test, and then
+has it install onto a blank disk through its own API, the way the page does --
+`oubliette-selftest-install.service`, gated on `oubliette.selftest.install=<disk>`,
+takes a small casper-shaped test image from a second disk, plans a stick with its own
+persistence, a decoy and a duress passphrase, runs the install and reports each phase.
+The third boots the disk that install wrote, as a USB stick, and expects GRUB, the
+generated menu and the hand-off into the image's own `loopback.cfg`. That last run is
+the one that says the image does its job; everything before it says the parts are
+there.
 
 `cog` also ships a `headless` platform module, which *would* be the way to exercise the
 interface where there is no display at all. Nothing here uses it yet: the boot test

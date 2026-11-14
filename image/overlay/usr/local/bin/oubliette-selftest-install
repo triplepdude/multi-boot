@@ -1,0 +1,147 @@
+#!/bin/sh
+# Install onto a disk through the installer's own API, the way the page does, and say
+# how it went.
+#
+# Runs only when `oubliette.selftest.install=<disk>` is on the kernel command line, so a
+# booted installer never does this by itself: it erases the named disk. It is the one
+# check that takes the installer as it actually ships -- the binary in this image, the
+# server it started, device-mapper from this kernel, the unlock helper at the path it
+# looks for -- and asks it to do its job, from a blank disk to a stick, with the same
+# three requests the page sends. Everything else in this tree tests a part of that
+# chain: the planner, the provisioner against a loop device, the menu generator, the
+# server's refusals. Nothing else asks whether the whole of it works from inside the
+# image, which is the only place a user ever runs it.
+#
+# tests/image_boot.sh puts this on the command line, attaches a blank target disk and a
+# second disk labeled OUBLIETTE_ISOS carrying a small casper-shaped ISO, greps these
+# lines, and then boots the target under the same firmware to see GRUB come up with the
+# menu this install wrote. Each line is a fixed `oubliette-selftest-install <name>:
+# <value>` for the same reason the self-test's are: one format, parsed in one place.
+#
+# The machine is powered off at the end, whichever way it went, so the harness does not
+# have to wait out a timeout to learn the result.
+set -u
+
+URL=http://127.0.0.1:7865
+say() { echo "oubliette-selftest-install $1: $2"; }
+
+# The verdict, the last word, and then power off. `exit` rather than letting the
+# script run on: systemctl returns at once and the shutdown takes a moment.
+finish() {
+    say install "$1"
+    echo "oubliette-selftest-install done"
+    systemctl poweroff
+    exit 0
+}
+
+echo
+echo "oubliette-selftest-install: installing through the API onto the disk named on the command line"
+
+# The disk, as named on the command line. Resolved so that a stable name --
+# /dev/disk/by-id/virtio-OUBLIETTE-TARGET is what the harness passes -- becomes the
+# kernel name the installer's disk list uses.
+NAMED=$(sed -n 's/.*oubliette\.selftest\.install=\([^ ]*\).*/\1/p' /proc/cmdline)
+[ -n "$NAMED" ] || finish "failed: no disk was named on the kernel command line"
+DEVICE=$(readlink -f "$NAMED" 2> /dev/null || echo "$NAMED")
+say target "$DEVICE"
+
+# The server, with the same bound the self-test uses.
+waited=0
+while [ "$waited" -lt 60 ]; do
+    curl -sf -o /dev/null --max-time 2 "$URL/" && break
+    sleep 2
+    waited=$((waited + 2))
+done
+TOKEN=$(curl -s --max-time 10 "$URL/" | sed -n 's/.*data-token="\([a-f0-9]*\)".*/\1/p')
+[ -n "$TOKEN" ] || finish "failed: the page carried no token, so the API cannot be used"
+
+# One request. The body goes through a file so a passphrase is never on a command line
+# that `ps` could show -- these are throwaway passphrases, but the habit is the point.
+api() {
+    _method=$1
+    _path=$2
+    if [ $# -ge 3 ]; then
+        printf '%s' "$3" > /run/oubliette-selftest-install.body
+        curl -s --max-time 60 -X "$_method" -H "X-Oubliette-Token: $TOKEN" \
+            -H 'Content-Type: application/json' \
+            --data-binary @/run/oubliette-selftest-install.body "$URL$_path"
+        rm -f /run/oubliette-selftest-install.body
+    else
+        curl -s --max-time 60 -X "$_method" -H "X-Oubliette-Token: $TOKEN" "$URL$_path"
+    fi
+}
+
+# The image to install, from the disk the harness labeled. Mounted read-only by label
+# rather than by a device name, which depends on the order QEMU attached things in.
+mkdir -p /mnt/oubliette-isos
+if ! mount -o ro LABEL=OUBLIETTE_ISOS /mnt/oubliette-isos 2> /dev/null; then
+    finish "failed: no disk labeled OUBLIETTE_ISOS to take an image from"
+fi
+ISO=/mnt/oubliette-isos/test.iso
+[ -f "$ISO" ] || finish "failed: $ISO is not on the OUBLIETTE_ISOS disk"
+
+# Step one of three: examine the image, which is what the page does when a local file
+# is added. The plan below can only name a file that was examined first.
+probed=$(api POST /api/probe "{\"path\":\"$ISO\"}")
+say probe "$probed"
+case "$probed" in
+    *'"recipe":"casper"'*) ;;
+    *) finish "failed: the image was not recognized as casper: $probed" ;;
+esac
+
+# Step two: the plan. Its own encrypted persistence for the one OS, plus a decoy and
+# a duress passphrase, so every kind of container the installer can make is made.
+MIB=$((1024 * 1024))
+plan_req="{\"device\":\"$DEVICE\",\"name\":\"selftest\",\"selections\":[{\"source\":{\"local\":\"$ISO\"},\"encryption\":\"per-os\",\"persistenceBytes\":$((64 * MIB))}],\"sharedPersistenceBytes\":0,\"includeDuress\":true,\"decoyBytes\":$((64 * MIB)),\"vaultSlots\":8}"
+plan=$(api POST /api/plan "$plan_req")
+say plan "$plan"
+
+# Every container the plan names gets a passphrase of its own; they must all differ or
+# the installer refuses, and rightly. The names are cut from the `containers` array
+# alone: `downloads` entries carry a `name` too, and would be wrong to pass.
+containers=$(printf '%s' "$plan" | sed -n 's/.*"containers":\[\(.*\)\],"slotsUsed".*/\1/p' |
+    grep -o '"name":"[^"]*"' | sed 's/"name":"\(.*\)"/\1/')
+[ -n "$containers" ] || finish "failed: the plan names no containers: $plan"
+say containers "$(printf '%s' "$containers" | tr '\n' ' ')"
+passphrases=""
+for c in $containers; do
+    passphrases="$passphrases${passphrases:+,}\"$c\":\"selftest-passphrase-$c\""
+done
+
+# Step three: the install, which is the plan again with the passphrases and the
+# confirmation the page collects. Spliced with parameter expansion, not sed: the first
+# version used `s/}$/.../` and the replacement carried the device path, whose slashes
+# ended the sed expression early, so the request went out empty and the server said
+# "EOF while parsing a value" -- the one failure here that was not the installer's.
+install_req="${plan_req%\}},\"passphrases\":{$passphrases},\"confirmDevice\":\"$DEVICE\"}"
+accepted=$(api POST /api/install "$install_req")
+say accepted "$accepted"
+case "$accepted" in
+    *'"started":true'*) ;;
+    *) finish "failed: the install request was refused: $accepted" ;;
+esac
+
+# Then wait on /api/state, which the page polls too, reporting each phase as it
+# changes. The phase is the first field of the state object, so it is matched at the
+# start of the line: the events that follow it carry phase names of their own.
+last=""
+waited=0
+while [ "$waited" -lt 3000 ]; do
+    state=$(api GET /api/state)
+    phase=$(printf '%s' "$state" | sed -n 's/^{"phase":"\([a-z-]*\)".*/\1/p')
+    if [ "$phase" != "$last" ]; then
+        say phase "${phase:-unreadable}"
+        last=$phase
+    fi
+    case "$phase" in
+        done) finish "done" ;;
+        failed)
+            say error "$(printf '%s' "$state" | sed -n 's/^{"phase":"failed","error":"\(.*\)","events".*/\1/p')"
+            finish "failed: see the error line above"
+            ;;
+    esac
+    sleep 5
+    waited=$((waited + 5))
+done
+say state "$(printf '%s' "$state" | tail -c 800)"
+finish "failed: still in phase '$last' after $waited seconds"

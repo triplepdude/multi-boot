@@ -1,0 +1,25 @@
+# Install onto the disk named on the kernel command line, through the installer's API.
+#
+# Gated on `oubliette.selftest.install` being on the kernel command line, and so inert on
+# every boot but the one tests/image_boot.sh arranges: it erases the disk it is given.
+# Separate from oubliette-selftest.service rather than a stage of it because this one
+# takes as long as an install takes, and a self-test that reports four facts in a few
+# seconds should keep a timeout that says so.
+[Unit]
+Description=oubliette installer self-test: install through the API
+ConditionKernelCommandLine=oubliette.selftest.install
+After=oubliette-selftest.service oubliette-installer.service
+Wants=oubliette-installer.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/oubliette-selftest-install
+StandardOutput=journal+console
+StandardError=journal+console
+# The script bounds its own wait at fifty minutes and powers the machine off; this is
+# the backstop for the script itself hanging.
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=multi-user.target

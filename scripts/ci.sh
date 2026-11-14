@@ -5,7 +5,8 @@
 #
 # GitHub Actions is metered on a private repository, and a full run of that workflow is
 # about thirty minutes of runner time -- twenty-three of them the image job, which
-# bootstraps a Debian system and boots it twice under emulated firmware. A month's free
+# bootstraps a Debian system and boots it three times under emulated firmware -- the
+# third time as a stick it installed from inside the second. A month's free
 # allowance is about sixty-six pushes of that shape, and when it ran out nothing ran at
 # all. This is the same checking without the meter.
 #

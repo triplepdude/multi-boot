@@ -2,8 +2,9 @@
 # Boot the installer image under real UEFI firmware and check it comes up.
 #
 # The image is what a user actually runs, so "it builds" is not the claim worth
-# testing. What matters is the chain from firmware to a working installer, and this
-# checks it in two runs because no single run can cover both ends honestly.
+# testing. What matters is the chain from firmware to a working installer to a stick
+# that boots, and this checks it in three runs because no single run can cover all of
+# that honestly.
 #
 # Run 1 -- the boot chain, through the firmware, exactly as a stick boots:
 #   1. the firmware finds /EFI/BOOT/BOOTX64.EFI in the appended ESP -> GRUB appears
@@ -11,22 +12,32 @@
 #   3. the kernel boots and live-boot finds the squashfs            -> systemd starts
 #
 # Run 2 -- what the booted system does, with the kernel and initramfs taken out of
-# the image and an extra kernel argument added:
+# the image and two kernel arguments added:
 #   4. the installer's server answers on loopback
 #   5. the API serves the catalog
 #   6. a request without the per-run token, and one from a foreign origin, are refused
 #   7. disk enumeration blocks the live medium and offers the blank disk
 #   8. device firmware is present, NetworkManager is up, a DRM device exists
+#   9. the installer, asked through its own API the way the page asks, takes the blank
+#      disk from nothing to a provisioned stick carrying a small test image
 #
-# The split is because GRUB owns the kernel command line in run 1, so there is no way
-# to ask for the self-test; and adding a test entry to the shipped menu would mean the
-# image under test was not the image that ships. Run 2 therefore gives up testing GRUB
-# in exchange for being able to ask the running system questions -- using the command
-# line out of the image's own menu, so what it boots is still what ships. Neither run
-# modifies the image.
+# Run 3 -- that stick, under the firmware, as the USB stick it would be:
+#  10. GRUB comes up from the ESP the installer wrote, with the menu it generated
+#  11. the default entry finds the payload by UUID, loopback-mounts the unmodified
+#      image and sources the image's own loopback.cfg
 #
-# Needs root, qemu-system-x86_64, OVMF and a built image. Skips otherwise unless
-# OUBLIETTE_REQUIRE_IMAGE=1.
+# The split between 1 and 2 is because GRUB owns the kernel command line in run 1, so
+# there is no way to ask for the self-test; and adding a test entry to the shipped menu
+# would mean the image under test was not the image that ships. Run 2 therefore gives
+# up testing GRUB in exchange for being able to ask the running system questions --
+# using the command line out of the image's own menu, so what it boots is still what
+# ships. Run 3 exists because 9 only says the installer believes it finished: the
+# planner, the provisioner and the menu generator are each tested on their own, and
+# what none of that answers is whether the disk the installer leaves behind boots.
+# No run modifies the image.
+#
+# Needs root, qemu-system-x86_64, OVMF, xorriso, mkfs.ext4 and a built image. Skips
+# otherwise unless OUBLIETTE_REQUIRE_IMAGE=1.
 
 set -eu
 
@@ -38,7 +49,13 @@ OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 # which failures stop being about the image and start being about memory.
 MEMORY="${OUBLIETTE_IMAGE_MEMORY:-2048}"
 BOOT_TIMEOUT="${OUBLIETTE_IMAGE_BOOT_TIMEOUT:-180}"
-PROBE_TIMEOUT="${OUBLIETTE_IMAGE_PROBE_TIMEOUT:-420}"
+# Run 2's whole budget: boot, the self-test's questions, and the install, after which
+# the machine powers itself off -- so a run that works ends well inside this, and only
+# one that wedges runs it out. The install is Argon2id at the shipped cost for every
+# keyslot, under emulation, which is where the minutes go.
+PROBE_TIMEOUT="${OUBLIETTE_IMAGE_PROBE_TIMEOUT:-2700}"
+# Run 3 is GRUB alone, which is quick even emulated; the stub kernel never boots.
+STICK_TIMEOUT="${OUBLIETTE_IMAGE_STICK_TIMEOUT:-120}"
 
 require() {
     if [ "${OUBLIETTE_REQUIRE_IMAGE:-}" = "1" ]; then
@@ -50,7 +67,7 @@ require() {
 }
 
 [ "$(id -u)" = "0" ] || require "not root"
-for t in qemu-system-x86_64 xorriso mkfs.vfat mcopy; do
+for t in qemu-system-x86_64 xorriso mkfs.vfat mcopy mkfs.ext4; do
     command -v "$t" >/dev/null 2>&1 || require "$t is not installed"
 done
 [ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
@@ -78,9 +95,33 @@ fail() {
 }
 saw() { console | grep -qF "$1"; }
 
-# A blank disk for the installer to find. Without one, "does it refuse the live medium
-# but still offer a real target" has nothing to assert against.
+# A blank disk for the installer to find, and then to write. Without one, "does it
+# refuse the live medium but still offer a real target" has nothing to assert against.
 truncate -s 8G "$WORK/target.img"
+
+# And an image for it to install: the same casper-shaped stub tests/qemu_boot.sh boots,
+# carrying its own loopback.cfg, so the hand-off into it can be seen from the console.
+# It travels on a disk of its own, labeled for the install stage to find by name rather
+# than by whatever device letter QEMU's attachment order produced. A file on a
+# filesystem rather than the ISO as a raw disk, because the installer examines a path
+# and refuses anything that is not a regular file -- right for an installer, so this
+# accommodates it.
+mkdir -p "$WORK/isos" "$WORK/tree/casper" "$WORK/tree/boot/grub" "$WORK/tree/EFI/BOOT"
+echo stub > "$WORK/tree/casper/vmlinuz"
+echo stub > "$WORK/tree/casper/initrd"
+echo stub > "$WORK/tree/casper/filesystem.squashfs"
+cat > "$WORK/tree/boot/grub/loopback.cfg" <<'CFG'
+menuentry "OUBLIETTE-LOOPBACK-REACHED" {
+    linux /casper/vmlinuz iso-scan/filename=${iso_path} --- quiet
+    initrd /casper/initrd
+}
+CFG
+dd if=/dev/zero of="$WORK/tree/EFI/BOOT/BOOTX64.EFI" bs=1k count=32 status=none
+xorriso -as mkisofs -quiet -V "Oubliette Test Image" -o "$WORK/isos/test.iso" "$WORK/tree" \
+    2>/dev/null || fail "could not build the test ISO"
+truncate -s 64M "$WORK/isos.img"
+mkfs.ext4 -q -L OUBLIETTE_ISOS -d "$WORK/isos" "$WORK/isos.img" >/dev/null 2>&1 ||
+    fail "could not put the test ISO on a disk for the installer to read"
 
 # QEMU's exit code is not the verdict. The image is an installer waiting for someone,
 # so it never shuts down by itself and a timeout is the expected end of a good run;
@@ -101,7 +142,7 @@ run_qemu() {
         -device usb-ehci,id=ehci \
         -device usb-storage,bus=ehci.0,drive=usbstick \
         -drive file="$WORK/target.img",format=raw,if=none,id=target \
-        -device virtio-blk-pci,drive=target \
+        -device virtio-blk-pci,drive=target,serial=OUBLIETTE-TARGET \
         -device virtio-gpu-pci \
         -netdev user,id=net0 \
         -device virtio-net-pci,netdev=net0 \
@@ -242,17 +283,25 @@ ok "using the image's own command line: $SHIPPED"
 #     machine shut down at 45 seconds.
 #   - Run in the foreground instead, it blocks the unit the boot is waiting on.
 #
+# The install stage is a second unit on the same gate pattern, named the target by the
+# stable name udev gives the serial set above, so it cannot depend on which disk came
+# up as vda. It powers the machine off when it is done, which is what ends this run.
+#
 # `plymouth.enable=0` keeps the splash from taking the console, and the extra
-# `console=ttyS0` is last so it becomes /dev/console and the unit's output lands on
+# `console=ttyS0` is last so it becomes /dev/console and the units' output lands on
 # the serial port this script reads. The shipped line names tty0 last, which is right
 # for a screen.
 APPEND="$(printf '%s' "$SHIPPED" | sed 's/\bquiet\b//; s/\bsplash\b//')"
-APPEND="$APPEND oubliette.selftest=1 plymouth.enable=0 console=ttyS0,115200"
+APPEND="$APPEND oubliette.selftest=1"
+APPEND="$APPEND oubliette.selftest.install=/dev/disk/by-id/virtio-OUBLIETTE-TARGET"
+APPEND="$APPEND plymouth.enable=0 console=ttyS0,115200"
 
 run_qemu "$PROBE_TIMEOUT" \
     -kernel "$WORK/vmlinuz" \
     -initrd "$WORK/initrd.img" \
-    -append "$APPEND"
+    -append "$APPEND" \
+    -drive file="$WORK/isos.img",format=raw,if=none,id=isos \
+    -device virtio-blk-pci,drive=isos
 
 saw "oubliette-selftest" || fail "oubliette-selftest.service never ran"
 
@@ -396,5 +445,86 @@ case "$(exp kiosk)" in
     *)                 fail "the kiosk browser is '$(exp kiosk)'; see the console above" ;;
 esac
 
+# ========================================== still run 2: the install, as it reported it
+# oubliette-selftest-install.service ran after the self-test, in the same boot, and
+# powered the machine off when it had a verdict. Its lines have the self-test's shape
+# with its own prefix, and are read the same way.
+inst() { console | sed -n "s/^.*oubliette-selftest-install $1: \\(.*\\)\$/\\1/p" | tail -1; }
+
+saw "oubliette-selftest-install:" || fail "oubliette-selftest-install.service never ran"
+case "$(inst probe)" in
+    *'"recipe":"casper"'*) ok "the installer examined the test image and recognized casper" ;;
+    *) fail "the installer did not recognize the test image: $(inst probe)" ;;
+esac
+# The OS's own container is named for the image, then the decoy, then the duress
+# passphrase that opens it: the three kinds of thing the vault can hold.
+case "$(inst containers)" in
+    *test*decoy*duress*) ok "the plan has the image's own container, a decoy and a duress passphrase" ;;
+    *) fail "the plan did not name the expected containers: $(inst containers)" ;;
+esac
+case "$(inst accepted)" in
+    *'"started":true'*) ok "the install request was accepted" ;;
+    *) fail "the install request was refused: $(inst accepted)" ;;
+esac
+phases=$(console | sed -n 's/^.*oubliette-selftest-install phase: \(.*\)$/\1/p' | tr '\n' ' ')
+case "$(inst install)" in
+    done) ok "the install ran to completion through the API (phases: ${phases% })" ;;
+    *) fail "the install did not finish: $(inst install)
+phases seen: ${phases% }
+$(inst error)" ;;
+esac
+
+# ===================================================== run 3: the stick it left behind
+# What tests/qemu_boot.sh asks of a stick the command-line tool provisioned is asked
+# here of one the installer did, from inside the image: GRUB comes up from the ESP it
+# wrote, the menu it generated names the image, GRUB finds the payload by UUID, and
+# the default entry loopback-mounts the unmodified image and sources its own
+# loopback.cfg. The stub kernel in the test image is not expected to boot; the hand-off
+# is the claim, because it is the mechanism everything else here rests on.
 echo
-echo "$checks checks passed: the installer image boots under UEFI firmware and comes up."
+echo "run 3: booting the disk the installer wrote, as a USB stick, through the firmware"
+cp "$OVMF_VARS" "$WORK/vars.fd"
+: > "$LOG"
+set +e
+timeout "$STICK_TIMEOUT" qemu-system-x86_64 \
+    -machine q35,accel=tcg \
+    -m 1024 \
+    -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE" \
+    -drive if=pflash,format=raw,unit=1,file="$WORK/vars.fd" \
+    -drive file="$WORK/target.img",format=raw,if=none,id=stick \
+    -device qemu-xhci \
+    -device usb-storage,drive=stick \
+    -serial "file:$LOG" \
+    -display none \
+    -no-reboot \
+    2>"$WORK/qemu.err"
+_rc=$?
+set -e
+if [ "$_rc" -ne 0 ] && [ "$_rc" -ne 124 ]; then
+    echo "qemu exited $_rc" >&2
+    [ -s "$WORK/qemu.err" ] && cat "$WORK/qemu.err" >&2
+    fail "qemu did not run for the installed stick"
+fi
+[ -s "$LOG" ] || fail "the installed stick wrote nothing to the serial console at all"
+
+saw "GNU GRUB" || fail "the firmware never loaded BOOTX64.EFI from the stick the installer wrote"
+ok "the firmware loaded GRUB from the ESP the installer wrote"
+saw "Oubliette Test Image" || fail "the installed menu does not name the image, so grub.cfg was not found or not parsed"
+ok "GRUB loaded the menu the installer generated, and it names the image"
+saw "Shut down" || fail "the installed menu is incomplete"
+ok "the installed menu rendered in full"
+if saw "not found"; then
+    fail "GRUB could not find the image on the installed stick: the payload was not located by UUID"
+fi
+ok "GRUB located the installed payload partition by UUID and found the image"
+saw "OUBLIETTE-LOOPBACK-REACHED" ||
+    fail "the image's own loopback.cfg was never sourced from the installed stick: the loopback hand-off failed"
+ok "GRUB loopback-mounted the unmodified image from the installed stick and sourced its own loopback.cfg"
+if console | grep -q "error:"; then
+    console | grep -o "error:[^ ]* [^|]\{0,60\}" | head -3 >&2
+    fail "the installed stick's boot chain reported an error"
+fi
+ok "the installed stick's boot chain reported no errors"
+
+echo
+echo "$checks checks passed: the installer image boots under UEFI firmware, installs a stick through its own API, and that stick boots."
