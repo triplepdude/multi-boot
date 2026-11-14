@@ -17,7 +17,8 @@
 #      the stick can brute-force the duress password offline cheaply -- and once they
 #      have it, they know it is a duress password. Here the passphrase is checked by
 #      deriving an argon2id key and trying to unseal a vault slot, which is the same
-#      work as a real unlock.
+#      work as a real unlock -- and it is done exactly once per passphrase, whatever
+#      the role turns out to be, so the time this takes says nothing about the role.
 #
 #   2. Kali's /etc/cryptsetup-nuke-password/password_hash sits in cleartext in the
 #      unencrypted initramfs on /boot. Its mere presence advertises that a nuke
@@ -77,25 +78,30 @@ main() {
         return 0
     fi
 
-    # The helper probes the vault and prints the role it found, or nothing. It is given
-    # the passphrase on stdin, never as an argument, because argv is world-readable
-    # through /proc.
-    role=$(printf '%s' "$pass" | "$OUBLIETTE_UNLOCK" --config "$OUBLIETTE_CONF" --print-role 2>/dev/null || true)
-
-    case "$role" in
-    duress)
-        # Scrub first, so that an interruption the moment anything appears on screen
-        # still leaves the revocation done. Output is discarded: a duress unlock must
-        # look exactly like a normal one to anyone watching.
-        printf '%s' "$pass" | "$OUBLIETTE_UNLOCK" --config "$OUBLIETTE_CONF" --execute-duress \
-            >/dev/null 2>&1 || true
-        ;;
-    *)
-        # Normal, decoy, read-only, or no match at all: nothing to do here. A wrong
-        # passphrase is handled by whatever asked for it, with the same message it
-        # would have given anyway.
-        ;;
-    esac
+    # One call to the helper, the same call for every passphrase, whatever its role.
+    #
+    # This used to be two steps: `--print-role` first, and `--execute-duress` only when
+    # the role it printed was duress. Each of those is a full Argon2id derivation at the
+    # vault's cost -- 256 MiB and several hundred milliseconds on hardware, seconds
+    # under emulation -- so a duress passphrase took about twice as long to come back
+    # from this prompt as any other passphrase typed at it, which is a timing tell to
+    # anyone holding a watch, and docs/DURESS.md says there is none.
+    #
+    # `--execute-duress` on its own already does everything the two calls did: it
+    # derives once, probes every slot, scrubs the others only when the slot it opened is
+    # a duress one, and is a silent no-op for a normal, decoy or read-only role. A
+    # passphrase that matches nothing makes it exit non-zero with no message, which is
+    # the right outcome here too: whatever asked for the passphrase will fail to unlock
+    # with it and say so in its own words. So one call does the whole job, and every
+    # passphrase pays the same price.
+    #
+    # Output is discarded on both streams: the helper reports a missing or malformed
+    # configuration and a missing partition on stderr, and anything that appears on
+    # the screen for one passphrase and not another is the tell this script exists to
+    # avoid. The passphrase goes on stdin, never as an argument, because argv is
+    # world-readable through /proc.
+    printf '%s' "$pass" | "$OUBLIETTE_UNLOCK" --config "$OUBLIETTE_CONF" --execute-duress \
+        >/dev/null 2>&1 || true
 
     # Always emit the passphrase the user typed. The caller unlocks with it, or fails
     # to, exactly as it would without us.

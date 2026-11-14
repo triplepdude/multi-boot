@@ -454,7 +454,10 @@ mod tests {
 
     #[test]
     fn role_names_are_the_hooks_interface() {
-        // boot/initramfs/oubliette-askpass matches on the exact string "duress".
+        // tests/initramfs_sandbox.sh and tests/duress_e2e.sh match on these exact
+        // strings through `--print-role`. The boot scripts themselves do not: the
+        // askpass hands every passphrase to `--execute-duress` without asking for the
+        // role, and the hooks call `--open`, so nothing on the stick branches on them.
         assert_eq!(role_name(Role::Duress), "duress");
         assert_eq!(role_name(Role::Normal), "normal");
         assert_eq!(role_name(Role::Decoy), "decoy");

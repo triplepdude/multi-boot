@@ -89,9 +89,11 @@ oubliette_unlock_loop() {
         # on the `--open` path nothing behaves differently for a duress passphrase. The
         # scrub is the helper's and it is silent, and `execute_duress` cannot fail once
         # `probe_all` has succeeded on the same buffer, so there is no message that
-        # appears only for a duress passphrase. The askpass's separate
-        # `--execute-duress` call keeps its own redirect, because that one really does
-        # run only for duress.
+        # appears only for a duress passphrase. The askpass's `--execute-duress` call
+        # keeps its own redirect for a different reason: it runs where the distribution
+        # asked for the passphrase, and the helper's own error messages -- a missing
+        # partition, a malformed boot.conf -- would be the one thing on that screen the
+        # unmodified askpass never prints.
         if oubliette_prompt "Passphrase for encrypted persistence: " |
             "$_oubliette_helper" --config "$_oubliette_conf" --open \
                 --mapper "$_oubliette_mapper" > /dev/null; then

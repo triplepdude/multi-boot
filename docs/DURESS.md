@@ -363,7 +363,13 @@ both boot paths**:
   duress passphrase, deliberately: it is readable on the stick, so anything it branched
   on would advertise the feature.
 - `boot/initramfs/oubliette-askpass` runs `--execute-duress` where the *distribution*
-  prompts for a LUKS passphrase rather than this project doing it.
+  prompts for a LUKS passphrase rather than this project doing it -- once, for every
+  passphrase typed, whatever its role. It used to ask the helper for the role first and
+  call `--execute-duress` only when the answer was duress, and since each call is a
+  full Argon2id derivation, a duress passphrase took about twice as long to come back
+  from the prompt as any other: a timing tell. `--execute-duress` alone probes once,
+  scrubs only for a duress role and is a silent no-op otherwise, so one call is the
+  whole check and every passphrase pays the same price.
 
 `tests/duress_e2e.sh` drives the whole chain through the real static musl helper, and
 `tests/askpass_hook.sh` drives the diversion against a stubbed one.
