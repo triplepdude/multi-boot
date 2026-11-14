@@ -211,13 +211,22 @@ it is `cryptsetup-nuke-password`: a POSIX shell wrapper that **diverts
 `/etc/cryptsetup-nuke-password/password_hash`, and on a match runs
 `cryptsetup --batch-mode erase "$CRYPTTAB_SOURCE"`.
 
-**The hook point is the good idea, and we use it.** Every initramfs that unlocks a LUKS
-volume asks for a passphrase somehow, so wrapping the prompt works without patching
-cryptsetup and without a custom initramfs. It also solves a problem that had no other
-clean answer here: Fedora's live initrd ships no `cryptsetup` binary at all, only
-`libcryptsetup.so.12` and `systemd-cryptsetup`, so a hook that tried to call
-`cryptsetup luksOpen` would have nothing to call. `boot/initramfs/oubliette-askpass` is that
-diversion, and `tests/askpass_hook.sh` drives it against a stubbed helper.
+**The hook point is the good idea, and we use it where it exists.** Where a
+distribution's own initramfs asks for a LUKS passphrase, wrapping the prompt works
+without patching cryptsetup and without a custom initramfs.
+`boot/initramfs/oubliette-askpass` is that diversion, and `tests/askpass_hook.sh` drives
+it against a stubbed helper. But the hook point is Debian's, not everyone's:
+`/lib/cryptsetup/askpass` is the `cryptsetup-initramfs` helper, called by its cryptroot
+scripts inside an initramfs built by initramfs-tools. dracut never calls
+`/lib/cryptsetup/askpass` — its crypt module prompts through `systemd-ask-password` and
+cryptsetup's own tty prompt, and the word appears in none of the modules dracut 060
+ships — so on Fedora and RHEL the diversion has nothing to divert, and this project's
+dracut module used to install it anyway, two files nothing ever ran, under a comment
+that credited them with the duress check. On that family the check is the helper's
+own: `oubliette-unlock --open`, which the initqueue hook calls, applies the policy
+before it maps anything. That is also what makes Fedora's live initrd workable at all,
+since it ships no `cryptsetup` binary — only `libcryptsetup.so.12` and
+`systemd-cryptsetup` — and probing the vault and scrubbing it need none.
 
 **Four places the Kali design leaks, and what is done differently here.** These are not
 criticisms of the people who wrote it — it is a pragmatic tool built after upstream
@@ -363,7 +372,10 @@ both boot paths**:
   duress passphrase, deliberately: it is readable on the stick, so anything it branched
   on would advertise the feature.
 - `boot/initramfs/oubliette-askpass` runs `--execute-duress` where the *distribution*
-  prompts for a LUKS passphrase rather than this project doing it -- once, for every
+  prompts for a LUKS passphrase rather than this project doing it -- which is
+  initramfs-tools' `cryptsetup-initramfs`, the only family with a
+  `/lib/cryptsetup/askpass` to divert; dracut applies the policy through the first
+  bullet alone. Once, for every
   passphrase typed, whatever its role. It used to ask the helper for the role first and
   call `--execute-duress` only when the answer was duress, and since each call is a
   full Argon2id derivation, a duress passphrase took about twice as long to come back

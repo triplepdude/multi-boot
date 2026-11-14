@@ -5,8 +5,21 @@
 # POSIX sh because dracut sources these with bash and provides bash-only helpers
 # (inst, inst_hook, inst_simple).
 #
-# Three things are installed: the askpass diversion that performs the duress check, an
-# initqueue hook in the settled queue, and the prompt loop that hook sources.
+# Three things are installed: an initqueue hook in the settled queue, the prompt loop
+# that hook sources, and the helper with its boot.conf.
+#
+# Not installed, and it used to be: a diversion of /lib/cryptsetup/askpass, with the
+# distribution's binary moved to askpass.real and boot/initramfs/oubliette-askpass in its
+# place, described here as "the duress check, at the point a passphrase is typed". That
+# path is Debian's. /lib/cryptsetup/askpass is cryptsetup-initramfs's helper and is
+# called by its cryptroot scripts inside an initramfs-tools initramfs; dracut has no
+# such file and calls no such path -- its crypt module prompts through
+# systemd-ask-password and cryptsetup's own tty prompt, and grep over every module
+# shipped with dracut 060 finds the word askpass nowhere. So in a dracut initramfs the
+# diversion was two files nothing ever ran, and the claim that it performed the duress
+# check there was false. The duress policy on this family is applied by the helper
+# itself: `--open`, which the initqueue hook calls through prompt.sh, scrubs the other
+# slots before it maps anything when the passphrase it matched is a duress one.
 #
 # The settled queue is the one stage that is early enough, and this used to be wrong.
 # dmsquash-live-root is itself a settled initqueue job -- `dmsquash-live-genrules.sh`
@@ -45,22 +58,17 @@ install() {
     # both being installed, so everything was in place except the one file that asks
     # the question.
     #
-    # Unconditional, like the hook it belongs to. prompt.sh ships beside this file, as
-    # oubliette-askpass does.
+    # Unconditional, like the hook it belongs to. prompt.sh ships beside this file in
+    # boot/initramfs.
     inst_simple "$moddir/prompt.sh" /usr/lib/oubliette/prompt.sh
 
-    # The duress check, at the point a passphrase is typed.
+    # The helper, which recovers the header from the vault and applies the duress
+    # policy itself on `--open`, and the configuration that tells it where the stick is.
     if [[ -x /usr/lib/oubliette/oubliette-unlock ]]; then
         inst_simple /usr/lib/oubliette/oubliette-unlock /usr/lib/oubliette/oubliette-unlock
     fi
     if [[ -r /etc/oubliette/boot.conf ]]; then
         inst_simple /etc/oubliette/boot.conf /etc/oubliette/boot.conf
-    fi
-
-    # Divert askpass if the distro ships one.
-    if [[ -x /lib/cryptsetup/askpass ]]; then
-        inst_simple /lib/cryptsetup/askpass /lib/cryptsetup/askpass.real
-        inst_simple "$moddir/oubliette-askpass" /lib/cryptsetup/askpass
     fi
 
     # stty, for suppressing echo without a termios call.

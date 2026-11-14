@@ -341,7 +341,10 @@ wrong:
 
 Nothing in the archive branches on a duress passphrase. It is readable on the stick
 without any passphrase at all, so anything there that treated one differently would
-advertise the feature; the policy is the helper's, applied on `--open`.
+advertise the feature; the policy is the helper's, applied on `--open`. That is the
+whole of the duress check on the dracut family: the `/lib/cryptsetup/askpass`
+diversion described in [DURESS.md](DURESS.md) is Debian's cryptsetup-initramfs hook
+point, which dracut never calls, and the dracut module no longer installs it.
 
 `tests/initramfs_archive.sh` hands the archive to GNU cpio, then unpacks it into a
 chroot and runs the casper hook there with the absolute paths it will have at boot.

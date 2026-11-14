@@ -40,9 +40,13 @@
 //!
 //! The askpass diversion. `boot/initramfs/oubliette-askpass` works by moving
 //! `/lib/cryptsetup/askpass` aside and taking its place, and an archive cannot move a
-//! file it has not read. It is installed by the dracut module at build time, where that
-//! is possible, and it is not needed here: the hooks prompt for themselves and the
-//! helper applies the duress policy on `--open`.
+//! file it has not read. It is not needed here either: the hooks prompt for themselves
+//! and the helper applies the duress policy on `--open`. Nor does the dracut module
+//! install it any more. `/lib/cryptsetup/askpass` is Debian's cryptsetup-initramfs
+//! helper, called by its cryptroot scripts inside an initramfs-tools initramfs; dracut
+//! never calls that path, so the diversion the module used to install there was two
+//! files nothing ran, and `the_dracut_module_installs_no_askpass_diversion` below
+//! keeps it out.
 
 use crate::cpio::{self, Entry};
 
@@ -626,6 +630,66 @@ mod tests {
             DRACUT_HOOK.contains("/run/oubliette/asked"),
             "the hook has no memory of having asked, so a refused passphrase would be \
              asked for again on every pass of the queue"
+        );
+    }
+
+    #[test]
+    fn the_dracut_module_installs_no_askpass_diversion() {
+        /* The module's header said three things were installed, the first of them "the
+         * askpass diversion that performs the duress check", and its install() moved
+         * /lib/cryptsetup/askpass to askpass.real and put oubliette-askpass in its
+         * place. /lib/cryptsetup/askpass is Debian's: the cryptsetup-initramfs package
+         * ships it and its cryptroot scripts call it, inside an initramfs built by
+         * initramfs-tools. dracut has no such file and calls no such path -- its crypt
+         * module prompts through systemd-ask-password and cryptsetup's own tty prompt,
+         * and a grep over every module shipped with dracut 060 finds "askpass" in none
+         * of them. So the diversion was dead weight in a dracut initramfs, and the
+         * sentence that said it performed the duress check there was false: on that
+         * family the policy is applied by the helper's `--open`, which the initqueue
+         * hook calls.
+         *
+         * Read from the file rather than embedded, because the module is not part of
+         * the archive this crate builds; comments are stripped first, since the header
+         * now explains exactly this and names the path. */
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let module = std::fs::read_to_string(root.join("boot/initramfs/dracut-module-setup.sh"))
+            .expect("boot/initramfs/dracut-module-setup.sh is readable");
+        let code: String = module
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code.contains("askpass"),
+            "the dracut module installs a /lib/cryptsetup/askpass diversion, which dracut \
+             never calls: it is Debian's cryptsetup-initramfs helper, and a dracut \
+             initramfs has no such path to divert"
+        );
+        // What it does install, so the removal above cannot be a removal of everything.
+        for needed in [
+            "inst_hook initqueue/settled 00",
+            "/usr/lib/oubliette/prompt.sh",
+            "/usr/lib/oubliette/oubliette-unlock",
+            "/etc/oubliette/boot.conf",
+        ] {
+            assert!(
+                code.contains(needed),
+                "the dracut module no longer installs {needed}, which the unlock needs"
+            );
+        }
+        // And the document that describes the duress policy says where it is applied
+        // on this family, rather than crediting a wrapper that never runs there.
+        // Whitespace collapsed first, because Markdown wraps the sentence wherever the
+        // line happens to end.
+        let doc = std::fs::read_to_string(root.join("docs/DURESS.md"))
+            .expect("docs/DURESS.md is readable")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            doc.contains("dracut never calls `/lib/cryptsetup/askpass`"),
+            "docs/DURESS.md no longer says that dracut never calls the askpass path, so a \
+             reader would credit the diversion with a check it does not perform there"
         );
     }
 
