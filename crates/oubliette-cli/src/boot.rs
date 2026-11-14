@@ -291,6 +291,37 @@ pub fn check_unlock_helper(
     manifest: &PublicManifest,
     persistence_partition: u32,
 ) -> Result<PathBuf, BootInstallError> {
+    Ok(build_archive(given, manifest, PREFLIGHT_UUID, persistence_partition)?.helper)
+}
+
+/// The initramfs archive, with the helper it was built from and the `boot.conf` in it.
+struct UnlockArchive {
+    /// Where the helper was found, resolved once.
+    helper: PathBuf,
+    /// The `boot.conf` the hooks source. It goes onto the ESP on its own as well, and
+    /// this is the copy that went into the archive, so the two cannot differ.
+    boot_conf: String,
+    /// The cpio archive the persistence entries append to the distribution's initrd.
+    bytes: Vec<u8>,
+}
+
+/// Resolve the helper, read it and build the archive, touching no device.
+///
+/// One function behind both [`check_unlock_helper`] and [`install`], so what the
+/// pre-flight proves is what the install then does: the same resolution, the same read
+/// and the same refusals from `initramfs::archive`. Each of those is decided by the host
+/// alone -- the helper is not installed, or the file at the path given is not an ELF
+/// binary -- and nothing about the stick changes the answer, which is what makes it
+/// safe to ask before anything is written and wrong to ask after.
+fn build_archive(
+    given: Option<&Path>,
+    manifest: &PublicManifest,
+    payload_uuid: &str,
+    persistence_partition: u32,
+) -> Result<UnlockArchive, BootInstallError> {
+    // Without the archive the persistence entries refuse to boot, by design: see the
+    // comment in oubliette_boot::entry about why refusing beats a RAM overlay nobody is
+    // told about. So a missing helper is an error here rather than a warning.
     let helper = match given {
         Some(path) => path.to_path_buf(),
         None => find_unlock_helper().ok_or(BootInstallError::NoUnlockHelper)?,
@@ -299,10 +330,14 @@ pub fn check_unlock_helper(
         what: helper.display().to_string(),
         source,
     })?;
-    let boot_conf = boot_conf(manifest, PREFLIGHT_UUID, persistence_partition)?;
-    oubliette_boot::initramfs::archive(&helper_bytes, &boot_conf)
+    let boot_conf = boot_conf(manifest, payload_uuid, persistence_partition)?;
+    let bytes = oubliette_boot::initramfs::archive(&helper_bytes, &boot_conf)
         .map_err(|e| BootInstallError::Archive(e.to_string()))?;
-    Ok(helper)
+    Ok(UnlockArchive {
+        helper,
+        boot_conf,
+        bytes,
+    })
 }
 
 /// Prove `grub-mkimage` can build the image, while nothing has been written.
@@ -342,6 +377,12 @@ pub fn check_grub_modules<R: Runner>(
 /// GRUB locates the payload by UUID so the menu does not depend on which device number
 /// the firmware gave the stick, and dracut's `iso-scan` searches `/dev/disk/by-uuid/*`
 /// and nothing else.
+///
+/// Everything that can be refused from the host alone is refused before the first
+/// write: the menu is generated, the unlock helper is resolved and read and the
+/// initramfs archive is built from it, and only then does anything go onto the ESP. A
+/// missing or non-ELF helper therefore leaves the ESP exactly as it was. It used to
+/// leave it half-written -- see the comment at the archive below.
 #[allow(
     clippy::too_many_arguments,
     reason = "installing a boot chain needs the device, the catalog and where things go"
@@ -358,6 +399,28 @@ pub fn install<R: Runner>(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, BootInstallError> {
     let cfg = oubliette_boot::generate(manifest, &menu_options(payload_fs_uuid, iso_dir))?;
+
+    // The archive first, before anything is written. It was last: fat_mkdir and three
+    // fat_copy calls -- BOOTX64.EFI, grub.cfg, boot.conf -- had gone to the device
+    // before find_unlock_helper ran and before initramfs::archive could refuse a file
+    // that is not an ELF binary, and the two ways this fails are decided by the host
+    // alone. Either left the ESP half-written: a menu whose persistence entries load
+    // /EFI/oubliette/oubliette.img, and that archive not (re)written, on a stick that
+    // was consistent a moment earlier. provision() pre-flights the helper for this
+    // reason before its first destructive step, but every caller ends here, and a
+    // `boot-install` run by hand went through no such pre-flight. Nothing in this call
+    // touches the device.
+    let archive = build_archive(
+        unlock_helper,
+        manifest,
+        payload_fs_uuid,
+        persistence_partition,
+    )?;
+    progress(&format!(
+        "built the initramfs archive from {} ({} bytes)",
+        archive.helper.display(),
+        archive.bytes.len()
+    ));
 
     progress("building the GRUB EFI binary from source modules");
     let efi = scratch.reserve("bootx64.efi", 0);
@@ -384,46 +447,29 @@ pub fn install<R: Runner>(
     )?;
 
     // boot.conf, for the initramfs hooks. The format has one definition, in
-    // oubliette_unlock::config, because the helper parses it and the shell hooks source it.
+    // oubliette_unlock::config, because the helper parses it and the shell hooks source
+    // it; this is the copy the archive above carries, so the two cannot differ.
     progress(&format!("installing {BOOT_CONF_PATH}"));
-    let boot_conf = boot_conf(manifest, payload_fs_uuid, persistence_partition)?;
     let conf_file = scratch
-        .put("boot.conf", boot_conf.as_bytes())
+        .put("boot.conf", archive.boot_conf.as_bytes())
         .map_err(|source| BootInstallError::Io {
             what: "boot.conf".into(),
             source,
         })?;
     sys.fat_copy(esp_device, conf_file.path(), BOOT_CONF_PATH)?;
 
-    // The archive the persistence entries append to the distribution's initrd. Without
-    // it those entries refuse to boot, by design: see the comment in
-    // oubliette_boot::entry about why refusing beats a RAM overlay nobody is told
-    // about. So a missing helper is an error here rather than a warning.
-    let helper = match unlock_helper {
-        Some(path) => path.to_path_buf(),
-        None => find_unlock_helper().ok_or(BootInstallError::NoUnlockHelper)?,
-    };
-    progress(&format!(
-        "building the initramfs archive from {}",
-        helper.display()
-    ));
-    let helper_bytes = std::fs::read(&helper).map_err(|source| BootInstallError::Io {
-        what: helper.display().to_string(),
-        source,
-    })?;
-    let archive = oubliette_boot::initramfs::archive(&helper_bytes, &boot_conf)
-        .map_err(|e| BootInstallError::Archive(e.to_string()))?;
-    let archive_file =
-        scratch
-            .put("oubliette.img", &archive)
-            .map_err(|source| BootInstallError::Io {
-                what: "oubliette.img".into(),
-                source,
-            })?;
+    // The archive the persistence entries append to the distribution's initrd, built
+    // above before the first write.
+    let archive_file = scratch
+        .put("oubliette.img", &archive.bytes)
+        .map_err(|source| BootInstallError::Io {
+            what: "oubliette.img".into(),
+            source,
+        })?;
     progress(&format!(
         "installing {} ({} bytes)",
         oubliette_boot::initramfs::ARCHIVE_ESP_PATH,
-        archive.len()
+        archive.bytes.len()
     ));
     sys.fat_copy(
         esp_device,
@@ -844,6 +890,68 @@ mod tests {
             last_mmd < first_copy,
             "copied into a directory before creating it: {lines:?}"
         );
+    }
+
+    #[test]
+    fn a_helper_that_cannot_be_archived_is_refused_before_the_esp_is_touched() {
+        /* install() wrote the ESP first and read the helper last. fat_mkdir and three
+         * fat_copy calls -- BOOTX64.EFI, grub.cfg, boot.conf -- went to the device
+         * before find_unlock_helper ran and before initramfs::archive could refuse a
+         * helper that is not an ELF binary. Both refusals are decided by the host
+         * alone, nothing about the stick changes them, and either left a half-written
+         * ESP: a menu whose persistence entries load /EFI/oubliette/oubliette.img, and
+         * that archive not (re)written. provision() had learned to pre-flight the
+         * helper before its first destructive step; this function, which every caller
+         * ends in, had not.
+         *
+         * So the helper is resolved, read and turned into the archive before the first
+         * write, and a refusal leaves the runner with nothing recorded against the ESP.
+         * The grub-mkimage line is not counted: it writes into the scratch directory
+         * and nothing onto the device. */
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("boot-install-order").expect("scratch");
+        let not_elf = scratch
+            .put(
+                "not-a-helper",
+                b"#!/bin/sh\necho a script where a static binary belongs\n",
+            )
+            .expect("fake helper");
+        let missing = scratch.dir().join("no-such-helper");
+        for (what, helper) in [("missing", missing.as_path()), ("not ELF", not_elf.path())] {
+            let mut sys = Sys::new(DryRun::default());
+            let err = install(
+                &mut sys,
+                Path::new("/dev/sdx1"),
+                &manifest(),
+                "1A2B-3C4D",
+                "/isos",
+                3,
+                Some(helper),
+                &scratch,
+                &mut |_: &str| {},
+            )
+            .expect_err("a helper that cannot be archived must be refused");
+            match (what, &err) {
+                ("missing", BootInstallError::Io { what: path, .. }) => {
+                    assert!(path.contains("no-such-helper"), "{err}");
+                }
+                ("not ELF", BootInstallError::Archive(said)) => {
+                    assert!(said.contains("ELF"), "{err}");
+                }
+                _ => panic!("a {what} helper was refused for the wrong reason: {err:?}"),
+            }
+            let lines = sys.runner().lines();
+            let touched: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.starts_with("mmd") || l.starts_with("mcopy"))
+                .collect();
+            assert!(
+                touched.is_empty(),
+                "a {what} helper was found out after the ESP had been written to: {touched:?}"
+            );
+        }
+        drop(not_elf);
+        std::fs::remove_dir_all(scratch.dir()).ok();
     }
 
     #[test]

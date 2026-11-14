@@ -753,6 +753,21 @@ fn cmd_boot_install(
         false,
     )?;
 
+    // And the helper, resolved and turned into an archive and thrown away, before the
+    // disk is so much as read: the pre-flight provisioning makes before its first
+    // destructive step, which this command did not make at all. `boot::install` builds
+    // the archive before its first write in any case now, so a missing or non-ELF
+    // helper can no longer leave a half-written ESP; this moves the refusal ahead of the
+    // marker probe and the --yes question as well, so nobody is asked to confirm an
+    // install that cannot proceed, and ahead of the dry run, which should say so rather
+    // than print a plan nothing could carry out. The resolved path is handed on, so the
+    // thing that was checked is the thing that is installed.
+    let unlock_helper = boot::check_unlock_helper(
+        unlock_helper.as_deref(),
+        &manifest,
+        layout.persistence().number,
+    )?;
+
     let esp = provision::partition_path(&device, layout.esp().number);
     let payload = provision::partition_path(&device, layout.payload().number);
     let scratch = scratch::Scratch::namespaced(&recipe.name).map_err(CliError::Scratch)?;
@@ -768,7 +783,7 @@ fn cmd_boot_install(
             &uuid,
             provision::DEFAULT_ISO_DIR,
             layout.persistence().number,
-            unlock_helper.as_deref(),
+            Some(&unlock_helper),
             &scratch,
             &mut say,
         )?;
@@ -803,7 +818,7 @@ fn cmd_boot_install(
             &uuid,
             provision::DEFAULT_ISO_DIR,
             layout.persistence().number,
-            unlock_helper.as_deref(),
+            Some(&unlock_helper),
             &scratch,
             &mut say,
         )?;
@@ -2308,9 +2323,19 @@ mod tests {
         recipe.vault_salt = Some("ab".repeat(32));
         let path = dir.join("r.toml");
         std::fs::write(&path, recipe.to_toml().unwrap()).unwrap();
+        // A stand-in for the helper. It is pre-flighted ahead of the probe now, so
+        // without one this would stop there, and the probe is what is under test.
+        let helper = dir.join("fake-unlock");
+        std::fs::write(&helper, b"\x7fELF stand-in for the real helper").unwrap();
 
-        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), false, false, None)
-            .expect_err("a disk with no boot.conf on its ESP must be refused");
+        let err = cmd_boot_install(
+            &path,
+            PathBuf::from("/dev/sdx"),
+            false,
+            false,
+            Some(helper.clone()),
+        )
+        .expect_err("a disk with no boot.conf on its ESP must be refused");
         assert!(
             matches!(
                 err,
@@ -2330,7 +2355,7 @@ mod tests {
         // probe to the next thing it needs from the device -- the payload's UUID, which
         // blkid cannot read off a disk that is not there. Whatever that error is, it is
         // not the marker's, which is what proves the refusal above was about the marker.
-        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), false, true, None)
+        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), false, true, Some(helper))
             .expect_err("/dev/sdx does not exist, so this cannot get far");
         assert!(
             !matches!(
@@ -2339,6 +2364,66 @@ mod tests {
             ),
             "--yes must override the marker: {err:?}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The helper is resolved and archived before the disk is so much as read, as
+    /// provisioning does, so a machine without it -- or with something that is not an
+    /// ELF binary at the path given -- hears about that before it is asked to confirm
+    /// anything. Live and against /dev/sdx, which does not exist: a run that got past
+    /// the pre-flight would fail on the marker probe, and that error is the wrong one.
+    #[test]
+    fn boot_install_checks_the_helper_before_it_reads_the_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "oubliette-bootinstall-helper-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut recipe = oubliette_manifest::Recipe::new("t", 64 * 1024 * 1024 * 1024);
+        recipe.containers = vec![oubliette_manifest::ContainerSpec {
+            name: "real".into(),
+            bytes: 8 * 1024 * 1024 * 1024,
+            slot: 0,
+            role: oubliette_manifest::RoleSpec::Normal,
+            opens: None,
+        }];
+        recipe.vault_salt = Some("ab".repeat(32));
+        let path = dir.join("r.toml");
+        std::fs::write(&path, recipe.to_toml().unwrap()).unwrap();
+
+        let missing = dir.join("no-such-helper");
+        let err = cmd_boot_install(
+            &path,
+            PathBuf::from("/dev/sdx"),
+            false,
+            false,
+            Some(missing),
+        )
+        .expect_err("a helper that does not exist must be refused");
+        match err {
+            CliError::BootInstall(boot::BootInstallError::Io { ref what, .. })
+                if what.contains("no-such-helper") => {}
+            other => {
+                panic!("a missing helper must be refused before the disk is probed, got: {other:?}")
+            }
+        }
+
+        let script = dir.join("not-a-helper");
+        std::fs::write(
+            &script,
+            b"#!/bin/sh\necho a script where a static binary belongs\n",
+        )
+        .unwrap();
+        let err = cmd_boot_install(&path, PathBuf::from("/dev/sdx"), false, false, Some(script))
+            .expect_err("a helper that is not an ELF binary must be refused");
+        match err {
+            CliError::BootInstall(boot::BootInstallError::Archive(ref said))
+                if said.contains("ELF") => {}
+            other => {
+                panic!("a non-ELF helper must be refused before the disk is probed, got: {other:?}")
+            }
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
