@@ -140,7 +140,7 @@ pub struct Request {
     /// a complete copy of the JSON -- passphrases included -- that nothing wiped, and
     /// it was freed with the reader when the connection thread ended. The scrub ran on
     /// the copy in this field and missed the one in the buffer it had been read from.
-    /// [`read_request`] therefore takes the head a byte at a time, straight off the
+    /// `read_request` therefore takes the head a byte at a time, straight off the
     /// socket into a `Zeroizing` buffer of its own, and the body in chunks into this
     /// one; there is no buffer between the socket and this field.
     ///
