@@ -147,10 +147,14 @@ pub struct PlanRequest {
     /// Size of the container shared by the OSes that asked to share one.
     #[serde(default)]
     pub shared_persistence_bytes: u64,
-    /// Whether to create the decoy and duress containers.
+    /// Whether to add a decoy container and a duress passphrase that opens it.
     #[serde(default)]
     pub include_duress: bool,
-    /// Size of each of the decoy and duress containers.
+    /// Size of the decoy container.
+    ///
+    /// The duress entry has no size: it is a second passphrase for the decoy's volume,
+    /// and the planner gives it zero bytes. See `ContainerSpec::opens` in the manifest
+    /// crate.
     #[serde(default)]
     pub decoy_bytes: u64,
     /// Vault capacity in slots.
@@ -896,6 +900,57 @@ mod tests {
         assert!(
             text.contains("cannot be guaranteed"),
             "the duress field promises unconditional destruction: {text}"
+        );
+    }
+
+    #[test]
+    fn the_decoy_size_slider_names_only_the_container_that_has_a_size() {
+        /* index.html labeled the slider "Size of each of the decoy and duress
+         * containers". The planner makes no duress container: the duress entry names
+         * the decoy as the volume it opens and gets zero bytes and no extent
+         * (`ContainerSpec::opens`), which is what lets compliance under coercion look
+         * like ordinary use. So the label promised a second container of this size, on
+         * the step where the reader decides how much of the stick to give up, and the
+         * review step then showed a duress line of 0 B under a slider that had said
+         * otherwise.
+         *
+         * Two facts are held together here on purpose. The first is the planner's: the
+         * duress entry has no size and the decoy has the requested one. The second is
+         * the page's: the slider describes the decoy alone. If the first ever changes,
+         * this fails on it and names the label as the thing to re-read. */
+        let req = base();
+        let summary = app().plan(&req).unwrap();
+        let duress = summary
+            .containers
+            .iter()
+            .find(|c| c.role == "duress")
+            .expect("a duress entry");
+        assert_eq!(
+            duress.bytes, 0,
+            "the duress entry has a size of its own now; the slider label in index.html \
+             describes the decoy alone and would need to say so no longer"
+        );
+        let decoy = summary
+            .containers
+            .iter()
+            .find(|c| c.name == "decoy")
+            .expect("a decoy container");
+        assert_eq!(decoy.bytes, req.decoy_bytes, "the slider sizes the decoy");
+
+        let page = include_str!("../ui/index.html");
+        let label = page
+            .split_once(r#"<label for="decoy-bytes">"#)
+            .and_then(|(_, rest)| rest.split_once("</label>"))
+            .map(|(text, _)| text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .expect("index.html labels the decoy-bytes slider");
+        assert!(
+            label.to_lowercase().contains("decoy"),
+            "the slider label no longer names the decoy: {label:?}"
+        );
+        assert!(
+            !label.to_lowercase().contains("each") && !label.to_lowercase().contains("duress"),
+            "the slider still claims to size a duress container too, which is never \
+             made: {label:?}"
         );
     }
 

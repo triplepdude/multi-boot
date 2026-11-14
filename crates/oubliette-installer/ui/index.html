@@ -112,14 +112,22 @@
       <span class="slider" aria-hidden="true"></span>
       <span>
         <strong>Add a duress passphrase</strong>
-        <small>Creates two extra containers: a decoy you can hand over, and a duress
-          passphrase that opens the decoy <em>and</em> destroys the key material for
-          everything else on the stick. Read the warning on the passphrase step before
-          turning this on.</small>
+        <small>Adds a decoy container you can hand over, and a duress passphrase that
+          opens that same decoy <em>and</em> destroys the key material for everything
+          else on the stick. Read the warning on the passphrase step before turning
+          this on.</small>
       </span>
     </label>
+    <!-- The decoy is the only one of the two with a size. The duress entry is a second
+         passphrase for the decoy's volume -- it names the container it opens and gets no
+         extent of its own (ContainerSpec::opens in oubliette-manifest, and the planner in
+         oubliette-catalog gives it zero bytes). This label used to say "each of the decoy
+         and duress containers", promising a second container of this size that was never
+         made, on the step where the reader decides how much of the stick to give up. -->
     <div class="sub" id="duress-size" hidden>
-      <label for="decoy-bytes">Size of each of the decoy and duress containers</label>
+      <label for="decoy-bytes">Size of the decoy container</label>
+      <small>The duress passphrase opens this same container, so it takes no space of
+        its own.</small>
       <div class="row">
         <input type="range" id="decoy-bytes" min="1" max="64" value="4" step="1">
         <output id="decoy-bytes-out">4 GiB</output>
