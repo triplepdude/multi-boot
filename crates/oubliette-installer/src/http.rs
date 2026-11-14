@@ -737,11 +737,24 @@ impl Drop for Counted {
         // `usize::MAX` -- which makes `live >= MAX_CONNECTIONS` true for the life of the
         // process and refuses every connection from then on. That is what the removed
         // decrement in `serve` did on its first spawn failure.
-        let _ = self.0.fetch_update(
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-            |n| Some(n.saturating_sub(1)),
-        );
+        //
+        // Spelled out as the compare-exchange loop rather than written with
+        // `fetch_update`, which Rust 1.100 deprecated in favor of `try_update`: with
+        // warnings denied, the deprecation was a build failure on a toolchain that had
+        // it and `try_update` a build failure on one that did not. The loop is what
+        // either name expands to, and depends on no release.
+        let mut live = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        loop {
+            match self.0.compare_exchange_weak(
+                live,
+                live.saturating_sub(1),
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => live = actual,
+            }
+        }
     }
 }
 
