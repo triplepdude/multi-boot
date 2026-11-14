@@ -319,6 +319,21 @@ impl Runner for Live {
     }
 }
 
+/// Whether a failed `cryptsetup close` failed because something still holds the
+/// mapping open.
+///
+/// cryptsetup's exit status for "device already exists or device is busy" is 5, and
+/// the message for a close is "Device NAME is still in use."; either is enough, so a
+/// cryptsetup that changes one of them does not turn a wait into an immediate failure.
+fn close_was_busy(e: &SysError) -> bool {
+    match e {
+        SysError::Failed { code, stderr, .. } => {
+            *code == Some(5) || stderr.contains("still in use")
+        }
+        _ => false,
+    }
+}
+
 /// How long [`Sys::reread_partition_table`] lets `udevadm settle` take.
 ///
 /// Matched to the ten seconds the caller spends polling for the partition nodes
@@ -327,6 +342,16 @@ impl Runner for Live {
 /// decided by polling. Passing it explicitly is the point -- `udevadm`'s own default is
 /// two minutes.
 pub const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long [`Sys::luks_close`] keeps retrying a close that cryptsetup reports busy.
+///
+/// The same ten seconds the device claim waits for udev to let go of a disk, for the
+/// same holder: a udev worker probing the device. Longer would wait on a real user of
+/// the mapping -- a mount nobody released -- which no amount of patience resolves.
+pub const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often [`Sys::luks_close`] retries within [`CLOSE_WAIT`].
+const CLOSE_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Records commands without running them.
 ///
@@ -863,13 +888,59 @@ impl<R: Runner> Sys<R> {
     }
 
     /// Tear down a mapped container.
+    ///
+    /// Waits for udev first, and retries a close that cryptsetup reports busy for up to
+    /// [`CLOSE_WAIT`], because the moment this is called is the moment udev is most
+    /// likely to hold the mapping open. Provisioning closes a container right after
+    /// `mkfs` wrote a filesystem into it and an unmount released it; both are a
+    /// close-after-write on the device node, which systemd's block rules watch with
+    /// inotify, and each one makes udev synthesize a change event and run its probes
+    /// -- `blkid` among them -- against the mapping, holding it open while they run.
+    /// `cryptsetup close` tries the removal once: with the device open it fails with
+    /// "Device NAME is still in use." and exit status 5, and provisioning failed with
+    /// it, after the fill and the formats, with every byte of the stick written but the
+    /// vault. On a desk the probes take milliseconds and the window is never hit; on a
+    /// two-processor machine without hardware virtualization, running the installer's
+    /// own browser beside udev, it is wide. GitHub run 148's in-image install failed in
+    /// exactly that minute of provisioning, with an error nobody captured; whether this
+    /// was it cannot be known now, and it can no longer be it either way.
+    ///
+    /// The settle is best-effort like the one after a partition reread, and bounded by
+    /// the same [`SETTLE_TIMEOUT`]: a host without `udevadm` goes straight to the
+    /// close, and the retry covers what the settle could not see. Any other failure --
+    /// no such mapping, a wrong name -- is returned at once, because waiting cannot
+    /// change it. A dry run records the settle and one close and never sleeps.
     pub fn luks_close(&mut self, mapper_name: &str) -> Result<(), SysError> {
-        self.checked(
-            Invocation::new("cryptsetup", format!("close {mapper_name}"))
-                .arg("close")
-                .arg(mapper_name),
-        )?;
-        Ok(())
+        self.luks_close_within(mapper_name, CLOSE_WAIT)
+    }
+
+    /// [`Sys::luks_close`] with the retry bound as a parameter, for tests that should
+    /// not spend ten seconds proving a close gives up.
+    fn luks_close_within(
+        &mut self,
+        mapper_name: &str,
+        wait: std::time::Duration,
+    ) -> Result<(), SysError> {
+        let _ = self.runner.run(
+            Invocation::new("udevadm", "wait for udev to finish with the mapping")
+                .arg("settle")
+                .arg(format!("--timeout={}", SETTLE_TIMEOUT.as_secs())),
+        );
+        let started = std::time::Instant::now();
+        loop {
+            let attempt = self.checked(
+                Invocation::new("cryptsetup", format!("close {mapper_name}"))
+                    .arg("close")
+                    .arg(mapper_name),
+            );
+            match attempt {
+                Ok(_) => return Ok(()),
+                Err(e) if close_was_busy(&e) && started.elapsed() < wait => {
+                    std::thread::sleep(CLOSE_RETRY);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Read a filesystem's UUID.
@@ -1284,6 +1355,141 @@ fn exit_status(code: Option<i32>) -> String {
 mod tests {
     use super::*;
     use oubliette_layout::{plan, LayoutRequest};
+
+    /// Answers invocations from a script, one entry per call in order, and keeps what
+    /// it was asked, so a test can both drive a retry and read the sequence back.
+    struct Scripted {
+        answers: std::collections::VecDeque<(Option<i32>, &'static str)>,
+        asked: Vec<String>,
+    }
+
+    impl Scripted {
+        fn new(answers: &[(Option<i32>, &'static str)]) -> Self {
+            Self {
+                answers: answers.iter().copied().collect(),
+                asked: Vec::new(),
+            }
+        }
+    }
+
+    impl Runner for Scripted {
+        fn run(&mut self, inv: Invocation) -> Result<Output, SysError> {
+            let mut line = inv.program.clone();
+            for a in &inv.args {
+                line.push(' ');
+                line.push_str(&a.to_string_lossy());
+            }
+            self.asked.push(line);
+            let (code, stderr) = self
+                .answers
+                .pop_front()
+                .unwrap_or_else(|| panic!("no scripted answer left for: {}", inv.program));
+            Ok(Output {
+                code,
+                stdout: String::new(),
+                stderr: stderr.to_string(),
+            })
+        }
+
+        fn is_live(&self) -> bool {
+            true
+        }
+    }
+
+    const STILL_IN_USE: &str = "Device oubliette-furnish is still in use.\n";
+
+    #[test]
+    fn a_busy_close_is_retried_until_the_mapping_is_free() {
+        /* udev's probe of a mapping that was just written to holds it open for a
+         * moment, and `cryptsetup close` in that moment says "still in use" and exits
+         * 5. The close is retried until it goes through. Mutation: with the retry loop
+         * reduced to one attempt, the first answer is returned as the error and this
+         * fails on `expect`; with the settle removed, the sequence assertion fails.
+         */
+        let mut sys = Sys::new(Scripted::new(&[
+            (Some(0), ""),           // udevadm settle
+            (Some(5), STILL_IN_USE), // first close: udev still there
+            (Some(5), STILL_IN_USE), // second close: still
+            (Some(0), ""),           // third close: free
+        ]));
+        sys.luks_close("oubliette-furnish")
+            .expect("a close that becomes possible within the wait must succeed");
+        assert_eq!(
+            sys.runner().asked,
+            vec![
+                "udevadm settle --timeout=10",
+                "cryptsetup close oubliette-furnish",
+                "cryptsetup close oubliette-furnish",
+                "cryptsetup close oubliette-furnish",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_close_that_stays_busy_gives_up_after_the_wait_with_the_busy_error() {
+        // A mount nobody released is busy for good, and the caller must hear that
+        // rather than wait forever. The bound is passed in so this does not take ten
+        // seconds; what it proves is that the loop ends and returns the busy error.
+        // One settle, then every close answers busy.
+        let answers: Vec<(Option<i32>, &'static str)> = std::iter::once((Some(0), ""))
+            .chain(std::iter::repeat_n((Some(5), STILL_IN_USE), 63))
+            .collect();
+        let mut sys = Sys::new(Scripted::new(&answers));
+        let started = std::time::Instant::now();
+        let err = sys
+            .luks_close_within("oubliette-furnish", std::time::Duration::from_millis(450))
+            .expect_err("a mapping that stays busy must be reported busy");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(450),
+            "gave up before the wait was over"
+        );
+        let closes = sys
+            .runner()
+            .asked
+            .iter()
+            .filter(|l| l.starts_with("cryptsetup close"))
+            .count();
+        assert!(
+            closes >= 2,
+            "a busy close was not retried at all: {closes} attempt(s)"
+        );
+        assert!(
+            matches!(&err, SysError::Failed { code: Some(5), .. }),
+            "the error returned is not the busy one: {err}"
+        );
+    }
+
+    #[test]
+    fn a_close_that_fails_for_another_reason_is_not_retried() {
+        // "No such device" does not get better with time, and retrying it would spend
+        // ten seconds telling the operator nothing new.
+        let mut sys = Sys::new(Scripted::new(&[
+            (Some(0), ""),
+            (Some(4), "Device oubliette-furnish is not active.\n"),
+            (Some(0), ""), // must never be consumed
+        ]));
+        let err = sys
+            .luks_close("oubliette-furnish")
+            .expect_err("an inactive mapping is an error");
+        assert!(
+            matches!(&err, SysError::Failed { code: Some(4), .. }),
+            "{err}"
+        );
+        assert_eq!(sys.runner().asked.len(), 2, "{:?}", sys.runner().asked);
+    }
+
+    #[test]
+    fn the_settle_before_a_close_is_best_effort() {
+        // A host without udevadm closes all the same: the settle's failure is not the
+        // close's, and the retry covers what the settle would have waited for.
+        let mut sys = Sys::new(Scripted::new(&[
+            (Some(127), "udevadm: not found\n"),
+            (Some(0), ""),
+        ]));
+        sys.luks_close("oubliette-furnish")
+            .expect("a missing udevadm must not fail the close");
+        assert_eq!(sys.runner().asked.len(), 2);
+    }
 
     #[test]
     fn a_failed_command_reports_its_exit_in_words_not_in_debug_form() {
