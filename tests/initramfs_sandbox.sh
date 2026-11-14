@@ -37,12 +37,25 @@
 # - **/usr/lib is a real directory in the tmpfs** with the host's arch library directory
 #   bound inside it, rather than a bind of the whole of /usr. The archive installs
 #   /usr/lib/oubliette, and a bind of /usr would have put that on the host.
+# - **Every tool the checks call is resolved on the host first**, and the directory its
+#   real binary lives in is bound if nothing above made it visible. Ubuntu 26.04's
+#   coreutils are the Rust rewrite: one multi-call binary under /usr/lib/cargo/bin, with
+#   /usr/bin/cut and the rest as symlinks to it. Bind /usr/bin without that directory
+#   and the links dangle, so inside the sandbox sh said "cut: not found" -- while grep,
+#   a real binary from another package, worked. GitHub's ubuntu-latest became 26.04
+#   and the first `cut` in the checks was where this failed.
 
 # shellcheck shell=sh
 
 set -eu
 
 MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <yes|no> <pw> <self> | inside <yes|no>}"
+
+# Every external command the checks below run. One list, read by both halves: the
+# outside binds what each one needs, and the inside refuses to start with one missing
+# -- naming it -- rather than failing at its first use, deep in a check, with the
+# shell's "not found".
+NEEDED="blkid cat chmod cmp cp cryptsetup cut grep mkdir mount mv rm sed sh tr umount wc"
 
 # --- building the sandbox ----------------------------------------------------------
 
@@ -97,6 +110,21 @@ if [ "$MODE" = "outside" ]; then
     # The helper itself is static and needs none of it.
     [ -r /etc/ld.so.cache ] && cp /etc/ld.so.cache "$R/etc/ld.so.cache"
 
+    # Where each tool really is, and whether the binds above show it. A symlink in
+    # /usr/bin whose target is under some other directory -- see the header -- is
+    # visible but dangling, so the test is on the resolved path. The target's
+    # directory is bound read-only like the rest; the archive's own /usr/lib/oubliette
+    # is written after this and is nothing a host tool resolves into.
+    for t in $NEEDED; do
+        found=$(command -v "$t" 2> /dev/null) || continue
+        real=$(readlink -f "$found" 2> /dev/null) || continue
+        [ -n "$real" ] || continue
+        [ -e "$R$real" ] && continue
+        dir=${real%/*}
+        mkdir -p "$R$dir"
+        mount --bind -o ro "$dir" "$R$dir"
+    done
+
     mount -t devtmpfs devtmpfs "$R/dev"
     mount --make-rprivate "$R/dev"
     mount -t proc proc "$R/proc"
@@ -144,6 +172,19 @@ fail() {
 HOOK=/scripts/casper-premount/05oubliette
 CONF=/etc/oubliette/boot.conf
 HELPER=/usr/lib/oubliette/oubliette-unlock
+
+# Before any check uses one, so a missing tool is reported here with its cause rather
+# than at its first use, deep in a check, as the shell's bare "not found". dash's
+# `command -v` already refuses a dangling symlink, so when it refuses, the link in
+# /usr/bin is followed anyway to say where it points.
+for t in $NEEDED; do
+    if found=$(command -v "$t" 2> /dev/null) && [ -x "$(readlink -f "$found")" ]; then
+        continue
+    fi
+    # -m, not -f: the target's directory is exactly what is missing, and -f wants it.
+    link=$(readlink -m "/usr/bin/$t" 2> /dev/null || true)
+    fail "$t is not runnable in the sandbox${link:+ (/usr/bin/$t resolves to $link, which the sandbox does not have)}"
+done
 
 [ -x "$HOOK" ] || fail "$HOOK did not unpack, or did not unpack executable"
 [ -r "$CONF" ] || fail "$CONF did not unpack"
