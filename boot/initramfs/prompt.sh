@@ -209,10 +209,31 @@ oubliette_close_mapping() {
         done
     fi
     unset _oubliette_sys _oubliette_slave
-    if ! cryptsetup close "$1"; then
-        unset _oubliette_loops
-        return 1
+    # `cryptsetup close` tries the removal once, and the moment this runs is the moment
+    # udev is most likely to hold the mapping: the open that just created it queued a
+    # change event, and udev's probes -- blkid among them -- keep the device open while
+    # they run. With the device open the close says "Device NAME is still in use." and
+    # exits 5, and the mapping this function exists to remove stays. For casper that is
+    # a read-only /dev/disk/by-label/writable left for setup_overlay to mount rw and
+    # panic on, which is the boot this close was closing it to save. So udev is waited
+    # for first, where udevadm exists, and a busy close is retried once a second for ten
+    # seconds. Any other failure is returned as it was, because waiting changes nothing
+    # about a mapping that is not there. The provisioner does the same in Rust, in
+    # Sys::luks_close, for the same race after a mkfs.
+    if command -v udevadm > /dev/null 2>&1; then
+        udevadm settle --timeout=10 2> /dev/null || true
     fi
+    _oubliette_tries=0
+    until cryptsetup close "$1"; do
+        _oubliette_status=$?
+        _oubliette_tries=$((_oubliette_tries + 1))
+        if [ "$_oubliette_status" -ne 5 ] || [ "$_oubliette_tries" -ge 10 ]; then
+            unset _oubliette_loops _oubliette_tries _oubliette_status
+            return 1
+        fi
+        sleep 1
+    done
+    unset _oubliette_tries _oubliette_status
     # A list of device paths, so the splitting is the point.
     # shellcheck disable=SC2086
     for _oubliette_loop in $_oubliette_loops; do
