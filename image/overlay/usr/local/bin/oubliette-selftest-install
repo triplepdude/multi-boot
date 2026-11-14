@@ -136,7 +136,16 @@ while [ "$waited" -lt 3000 ]; do
     case "$phase" in
         done) finish "done" ;;
         failed)
-            say error "$(printf '%s' "$state" | sed -n 's/^{"phase":"failed","error":"\(.*\)","events".*/\1/p')"
+            # The message, from wherever in the object it sits: the snapshot's fields
+            # have been reordered once already (a `wrote` flag joined it), and the
+            # pattern that pinned "error" between "phase" and "events" then matched
+            # nothing, so the one run that failed on GitHub printed an empty error
+            # line and the console carried no other trace of what went wrong. The
+            # value is read as a JSON string -- up to the first unescaped quote --
+            # and the head of the snapshot is printed as well, so a reader with only
+            # the console has the phase, the error and the flag whatever their order.
+            say error "$(printf '%s' "$state" | sed -n 's/.*"error":"\(\([^"\\]\|\\.\)*\)".*/\1/p')"
+            say state "$(printf '%s' "$state" | cut -c1-1500)"
             finish "failed: see the error line above"
             ;;
     esac

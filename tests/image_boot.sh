@@ -471,7 +471,8 @@ case "$(inst install)" in
     done) ok "the install ran to completion through the API (phases: ${phases% })" ;;
     *) fail "the install did not finish: $(inst install)
 phases seen: ${phases% }
-$(inst error)" ;;
+error: $(inst error)
+state: $(inst state)" ;;
 esac
 
 # ===================================================== run 3: the stick it left behind
