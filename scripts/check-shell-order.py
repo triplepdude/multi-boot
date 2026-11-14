@@ -78,8 +78,16 @@ def first_call(lines, name, def_line):
     # `trap 'chroot_fs_down' EXIT`, which unmounts a chroot.
     #
     # Quoted and unquoted both, since both spellings are in the tree.
+    #
+    # And the condition forms: `if f`, `elif f`, `while f`, `until f`, `! f`. Also
+    # claimed by nothing and matched by nothing, so a function used only as a
+    # condition -- which is how every capability probe in tests/ is used -- could be
+    # defined below its call and pass. In a condition the runtime failure is quieter
+    # than 127: "command not found" is the condition being false, and the script takes
+    # the other branch.
     pattern = re.compile(
         r'(?:^|[;&|]\s*|\bthen\s+|\belse\s+|\bdo\s+|\{\s*|\(\s*|^\s*'
+        + r'|\bif\s+|\belif\s+|\bwhile\s+|\buntil\s+|!\s*'
         + r'|\btrap\s+[\'"]?)'
         + re.escape(name) + r'(?![A-Za-z0-9_])\s*(?![=(])'
     )
@@ -149,7 +157,41 @@ def check(path):
     return problems
 
 
+# The shapes a call can take, each with the definition below it. Checked against the
+# checker itself before it checks the tree, because this script has twice been found
+# blind to a shape -- trap, then the conditions -- while printing that every function
+# was defined before its call.
+SELF_CHECK = [
+    'f\n',
+    'x; f\n',
+    'if true; then f; fi\n',
+    'trap f EXIT\n',
+    'if f; then :; fi\n',
+    'if ! f; then :; fi\n',
+    'elif f; then :\n',
+    'while f; do break; done\n',
+    'until f; do break; done\n',
+    '! f\n',
+]
+
+
+def self_check():
+    import tempfile
+    blind = []
+    with tempfile.TemporaryDirectory() as d:
+        for shape in SELF_CHECK:
+            p = Path(d) / 'shape.sh'
+            p.write_text('#!/bin/sh\n' + shape + 'f() { :; }\n')
+            if not list(check(p)):
+                blind.append(shape.strip())
+    return blind
+
+
 def main():
+    blind = self_check()
+    if blind:
+        print('this checker cannot see a call written as: ' + ', '.join(repr(b) for b in blind), file=sys.stderr)
+        return 1
     scripts = shell_scripts()
     if not scripts:
         print('no shell scripts found', file=sys.stderr)
