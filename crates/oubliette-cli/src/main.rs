@@ -721,6 +721,20 @@ fn cmd_boot_install(
     let layout = oubliette_layout::plan(&recipe.layout_request())?;
     let manifest = recipe.public_manifest()?;
 
+    // The refusal provisioning makes, made here too, and ahead of the dry run as well.
+    // `boot-install` writes BOOTX64.EFI, grub.cfg, boot.conf and the unlock archive
+    // onto partition 1 of whatever disk it is named, with mtools, straight at the block
+    // device, and had no `--yes`, no claim and no look at the mount table. Named the
+    // wrong disk on a laptop -- /dev/sda for /dev/sdb -- it overwrote the host's own
+    // ESP, mounted at /boot/efi, underneath the kernel's filesystem. One module decides
+    // what is in use, as it does for provisioning and for the installer's disk list.
+    provision::refuse_a_disk_in_use(
+        Path::new("/sys"),
+        oubliette_cli::disks::committed_here().in_use(),
+        &device,
+        false,
+    )?;
+
     let esp = provision::partition_path(&device, layout.esp().number);
     let payload = provision::partition_path(&device, layout.payload().number);
     let scratch = scratch::Scratch::namespaced(&recipe.name).map_err(CliError::Scratch)?;
@@ -1974,6 +1988,63 @@ mod tests {
         cmd_boot_install(&recipe_path, PathBuf::from("/dev/sdx"), true, Some(helper))
             .expect("boot-install must accept the recipe provision just wrote");
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `boot-install` names a disk and writes its first partition. The disk this test
+    /// machine runs from is the one disk it must never be, so that is the disk asked
+    /// for -- as a dry run, which writes nothing even if the refusal were gone, so
+    /// taking the refusal out to see this fail is safe.
+    #[test]
+    fn boot_install_refuses_the_disk_the_system_runs_from() {
+        let mounted = std::fs::read_to_string("/proc/mounts")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+            .filter(|d| {
+                d.starts_with("/dev/")
+                    && !d.starts_with("/dev/loop")
+                    && !d.starts_with("/dev/mapper")
+            })
+            // A name the kernel has a block device for: /dev/root on some hosts is in the
+            // mount table and nowhere else, and nothing can be said about it.
+            .find(|d| {
+                Path::new("/sys/class/block")
+                    .join(&d["/dev/".len()..])
+                    .exists()
+            });
+        let Some(mounted) = mounted else {
+            eprintln!("no mounted block device in sysfs here; the refusal itself is tested over a fixture in provision.rs");
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "oubliette-bootinstall-inuse-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut recipe = oubliette_manifest::Recipe::new("t", 64 * 1024 * 1024 * 1024);
+        recipe.containers = vec![oubliette_manifest::ContainerSpec {
+            name: "real".into(),
+            bytes: 8 * 1024 * 1024 * 1024,
+            slot: 0,
+            role: oubliette_manifest::RoleSpec::Normal,
+            opens: None,
+        }];
+        recipe.vault_salt = Some("ab".repeat(32));
+        let path = dir.join("r.toml");
+        std::fs::write(&path, recipe.to_toml().unwrap()).unwrap();
+
+        let err = cmd_boot_install(&path, PathBuf::from(&mounted), true, None)
+            .expect_err("the disk the system runs from must be refused");
+        assert!(
+            matches!(
+                err,
+                CliError::Provision(provision::ProvisionError::DiskInUse { .. })
+            ),
+            "{mounted}: {err:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

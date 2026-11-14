@@ -335,7 +335,7 @@ pub fn partition_path(device: &Path, number: u32) -> PathBuf {
 /// `allow_the_medium` is the one-stick case. When the installer's medium has been
 /// copied into RAM and unmounted it is a legitimate target -- nothing is reading it --
 /// but writing it destroys the installer, so it takes an explicit yes.
-fn refuse_a_disk_in_use(
+pub fn refuse_a_disk_in_use(
     sysfs: &Path,
     in_use: crate::disks::InUse<'_>,
     device: &Path,
