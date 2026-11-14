@@ -402,6 +402,75 @@ impl IsoEntry {
     }
 }
 
+/// What, if anything, makes `s` unsafe to put on a GRUB command line.
+///
+/// An allow-list, and that is the point. This used to reject whitespace and control
+/// characters and nothing else, which was the wrong shape of check for where these
+/// values end up. Both of the menu generator's callers -- an image's on-stick path and
+/// a dracut image's volume identifier -- land inside a kernel parameter on the `linux`
+/// line, and that line is emitted **unquoted**:
+///
+/// ```text
+///     linux (loop)/casper/vmlinuz iso-scan/filename=/isos/NAME ...
+///     linux (loop)/vmlinuz root=live:CDLABEL=LABEL rd.live.image ...
+/// ```
+///
+/// So whitespace was never the only thing that mattered. GRUB expands `$name` and
+/// `${name}` before the kernel sees the line, reads `;` and a newline as command
+/// separators, and reads `}` as the end of the `menuentry` block. An identifier of
+/// `X}` truncates the whole menu; `X$root` expands to something else; one carrying `;`
+/// runs what follows as a GRUB command, at boot, before any kernel starts. A volume
+/// identifier is read out of the image, which is a file downloaded from the internet,
+/// so it is not something the person running this chose.
+///
+/// Denying a list of known-bad characters would mean being sure the list is complete
+/// for two parsers, GRUB's and the kernel's. Allowing a conservative set means being
+/// sure only that real names fit in it, which is checkable: the identifiers real images
+/// carry look like `UBUNTU_24_04`, `Fedora-WS-Live-42`, `ARTIX_202608` and
+/// `Fedora-S-dvd-x86_64-44`, and image names look like
+/// `ubuntu-24.04.1-desktop-amd64.iso`. The set below covers those with room to spare,
+/// and `oubliette_boot::check_cmdline_extra` took the same approach for the same reason.
+///
+/// # Why it lives in this crate
+///
+/// It was written in `oubliette-boot`, which applies it when the menu is generated.
+/// That is the last step of provisioning: `provision::run` rewrites the partition
+/// table, fills the persistence region with random bytes -- minutes on USB 3, the
+/// better part of an hour on USB 2 -- and only then asks for the menu and learns that
+/// `Fedora Workstation 43.iso` cannot have an entry. The planner in `oubliette-catalog`
+/// is the one funnel every install passes through, the local-image path included, and
+/// it applied a different rule: exFAT's, which is about what the payload filesystem can
+/// store and says nothing about what the `linux` line can carry. Spaces, `(`, `'`,
+/// `;`, `$` and `ü` are all storable and all passed it, so every image was downloaded
+/// and verified and the disk written before the refusal arrived.
+///
+/// The planner depends on this crate and not on `oubliette-boot`, and `oubliette-boot`
+/// depends on this crate, so this is the one place both can reach. `oubliette-boot`'s
+/// own check delegates here, so the two cannot drift apart again.
+///
+/// Returns what is wrong, in words that fit after "contains": `whitespace`, `a control
+/// character`, or a description of the character class with the allowed set spelled
+/// out. `None` means every character is one both parsers read as text.
+pub fn menu_unsafe_character(s: &str) -> Option<&'static str> {
+    if s.contains(|c: char| c.is_whitespace()) {
+        return Some("whitespace");
+    }
+    if s.contains(|c: char| c.is_control()) {
+        return Some("a control character");
+    }
+    // Everything a path or an identifier legitimately needs, and nothing either parser
+    // reads as structure. `/` is here because a whole payload path goes through this,
+    // not just a file name.
+    const ALLOWED_PUNCTUATION: &[char] = &['-', '_', '.', '+', ':', ',', '@', '%', '~', '/'];
+    if s.contains(|c: char| !c.is_ascii_alphanumeric() && !ALLOWED_PUNCTUATION.contains(&c)) {
+        return Some(
+            "a character GRUB or the kernel reads as syntax rather than as text (only \
+             letters, digits and - _ . + : , @ % ~ / are accepted)",
+        );
+    }
+    None
+}
+
 /// Why a recipe or manifest was rejected.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ManifestError {
@@ -1696,6 +1765,47 @@ mod tests {
             Recipe::from_toml(&fresh).expect("a fresh recipe parses"),
             Recipe::new("fresh", 64 * GIB)
         );
+    }
+
+    #[test]
+    fn the_menu_rule_refuses_what_grub_and_the_kernel_read_as_syntax() {
+        // The rule's own tests are where it is applied: `oubliette-boot` keeps the
+        // generator's and `oubliette-catalog` the planner's. This pins the words,
+        // because both of their messages are built around them -- "contains {what}" --
+        // and one of this project's own tests asserts on "whitespace".
+        assert_eq!(
+            menu_unsafe_character("Fedora Workstation 43.iso"),
+            Some("whitespace")
+        );
+        assert_eq!(
+            menu_unsafe_character("tab\tbed.iso"),
+            Some("whitespace"),
+            "a tab is whitespace before it is a control character"
+        );
+        assert_eq!(
+            menu_unsafe_character("bell\u{7}.iso"),
+            Some("a control character")
+        );
+        for bad in [
+            "paren(1).iso",
+            "quo'te.iso",
+            "semi;colon.iso",
+            "dollar$.iso",
+            "umlaut-ü.iso",
+        ] {
+            let what =
+                menu_unsafe_character(bad).unwrap_or_else(|| panic!("{bad:?} must be refused"));
+            assert!(what.contains("syntax"), "{bad:?}: {what}");
+        }
+        for fine in [
+            "/isos/ubuntu-24.04.1-desktop-amd64.iso",
+            "Fedora-Workstation-Live-x86_64-43-1.4.iso",
+            "debian-live-13.0.0-amd64-gnome+nonfree.iso",
+            "NixOS-24.05~beta.iso",
+            "Fedora-S-dvd-x86_64-44",
+        ] {
+            assert_eq!(menu_unsafe_character(fine), None, "{fine:?} is a real name");
+        }
     }
 
     #[test]

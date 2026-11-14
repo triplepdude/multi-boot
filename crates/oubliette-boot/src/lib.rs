@@ -476,53 +476,18 @@ pub fn check_cmdline_extra(path: &str, extra: &str) -> Result<(), BootError> {
     Ok(())
 }
 
-/// What in `s` cannot be carried on a kernel command line, if anything.
 /// What, if anything, makes `s` unsafe to put on a GRUB command line.
 ///
-/// An allow-list, and that is the point. This used to reject whitespace and control
-/// characters and nothing else, which was the wrong shape of check for where these
-/// values end up. Both callers -- an image's on-stick path and a dracut image's volume
-/// identifier -- land inside a kernel parameter on the `linux` line, and that line is
-/// emitted **unquoted**:
-///
-/// ```text
-///     linux (loop)/casper/vmlinuz iso-scan/filename=/isos/NAME ...
-///     linux (loop)/vmlinuz root=live:CDLABEL=LABEL rd.live.image ...
-/// ```
-///
-/// So whitespace was never the only thing that mattered. GRUB expands `$name` and
-/// `${name}` before the kernel sees the line, reads `;` and a newline as command
-/// separators, and reads `}` as the end of the `menuentry` block. An identifier of
-/// `X}` truncates the whole menu; `X$root` expands to something else; one carrying `;`
-/// runs what follows as a GRUB command, at boot, before any kernel starts. A volume
-/// identifier is read out of the image, which is a file downloaded from the internet,
-/// so it is not something the person running this chose.
-///
-/// Denying a list of known-bad characters would mean being sure the list is complete
-/// for two parsers, GRUB's and the kernel's. Allowing a conservative set means being
-/// sure only that real names fit in it, which is checkable: the identifiers real images
-/// carry look like `UBUNTU_24_04`, `Fedora-WS-Live-42`, `ARTIX_202608` and
-/// `Fedora-S-dvd-x86_64-44`, and image names look like
-/// `ubuntu-24.04.1-desktop-amd64.iso`. The set below covers those with room to spare,
-/// and `check_cmdline_extra` below already took this approach for the same reason.
+/// The rule is [`oubliette_manifest::menu_unsafe_character`], and so is the reasoning:
+/// the allow-list, the unquoted `linux` line, what GRUB expands and what the kernel
+/// splits. It was written here and moved there so that the planner in
+/// `oubliette-catalog`, which every install passes through and which depends on the
+/// manifest crate rather than on this one, can refuse a name before a disk is written
+/// instead of this crate refusing it after the disk has been partitioned and filled.
+/// Both callers here still go through this function so the rule has one spelling in
+/// this crate, and the tests below go on pinning it where it is applied.
 fn offending_character(s: &str) -> Option<&'static str> {
-    if s.contains(|c: char| c.is_whitespace()) {
-        return Some("whitespace");
-    }
-    if s.contains(|c: char| c.is_control()) {
-        return Some("a control character");
-    }
-    // Everything a path or an identifier legitimately needs, and nothing either parser
-    // reads as structure. `/` is here because a whole payload path goes through this,
-    // not just a file name.
-    const ALLOWED_PUNCTUATION: &[char] = &['-', '_', '.', '+', ':', ',', '@', '%', '~', '/'];
-    if s.contains(|c: char| !c.is_ascii_alphanumeric() && !ALLOWED_PUNCTUATION.contains(&c)) {
-        return Some(
-            "a character GRUB or the kernel reads as syntax rather than as text (only \
-             letters, digits and - _ . + : , @ % ~ / are accepted)",
-        );
-    }
-    None
+    oubliette_manifest::menu_unsafe_character(s)
 }
 
 /// Reject a volume identifier that cannot be carried on a kernel command line.

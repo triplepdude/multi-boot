@@ -500,6 +500,30 @@ pub enum PlanError {
          filename."
     )]
     UnusableName(String),
+    /// An image's name carries a character the boot menu cannot put on a kernel line.
+    ///
+    /// Distinct from [`PlanError::UnusableName`], whose message is about exFAT and the
+    /// file on the stick. A name refused here would be downloaded, written and copied
+    /// without complaint; what refuses it is the menu generator, which `provision::run`
+    /// consults only after the partition table has been rewritten and the persistence
+    /// region filled with random bytes. The rule is
+    /// [`oubliette_manifest::menu_unsafe_character`], applied here because this is the
+    /// funnel every install passes through and the page can show the reason beside the
+    /// choice.
+    #[error(
+        "{name:?} contains {what}. The boot menu puts an image's name on the kernel \
+         command line unquoted, where GRUB and then the kernel read such a character as \
+         syntax rather than as part of the name, so no menu entry can be written for \
+         this image -- a refusal the menu generator would otherwise make after the disk \
+         had been partitioned and filled. Rename the image; letters, digits and \
+         - _ . + , @ % ~ are safe."
+    )]
+    MenuUnsafeName {
+        /// The on-stick name.
+        name: String,
+        /// What is wrong with it, in the words `menu_unsafe_character` uses.
+        what: &'static str,
+    },
     /// Nothing was selected.
     #[error("no operating systems selected")]
     NothingSelected,
@@ -817,6 +841,19 @@ pub fn plan(
             || name == ".."
         {
             return Err(PlanError::UnusableName(name));
+        }
+        // And the boot menu's rule, which is stricter and about something else: the
+        // name also goes onto the `linux` line of its menu entry, unquoted, where GRUB
+        // expands `$`, reads `;` and `}` as syntax and the kernel splits on whitespace.
+        // exFAT stores `Fedora Workstation 43.iso`, `paren(1).iso`, `quo'te.iso`,
+        // `semi;colon.iso`, `dollar$.iso` and `umlaut-ü.iso` happily, and every one of
+        // them passed the check above, was downloaded and verified, and had the disk
+        // partitioned and the persistence region filled with random bytes before
+        // `provision::run`'s `check_menu_generates` refused it with the same rule this
+        // line applies. The exFAT check stays because it covers `/`, `:` and the rest of
+        // what the filesystem cannot hold, which the menu rule allows in a whole path.
+        if let Some(what) = oubliette_manifest::menu_unsafe_character(&name) {
+            return Err(PlanError::MenuUnsafeName { name, what });
         }
         // Compared without case, because the filesystem this name is being reserved on
         // is exFAT -- case-preserving and case-insensitive. An exact compare let
@@ -1724,6 +1761,55 @@ mod tests {
                 matches!(err, PlanError::UnusableName(_)),
                 "{bad:?}: {err:?}"
             );
+        }
+
+        // The second rule, which is the boot menu's and not the filesystem's. Each of
+        // these is a name exFAT stores without complaint, so each passed the check
+        // above; what refused them was `oubliette_boot::check_path_usable`, run by the
+        // menu generator at the end of provisioning, after the partition table had been
+        // rewritten and the persistence region filled with random bytes. The planner
+        // now applies the same rule, and the variant is a different one because the
+        // exFAT message -- "has to be a plain filename" -- would send the reader to the
+        // wrong explanation.
+        for bad in [
+            "Fedora Workstation 43.iso",
+            "paren(1).iso",
+            "quo'te.iso",
+            "semi;colon.iso",
+            "dollar$.iso",
+            "umlaut-ü.iso",
+            "brace}.iso",
+            "back`tick.iso",
+        ] {
+            let err = plan(&catalog(), &[local(bad, Encryption::None, 0)], &opts(64))
+                .expect_err(&format!("{bad:?} must be refused by the planner"));
+            assert!(
+                matches!(&err, PlanError::MenuUnsafeName { name, .. } if name == bad),
+                "{bad:?}: {err:?}"
+            );
+            // The message has to name the character class and say who misreads it.
+            let msg = err.to_string();
+            assert!(
+                msg.contains("GRUB") && msg.contains("kernel") && msg.contains("syntax"),
+                "{bad:?}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_names_real_images_carry_are_accepted_by_the_planner() {
+        // The control for the rule above. An allow-list that is too tight refuses every
+        // real image and passes the test above, so the names the shipped catalog and
+        // real distributions use have to get through: dots, dashes, underscores and a
+        // plus sign, in the places they actually appear.
+        for name in [
+            "ubuntu-24.04.1-desktop-amd64.iso",
+            "Fedora-Workstation-Live-x86_64-43-1.4.iso",
+            "debian-live-13.0.0-amd64-gnome+nonfree.iso",
+        ] {
+            let plan = plan(&catalog(), &[local(name, Encryption::None, 0)], &opts(64))
+                .unwrap_or_else(|e| panic!("{name:?} is a real image name and must plan: {e}"));
+            assert_eq!(plan.recipe.isos[0].path, name);
         }
     }
 
