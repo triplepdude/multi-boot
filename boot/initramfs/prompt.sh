@@ -1,5 +1,6 @@
 #!/bin/sh
-# The passphrase prompt, shared by the initramfs hooks. Sourced, not executed.
+# The passphrase prompt, shared by the initramfs hooks, and the little the two hooks
+# need beyond it. Sourced, not executed.
 #
 # Installed as /usr/lib/oubliette/prompt.sh.
 #
@@ -16,20 +17,54 @@
 # helper read end-of-file, treated it as an empty passphrase, and reported that
 # persistence could not be unlocked. Nothing was wrong with the vault.
 #
-# # Why it reads /dev/console rather than stdin
+# # Why it asks plymouth first
+#
+# The persistence entries the menu generates boot with `splash` after the `---`
+# separator, deliberately, so that plymouth shows a splash screen. When it does,
+# plymouth owns the display: it has the console in graphics mode and the keyboard in
+# raw mode, and a prompt written to /dev/console draws nothing anyone can see while a
+# `read` from it gets nothing anyone types. That was every casper persistence boot, and
+# every Fedora one. Debian's own cryptsetup askpass and dracut's dmsquash-live-root
+# handle it the same way, which is the way used here: `plymouth --ping` says whether
+# plymouthd is running, and `plymouth ask-for-password --prompt=<text>` has plymouth draw
+# the prompt, take the keystrokes with echo off, and print the entered passphrase on its
+# stdout with no newline after it. When nothing answers the ping -- a boot without
+# `splash`, a machine with no plymouth in its initramfs, this project's own sandbox --
+# the console path below is what runs, as before.
+#
+# # Why it reads /dev/console rather than stdin, when plymouth is not there
 #
 # A dracut initqueue hook runs inside dracut-initqueue.service, whose stdin is
-# `StandardInput=null` and not the terminal the person is looking at. /dev/console is, on every machine this can boot on,
-# because the kernel guarantees it. casper's hooks usually do have a terminal, but
-# reading the same way in both places means one code path to be wrong in.
+# `StandardInput=null` and not the terminal the person is looking at. /dev/console is,
+# on every machine this can boot on, because the kernel guarantees it. casper's hooks
+# usually do have a terminal, but reading the same way in both places means one code
+# path to be wrong in.
 
 # shellcheck shell=sh
 
-# Read one passphrase from the console with echo suppressed, and print it on stdout.
+# Whether plymouth is up and owns the display. A missing binary and a plymouthd that is
+# not running look the same from here, and both mean the console is ours to use.
+oubliette_plymouth_running() {
+    command -v plymouth > /dev/null 2>&1 && plymouth --ping > /dev/null 2>&1
+}
+
+# Read one passphrase, with echo suppressed, and print it on stdout: through plymouth
+# when it owns the display, from the console otherwise.
 #
 # Arguments: the prompt to show.
 oubliette_prompt() {
     _oubliette_prompt_text="${1:-Passphrase: }"
+
+    # plymouth prints the passphrase itself, with no newline, so its stdout is this
+    # function's. If it fails anyway -- plymouthd quit between the ping and the ask --
+    # fall through to the console, which by then is free again.
+    if oubliette_plymouth_running; then
+        if _oubliette_pass=$(plymouth ask-for-password --prompt="$_oubliette_prompt_text"); then
+            printf '%s' "$_oubliette_pass"
+            unset _oubliette_pass _oubliette_prompt_text
+            return 0
+        fi
+    fi
 
     if [ -r /dev/console ] && [ -w /dev/console ]; then
         printf '%s' "$_oubliette_prompt_text" > /dev/console

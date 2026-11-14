@@ -84,7 +84,15 @@ mkdir -p /run/oubliette
 # reason to say it somewhere else, never a reason to lose the boot over a message about
 # a lost overlay. The subshell is what makes that true: a redirection that fails inside
 # it fails the subshell and nothing further.
+#
+# And to plymouth, when it is running, because then the console is a splash screen and
+# a line written to it is drawn nowhere: `display-message` puts the text on the splash,
+# which is how dmsquash-live-root reports its own fallback to a RAM overlay. The
+# console line is still written, for the log and for the moment the splash goes away.
 oubliette_notice() {
+    if command -v plymouth > /dev/null 2>&1 && plymouth --ping > /dev/null 2>&1; then
+        plymouth display-message --text="oubliette: $1" 2> /dev/null || true
+    fi
     (echo "oubliette: $1" > /dev/console) 2> /dev/null || echo "oubliette: $1" >&2
 }
 

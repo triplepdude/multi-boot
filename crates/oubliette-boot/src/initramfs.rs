@@ -634,6 +634,35 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_asks_plymouth_when_it_owns_the_display() {
+        /* The persistence entries boot with `splash` after the `---` separator, on
+         * purpose, so plymouth draws a splash screen -- and then plymouth owns the
+         * display: console in graphics mode, keyboard in raw mode. A prompt written to
+         * /dev/console was drawn nowhere and a read from it got nothing anyone typed,
+         * on every such boot. prompt.sh now asks `plymouth --ping` and, when it
+         * answers, has plymouth ask: `ask-for-password --prompt=` draws the prompt and
+         * prints the passphrase, which is what Debian's cryptsetup askpass does too.
+         * The behaviour is driven in tests/initramfs_sandbox.sh against a stub
+         * plymouth; this pins the two invocations outside the comments, which explain
+         * all of this and name both. */
+        let code: String = PROMPT
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            code.contains("plymouth --ping"),
+            "prompt.sh no longer asks whether plymouth is running, so under a splash \
+             screen it writes the prompt where nobody can see it"
+        );
+        assert!(
+            code.contains("plymouth ask-for-password --prompt="),
+            "prompt.sh no longer asks through plymouth, so under a splash screen it \
+             reads a console that gets no keystrokes"
+        );
+    }
+
+    #[test]
     fn the_casper_hook_waits_for_the_stick_within_rootdelay() {
         /* ORDER puts the casper hook first in the premount stage, and casper's mountroot
          * runs that stage before its own sixty-pass wait for the live medium. So on a

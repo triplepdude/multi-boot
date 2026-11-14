@@ -348,7 +348,14 @@ session's persistence, if got wrong:
   `rootdelay=2` and a link that arrives a second in.
 - **The hooks prompt; the helper never does.** `oubliette-unlock` reads the passphrase
   from stdin and nothing else, so it never appears in `argv`, which is world-readable
-  through `/proc`. The prompt reads `/dev/console` rather than stdin because a dracut
+  through `/proc`. The prompt asks plymouth first, when `plymouth --ping` says it is
+  running: the persistence entries boot with `splash`, deliberately, and plymouth then
+  owns the display -- console in graphics mode, keyboard in raw mode -- so a prompt
+  written to `/dev/console` is drawn nowhere and a read from it gets nothing typed.
+  `plymouth ask-for-password --prompt=` has plymouth draw the prompt and print the
+  passphrase, which is how Debian's own cryptsetup askpass handles the same situation;
+  the hooks' notices go to `plymouth display-message` for the same reason. Without
+  plymouth the prompt reads `/dev/console` rather than stdin, because a dracut
   initqueue hook runs inside `dracut-initqueue.service`, whose stdin is
   `StandardInput=null` and not the terminal the person is looking at.
 

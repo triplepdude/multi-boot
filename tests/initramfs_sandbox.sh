@@ -683,6 +683,122 @@ pass_over_dracut_hook < /tmp/three
 ok "three refusals cost the session's persistence, say so, and are not asked again"
 rm -f /run/oubliette/asked
 
+# --- plymouth owns the display -----------------------------------------------------
+#
+# The persistence entries boot with `splash`, so on the machines this is for plymouth
+# has the console in graphics mode and the keyboard in raw mode when the hooks run: a
+# prompt written to /dev/console is drawn nowhere and a read from it gets nothing typed.
+# prompt.sh asks plymouth first -- `--ping` to know it is there, `ask-for-password
+# --prompt=` to have it draw the prompt and print the passphrase -- and the notices go
+# to `display-message` as well as the console. A stub plymouth stands in here: the
+# sandbox root is a tmpfs and /usr/bin a read-only bind, so it lives under /opt and is
+# put first on PATH for these checks only. It answers the ping with whatever
+# /opt/plymouth-stub/ping holds, records every prompt and message it is given, and
+# prints the passphrase in /opt/plymouth-stub/answer, with no newline, as plymouth does.
+
+mkdir -p /opt/plymouth-stub
+cat > /opt/plymouth-stub/plymouth << 'STUB'
+#!/bin/sh
+case "${1:-}" in
+--ping)
+    exit "$(cat /opt/plymouth-stub/ping)"
+    ;;
+ask-for-password)
+    for arg in "$@"; do
+        case "$arg" in
+        --prompt=*) printf '%s\n' "${arg#--prompt=}" >> /opt/plymouth-stub/asked ;;
+        esac
+    done
+    printf '%s' "$(cat /opt/plymouth-stub/answer)"
+    ;;
+display-message)
+    for arg in "$@"; do
+        case "$arg" in
+        --text=*) printf '%s\n' "${arg#--text=}" >> /opt/plymouth-stub/messages ;;
+        esac
+    done
+    ;;
+*)
+    echo "plymouth stub: unexpected invocation: $*" >&2
+    exit 2
+    ;;
+esac
+STUB
+chmod 0755 /opt/plymouth-stub/plymouth
+reset_plymouth() {
+    echo "$1" > /opt/plymouth-stub/ping
+    printf '%s' "$2" > /opt/plymouth-stub/answer
+    : > /opt/plymouth-stub/asked
+    : > /opt/plymouth-stub/messages
+}
+asks() { wc -l < /opt/plymouth-stub/asked | tr -d ' '; }
+SANDBOX_PATH=$PATH
+PATH="/opt/plymouth-stub:$PATH"
+export PATH
+
+# plymouth answers the ping: the passphrase comes from it, the console is not written
+# to and stdin is not read. The decoy line on stdin is what the console path would have
+# taken, so its absence from the helper's stdin is the proof that path did not run.
+SPLASH_PASS='from the splash screen'
+reset_plymouth 0 "$SPLASH_PASS"
+reset_stub 0
+printf 'typed at the console\n' > /tmp/typed
+run_hook < /tmp/typed
+[ "$hook_status" = "0" ] || fail "the casper hook exited $hook_status with plymouth answering"
+got=$(sed -n 1p /tmp/stub-stdin)
+[ "$got" = "$SPLASH_PASS" ] ||
+    fail "the helper was handed [$got], but plymouth answered [$SPLASH_PASS] -- the \
+hook read the console, which under a splash screen gets nothing anyone types"
+[ "$(asks)" = "1" ] ||
+    fail "with plymouth running the casper hook asked it $(asks) times, expected 1"
+[ "$(sed -n 1p /opt/plymouth-stub/asked)" = "$PROMPT_TEXT: " ] ||
+    fail "the prompt handed to plymouth was [$(sed -n 1p /opt/plymouth-stub/asked)], \
+expected [$PROMPT_TEXT: ]"
+[ "$(prompts)" = "0" ] ||
+    fail "with plymouth running the casper hook still wrote the prompt to the console, \
+where the splash screen hides it"
+ok "when plymouth owns the display, the passphrase is asked for and read through it"
+
+# Refusals through plymouth: one ask per attempt, and the notice reaches the splash
+# screen too, since a line on the console is drawn nowhere while it is up.
+reset_plymouth 0 "$SPLASH_PASS"
+reset_stub 1
+run_hook < /dev/null
+[ "$hook_status" = "0" ] || fail "the casper hook exited $hook_status after refusals through plymouth"
+[ "$(asks)" = "3" ] ||
+    fail "three refusals through plymouth drew $(asks) asks, expected 3"
+grep -q 'persistence not unlocked' /opt/plymouth-stub/messages ||
+    fail "the notice that persistence is off did not reach plymouth's splash screen:
+$(cat /opt/plymouth-stub/messages)"
+ok "refusals through plymouth are retried through it, and the notice reaches the splash"
+
+# The dracut hook sources the same prompt, from a shell whose stdin is nothing useful.
+rm -f /run/oubliette/asked
+reset_plymouth 0 "$SPLASH_PASS"
+reset_stub 0
+pass_over_dracut_hook < /tmp/typed
+[ "$(asks)" = "1" ] ||
+    fail "with plymouth running the dracut hook asked it $(asks) times, expected 1"
+[ "$(sed -n 1p /tmp/stub-stdin)" = "$SPLASH_PASS" ] ||
+    fail "the dracut hook handed the helper [$(sed -n 1p /tmp/stub-stdin)], but \
+plymouth answered [$SPLASH_PASS]"
+ok "the dracut hook asks through plymouth too"
+rm -f /run/oubliette/asked
+
+# Nothing answers the ping: the console path, exactly as before.
+reset_plymouth 1 "never used"
+reset_stub 0
+run_hook < /tmp/typed
+[ "$(asks)" = "0" ] || fail "plymouth was not running and the casper hook asked it anyway"
+[ "$(prompts)" = "1" ] ||
+    fail "without plymouth the casper hook drew $(prompts) console prompts, expected 1"
+[ "$(sed -n 1p /tmp/stub-stdin)" = "typed at the console" ] ||
+    fail "without plymouth the helper was handed [$(sed -n 1p /tmp/stub-stdin)]"
+ok "when plymouth is not running, the console path is what runs"
+
+PATH=$SANDBOX_PATH
+export PATH
+
 # And a helper that is missing entirely must not take the boot down either.
 mv "$HELPER" /tmp/stub-helper
 run_hook < /dev/null
