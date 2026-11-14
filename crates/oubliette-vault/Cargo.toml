@@ -23,6 +23,10 @@ argon2 = { workspace = true }
 # count-deniability this crate exists to provide. The workspace already does this for
 # ed25519-dalek.
 chacha20 = { version = "0.9", default-features = false, features = ["zeroize"] }
+# No such feature exists for these three, nor for the `digest` crate under them, at the
+# versions Cargo.lock pins: the keyed state of the HKDF that derives slot keys and of
+# the HMAC that authenticates a slot is freed as it stands. Accepted, and recorded in
+# docs/THREAT-MODEL.md under "The host machine" rather than fixed by forking them.
 hkdf = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }

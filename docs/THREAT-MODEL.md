@@ -176,6 +176,20 @@ volume key to the host's disk. EFF's border guidance is to physically power off 
 than suspend or hibernate, and `cryptsetup luksSuspend` — which freezes IO and wipes the
 key from memory — is the right lock primitive for a portable stick, not a screen lock.
 
+The tools' own process memory is the same channel at a smaller scale, and one part of
+it is accepted rather than fixed. Every buffer this project owns that holds a
+passphrase, the master key, a slot key or a recovered header is wiped when it is
+dropped, the cipher wipes its own key, and the Argon2 working memory is wiped too. What
+is not wiped is the keyed state inside the HKDF that derives each slot's keys from the
+master key and the HMAC that authenticates a slot: the `hkdf`, `hmac`, `sha2` and
+`digest` crates at the versions pinned in `Cargo.lock` offer no `zeroize` feature at
+all, so that state is freed as it stands, and wiping it would mean forking them or
+hand-rolling the hash. What that leaves in freed heap is a copy of key-derivation state
+inside a process that holds the master key in the clear for as long as it runs; a host
+that can read the one can read the other, so no attacker is added and nothing on the
+stick changes. It is written down so that "every buffer is wiped" is read as the claim
+about this project's buffers that it is, and not as a claim about the whole process.
+
 ### Biometrics and coercion of the person
 
 Out of scope entirely. The design assumes the passphrase is in the user's head.
