@@ -1193,7 +1193,7 @@ mod tests {
         let req = Request {
             method: "POST".into(),
             path: "/api/plan".into(),
-            body: b"{not json".to_vec(),
+            body: b"{not json".to_vec().into(),
             ..Default::default()
         };
         assert_eq!(route(&app, &req).status, 400);

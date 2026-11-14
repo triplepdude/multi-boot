@@ -37,9 +37,11 @@
 //! header, so it is checked against the address actually bound, on every request --
 //! assets and `/` included.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+
+use zeroize::Zeroizing;
 
 /// Largest request line plus headers we will read, in bytes.
 const MAX_HEAD: usize = 16 * 1024;
@@ -76,18 +78,15 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Thirty seconds: many times what a local page on loopback needs to post a selection
 /// list, and short enough that a wedged connection clears without anyone intervening.
 ///
-/// # What this still does not bound
+/// # How it is applied
 ///
-/// It is checked *between* reads -- before each line of the head and before each chunk
-/// of the body -- and the socket timeout is shrunk to whatever is left of it, so no
-/// single read can outlive the deadline. Inside one `BufRead::read_line` the standard
-/// library loops over its own reads with nothing to interrupt it, so a client sending
-/// bytes with no newline among them can still hold that one call for up to `MAX_HEAD`
-/// reads. Closing that would mean parsing the head byte-wise here rather than with
-/// `read_line`, in the one function where a bounds mistake has already cost a
-/// memory-exhaustion bug, and the client it would stop is a local process on a
-/// single-user live image that could kill this server outright instead. The body, which
-/// is 64 of every 65 bytes of the exposure, is bounded exactly.
+/// It is checked before every read -- each byte of the head and each chunk of the body
+/// -- and the socket timeout is shrunk to whatever is left of it, so no single read can
+/// outlive the deadline. The head used to be read with `BufRead::read_line`, inside
+/// which the standard library loops over its own reads with nothing to interrupt it, so
+/// a client sending bytes with no newline among them could hold that one call for up to
+/// `MAX_HEAD` reads; that gap closed when the head came to be read a byte at a time,
+/// for the reason given on [`Request::body`].
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long one write to a client may block.
@@ -116,7 +115,7 @@ const MAX_CONNECTIONS: usize = 32;
 pub const TOKEN_HEADER: &str = "x-oubliette-token";
 
 /// A parsed request.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Request {
     /// `GET`, `POST`, …
     pub method: String,
@@ -127,7 +126,47 @@ pub struct Request {
     /// Header names lowercased, values trimmed.
     pub headers: Vec<(String, String)>,
     /// Request body, empty for `GET`.
-    pub body: Vec<u8>,
+    ///
+    /// The body of a `POST /api/install` is the JSON text carrying every passphrase
+    /// the user typed, the duress one included, and this process is root and keeps
+    /// running after the install for as long as the kiosk session lasts. So the body
+    /// is wiped when the request is dropped, and it is wiped by its type rather than
+    /// by a wrapper the serve loop had to remember to apply: a `Zeroizing` has no path
+    /// on which it is freed unwiped, whoever holds it.
+    ///
+    /// The wrapper was not the whole problem. The head was read through a `BufReader`
+    /// over the socket, and a `BufReader` reads ahead: for a small `POST` the whole
+    /// body arrives in the same segment as the head, so the reader's 8 KiB buffer held
+    /// a complete copy of the JSON -- passphrases included -- that nothing wiped, and
+    /// it was freed with the reader when the connection thread ended. The scrub ran on
+    /// the copy in this field and missed the one in the buffer it had been read from.
+    /// [`read_request`] therefore takes the head a byte at a time, straight off the
+    /// socket into a `Zeroizing` buffer of its own, and the body in chunks into this
+    /// one; there is no buffer between the socket and this field.
+    ///
+    /// What remains out of reach is inside `serde_json`. A string with no escape
+    /// sequences is borrowed from this body and copied once, into the `String` that
+    /// becomes the `Zeroizing<String>` in `JobRequest::passphrases`. A string with an
+    /// escape in it -- `JSON.stringify` escapes a double quote, a backslash and the
+    /// control characters, and nothing else -- is unescaped into the deserializer's
+    /// own scratch `Vec<u8>` first, and that scratch is freed unwiped when the
+    /// deserializer is. A passphrase containing one of those three characters leaves
+    /// that one copy behind, and nothing short of a fork of the parser would stop it.
+    pub body: Zeroizing<Vec<u8>>,
+}
+
+// Written out rather than derived: `Zeroizing` has no `Default` impl, and the tests
+// build requests with `..Default::default()`.
+impl Default for Request {
+    fn default() -> Self {
+        Self {
+            method: String::new(),
+            path: String::new(),
+            query: String::new(),
+            headers: Vec::new(),
+            body: Zeroizing::new(Vec::new()),
+        }
+    }
 }
 
 impl Request {
@@ -418,7 +457,7 @@ impl From<std::io::Error> for ReadError {
 }
 
 /// Read one request off a connection, within [`REQUEST_DEADLINE`].
-fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Request, ReadError> {
+fn read_request(stream: &TcpStream) -> Result<Request, ReadError> {
     read_request_within(stream, REQUEST_DEADLINE)
 }
 
@@ -428,7 +467,7 @@ fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Request, ReadError
 /// outliving the deadline: without it the last read of a request that has already used
 /// 29 of its 30 seconds would still get a fresh [`READ_TIMEOUT`].
 fn bound_next_read(
-    stream: &BufReader<&TcpStream>,
+    stream: &TcpStream,
     started: std::time::Instant,
     deadline: std::time::Duration,
 ) -> Result<(), ReadError> {
@@ -439,10 +478,19 @@ fn bound_next_read(
         return Err(ReadError::TimedOut);
     }
     stream
-        .get_ref()
         .set_read_timeout(Some(left.min(READ_TIMEOUT)))
         .map_err(ReadError::Io)?;
     Ok(())
+}
+
+/// Whether a head ends in the blank line that separates it from the body.
+///
+/// Both line endings, because the old line-by-line reader accepted a blank line spelled
+/// either way and so does everything that speaks to this server: `\r\n\r\n` ends in
+/// `\n\r\n`, a bare `\n\n` is the other spelling, and a `\n` line followed by a
+/// `\r\n` one is the mixed case that only the three-byte check catches.
+fn head_is_complete(head: &[u8]) -> bool {
+    head.ends_with(b"\n\n") || head.ends_with(b"\n\r\n")
 }
 
 /// [`read_request`], with the whole-request budget as an argument.
@@ -450,44 +498,48 @@ fn bound_next_read(
 /// Separate only so a test can use a budget measured in milliseconds: proving that a
 /// dribbling client is cut off should not take [`REQUEST_DEADLINE`] to do it.
 fn read_request_within(
-    stream: &mut BufReader<&TcpStream>,
+    mut stream: &TcpStream,
     deadline: std::time::Duration,
 ) -> Result<Request, ReadError> {
     let started = std::time::Instant::now();
-    let mut head = String::new();
+
+    // The head, one byte at a time, straight off the socket, into a buffer that is
+    // wiped when this function returns.
+    //
+    // A byte at a time because anything that reads more than it needs has to keep the
+    // excess somewhere, and for a small POST the excess is the body: the `BufReader`
+    // this replaced held the whole JSON of a `POST /api/install`, passphrases and all,
+    // in a buffer nothing wiped. `TcpStream::peek` could look ahead without consuming,
+    // but it returns at once whenever anything is waiting, so a client that sent half a
+    // head and stalled would spin this thread until the deadline, and a terminator split
+    // across two arrivals needs a second code path. One `read` per byte is two system
+    // calls per byte with the deadline check; a request head from the page is a few
+    // hundred bytes and the connection is loopback, so that is well under a millisecond,
+    // and the 16 KiB worst case is a few. The limit is applied to the read itself, not
+    // to its result -- the bug this reader's predecessor had was checking `MAX_HEAD`
+    // after `read_line` had already buffered the line -- and the deadline is checked
+    // before every byte, which closes the one gap `read_line` left: nothing here can
+    // sit in a single call for longer than the budget allows.
+    let mut head: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(1024));
+    let mut byte = [0u8; 1];
     loop {
-        bound_next_read(stream, started, deadline)?;
-        // What is left of the head budget, and the read is bounded by it.
-        //
-        // `BufRead::read_line` reads until a newline or end of input with no bound of
-        // its own, and `MAX_HEAD` was checked after it returned -- which is after the
-        // line has already been buffered. So a client that opened the socket and sent
-        // bytes with no newline among them grew this `String` until the process ran out
-        // of memory, on one connection, before any of the origin and token checks this
-        // server relies on were reached. The limit has to be applied to the read, not
-        // to its result.
-        //
-        // One byte over the budget, so that a line which exactly fills the remaining
-        // space is read whole and told apart from one that overruns.
-        let remaining = MAX_HEAD.saturating_sub(head.len());
-        if remaining == 0 {
+        if head.len() >= MAX_HEAD {
             return Err(ReadError::HeadTooBig);
         }
-        let mut line = String::new();
-        let n = Read::take(&mut *stream, remaining as u64 + 1).read_line(&mut line)?;
+        bound_next_read(stream, started, deadline)?;
+        let n = stream.read(&mut byte)?;
         if n == 0 {
             return Err(ReadError::Malformed);
         }
-        if n > remaining {
-            return Err(ReadError::HeadTooBig);
-        }
-        head.push_str(&line);
-        if line == "\r\n" || line == "\n" {
+        head.push(byte[0]);
+        if head_is_complete(&head) {
             break;
         }
     }
 
-    let mut lines = head.lines();
+    // Parsed from the wiped buffer in place; nothing below copies the head out whole.
+    let text = std::str::from_utf8(&head).map_err(|_| ReadError::Malformed)?;
+    let mut lines = text.lines();
     let start = lines.next().ok_or(ReadError::Malformed)?;
     let mut parts = start.split_whitespace();
     let method = parts.next().ok_or(ReadError::Malformed)?.to_string();
@@ -519,9 +571,9 @@ fn read_request_within(
     // arrives. `read_exact` loops inside the standard library, and every byte that
     // arrives refreshes the socket timeout, so a client feeding one byte at a time held
     // this call -- and its thread, and its megabyte of buffer -- for as long as it cared
-    // to. That is the half of `REQUEST_DEADLINE` that can be bounded exactly, and it is
-    // 64 of every 65 bytes a request may carry.
-    let mut body = vec![0u8; len];
+    // to. Read directly into the buffer that becomes `Request::body`, so the only copy
+    // of the body is the one that is wiped with the request.
+    let mut body = Zeroizing::new(vec![0u8; len]);
     let mut filled = 0;
     while filled < len {
         bound_next_read(stream, started, deadline)?;
@@ -658,12 +710,15 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
                 // handler included.
                 let _counted = counted;
                 let res = {
-                    let mut reader = BufReader::new(&stream);
-                    match read_request(&mut reader).map(Scrubbed) {
+                    // Read straight off the socket: a buffered reader here would hold
+                    // its own copy of the body. See `Request::body`. The request, and
+                    // with it the only copy of the body, is dropped at the end of this
+                    // block, which is what wipes it.
+                    match read_request(&stream) {
                         // Checked before the path is looked at, because the page at
                         // `/` carries the token and so needs this as much as `/api/`
                         // does.
-                        Ok(Scrubbed(ref req)) => match host_is_ours(req, &own_hosts) {
+                        Ok(ref req) => match host_is_ours(req, &own_hosts) {
                             Err(why) => Response::error(403, why.message()),
                             Ok(()) if req.path.starts_with("/api/") => {
                                 match authorize(req, &token, &own_origins) {
@@ -683,36 +738,6 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             });
     }
-}
-
-/// A request whose body is scrubbed when it is dropped.
-///
-/// The body of a `POST /api/install` is the JSON text carrying every passphrase the
-/// user typed, the duress one included. It was freed unscrubbed on this connection
-/// thread, leaving them readable in the heap of a root process that goes on running
-/// after the install -- the kiosk session lasts until the machine is shut down. The
-/// route's own copies are zeroized; this is the copy they were parsed out of.
-struct Scrubbed(Request);
-
-impl Drop for Scrubbed {
-    fn drop(&mut self) {
-        scrub(&mut self.0);
-    }
-}
-
-/// Overwrite whatever a request body may have been carrying.
-///
-/// Separate from the `Drop` above so it can be tested: observing the buffer after the
-/// drop would mean reading memory the allocator has taken back.
-///
-/// The slice is zeroed rather than the `Vec`. `Vec::zeroize` also clears the length,
-/// which leaves nothing a test can read back and so no way to tell a scrub from a
-/// no-op; what it adds over this is covering spare capacity, and a body has none --
-/// [`read_request`] allocates it at exactly the declared `Content-Length` and fills
-/// it with one `read_exact`.
-fn scrub(req: &mut Request) {
-    use zeroize::Zeroize;
-    req.body.as_mut_slice().zeroize();
 }
 
 /// Holds one of the [`MAX_CONNECTIONS`] slots for as long as it is alive.
@@ -1124,10 +1149,9 @@ mod tests {
         });
 
         let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&stream);
         let budget = std::time::Duration::from_millis(300);
         let start = std::time::Instant::now();
-        let err = read_request_within(&mut reader, budget)
+        let err = read_request_within(&stream, budget)
             .expect_err("a client still dribbling at the deadline must be cut off");
         let took = start.elapsed();
 
@@ -1175,11 +1199,9 @@ mod tests {
         });
 
         let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&stream);
         let budget = std::time::Duration::from_millis(250);
         let start = std::time::Instant::now();
-        let err =
-            read_request_within(&mut reader, budget).expect_err("a silent body must time out");
+        let err = read_request_within(&stream, budget).expect_err("a silent body must time out");
         let took = start.elapsed();
         assert!(matches!(err, ReadError::TimedOut), "{err:?}");
         assert!(
@@ -1215,12 +1237,11 @@ mod tests {
             }
         });
         let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&stream);
-        let r = read_request(&mut reader).expect("a prompt body must be read");
+        let r = read_request(&stream).expect("a prompt body must be read");
         t.join().unwrap();
         assert_eq!(r.body.len(), expect.len());
         assert_eq!(
-            r.body, expect,
+            *r.body, expect,
             "the chunked read reassembled the body wrongly"
         );
     }
@@ -1266,27 +1287,103 @@ mod tests {
     }
 
     #[test]
-    fn a_request_body_is_scrubbed_when_the_connection_ends() {
-        // The body of a POST /api/install is the JSON text holding every passphrase
-        // the user typed, the duress one included. This is what `Scrubbed`'s `Drop`
-        // runs; the drop itself cannot be observed, because by then the buffer belongs
-        // to the allocator again.
+    fn the_body_is_wiped_by_its_type_rather_than_by_a_wrapper() {
+        /* The body of a POST /api/install is the JSON text holding every passphrase
+         * the user typed, the duress one included. It used to be a plain `Vec<u8>`
+         * scrubbed by a wrapper applied in `serve`, and the scrub could be observed
+         * only on the copy in the field -- while a second copy, in the `BufReader`
+         * the field had been filled from, was freed unwiped. Now the field's type is
+         * what wipes it, so the statement is made at compile time: a `Request` whose
+         * body is not a `Zeroizing` does not build. The drop itself is still not
+         * observable, because by then the buffer belongs to the allocator again. */
+        fn wiped(req: &Request) -> &Zeroizing<Vec<u8>> {
+            &req.body
+        }
         let secret = b"{\"passphrases\":{\"cover\":\"correct horse battery\"}}";
-        let mut req = Request {
+        let req = Request {
             method: "POST".into(),
             path: "/api/install".into(),
-            body: secret.to_vec(),
+            body: secret.to_vec().into(),
             ..Default::default()
         };
-        scrub(&mut req);
+        assert_eq!(wiped(&req).as_slice(), secret);
+    }
+
+    #[test]
+    fn nothing_buffers_between_the_socket_and_the_request() {
+        /* The half of the fix no runtime test can see. A `BufReader` over the socket
+         * reads ahead, and for a small POST the whole body arrives with the head, so
+         * the reader's buffer held a copy of the passphrases that no scrub reached.
+         * There is no buffer to inspect for the residue once it is gone, so this is
+         * asserted structurally, the way `the_whole_request_deadline_is_the_one_the_
+         * server_uses` is: the production half of this file must not name a buffered
+         * reader at all. A `read_to_end`, a `read_line` or a `BufReader` put back
+         * between the socket and `Request::body` fails here, with the test module cut
+         * off first so this sentence does not satisfy the search. */
+        let me = include_str!("http.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        // Code lines only: the comments above are allowed to say what was wrong.
+        let code: String = code
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for buffered in [
+            "BufReader",
+            "BufRead",
+            "read_line",
+            "read_to_end",
+            "read_until",
+        ] {
+            assert!(
+                !code.contains(buffered),
+                "http.rs uses {buffered} again; whatever it reads ahead of the request \
+                 is a copy of the body that nothing wipes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_split_across_two_writes_is_read_whole() {
+        /* The body is read in chunks off the raw socket now, with nothing to assemble
+         * short reads for it, so the loop has to do that itself. Split at an odd
+         * boundary with a pause between the halves long enough that the second half
+         * cannot already be in the socket buffer when the first `read` returns: a loop
+         * that took one short read for the whole body would hand the route a truncated
+         * JSON document, which fails to parse -- an install refused for a malformed
+         * request that the page sent correctly. */
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = br#"{"passphrases":{"work":"correct horse battery staple"},"confirmDevice":"/dev/sdb"}"#;
+        let split = 23;
+        let t = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let head = format!(
+                "POST /api/install HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            c.write_all(head.as_bytes()).unwrap();
+            c.write_all(&body[..split]).unwrap();
+            c.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            c.write_all(&body[split..]).unwrap();
+            c.flush().unwrap();
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let r = read_request(&stream).expect("a body in two writes must be read");
+        t.join().unwrap();
+        assert_eq!(r.path, "/api/install");
+        // One assertion on the content rather than one on the length first: the buffer
+        // is allocated at the declared length before anything is read, so a loop that
+        // stopped after one read would still be the right length, zero-filled.
         assert!(
-            req.body.iter().all(|b| *b == 0),
-            "the passphrase survived: {:?}",
-            String::from_utf8_lossy(&req.body)
+            r.body.as_slice() == body,
+            "the body was not read whole: {:?}",
+            String::from_utf8_lossy(&r.body)
         );
-        // Not vacuous: a body that had been emptied rather than overwritten would
-        // satisfy the assertion above by having nothing in it.
-        assert_eq!(req.body.len(), secret.len());
     }
 
     #[test]
@@ -1415,8 +1512,7 @@ mod tests {
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
-        let mut reader = BufReader::new(&stream);
-        let err = read_request(&mut reader).expect_err("an over-long head must be refused");
+        let err = read_request(&stream).expect_err("an over-long head must be refused");
         assert!(
             matches!(err, ReadError::HeadTooBig),
             "the refusal should come from the head limit, not from the socket: {err:?}"
@@ -1454,8 +1550,7 @@ mod tests {
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
-        let mut reader = BufReader::new(&stream);
-        let r = read_request(&mut reader).expect("a head of exactly the budget is allowed");
+        let r = read_request(&stream).expect("a head of exactly the budget is allowed");
         t.join().unwrap();
         assert_eq!(r.path, "/api/state");
         assert_eq!(r.header("x-pad").map(str::len), Some(pad));
@@ -1463,6 +1558,10 @@ mod tests {
 
     #[test]
     fn a_request_is_parsed_into_method_path_query_and_headers() {
+        // Head and body in a single write, which is how a small POST from the page
+        // arrives: one segment, body and all. The body assertion at the end is what
+        // catches a head reader that takes more than the head -- a byte of the body
+        // swallowed with the blank line would show up as a short, unparseable body.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let t = std::thread::spawn(move || {
@@ -1477,14 +1576,13 @@ mod tests {
             .unwrap();
         });
         let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&stream);
-        let r = read_request(&mut reader).unwrap();
+        let r = read_request(&stream).unwrap();
         t.join().unwrap();
         assert_eq!(r.method, "POST");
         assert_eq!(r.path, "/api/plan");
         assert_eq!(r.query, "dry=1");
         assert_eq!(r.header(TOKEN_HEADER), Some("abc"));
-        assert_eq!(r.body, b"{\"a\":1}");
+        assert_eq!(*r.body, b"{\"a\":1}");
     }
 
     #[test]
@@ -1502,8 +1600,7 @@ mod tests {
             );
         });
         let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&stream);
-        let err = read_request(&mut reader).unwrap_err();
+        let err = read_request(&stream).unwrap_err();
         t.join().unwrap();
         assert!(matches!(err, ReadError::BodyTooBig), "{err}");
     }
