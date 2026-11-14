@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use oubliette_cli::{device, provision, scratch, unlock};
+use oubliette_cli::{device, disks, provision, scratch, unlock};
 use oubliette_manifest::{ContainerSpec, Recipe, RoleSpec};
 use oubliette_sys::{Live, Sys};
 use oubliette_vault::Role;
@@ -153,6 +153,22 @@ struct LoopDevice {
 
 impl LoopDevice {
     fn new(tag: &str, bytes: u64) -> Self {
+        Self::attach(tag, bytes, &[])
+    }
+
+    /// As [`LoopDevice::new`], with the kernel told to present `sector` bytes per
+    /// logical sector instead of the 512 a loop device defaults to.
+    ///
+    /// `losetup --sector-size`, which is `LOOP_SET_BLOCK_SIZE` underneath: from then
+    /// on sysfs reports that size in `queue/logical_block_size`, and `sgdisk`, `mkfs`
+    /// and the kernel's own partition scan all address the device in it. That is what
+    /// a 4Kn stick looks like to every program that asks, on a host that has none.
+    fn with_sector_size(tag: &str, bytes: u64, sector: u64) -> Self {
+        let sector = sector.to_string();
+        Self::attach(tag, bytes, &["--sector-size", &sector])
+    }
+
+    fn attach(tag: &str, bytes: u64, extra: &[&str]) -> Self {
         let image = std::env::temp_dir().join(format!("oubliette-e2e-{tag}.img"));
         let f = std::fs::File::create(&image).expect("create image");
         f.set_len(bytes).expect("size image");
@@ -160,6 +176,7 @@ impl LoopDevice {
 
         let out = Command::new("losetup")
             .args(["--find", "--show", "--partscan"])
+            .args(extra)
             .arg(&image)
             .output()
             .expect("run losetup");
@@ -846,5 +863,141 @@ fn a_duress_unlock_revokes_the_other_passphrases_on_the_device() {
     assert!(
         oubliette_vault::find_luks_magic(&after).is_empty(),
         "scrubbing left magic behind"
+    );
+}
+
+/// A stick with 4096-byte logical sectors, once provisioned, is no longer taken for the
+/// installer medium -- on a real device, where `sgdisk` decides where the header goes.
+#[test]
+fn a_provisioned_4kn_stick_is_told_apart_from_the_medium() {
+    /* The installer's disk list refuses the disk it booted from, and it recognises
+     * that disk by two reads: the ISO9660 volume identifier at byte 32768, which
+     * survives provisioning because nothing writes the gap before the first partition,
+     * and the absence of a GPT header at LBA 1, which is what separates the medium
+     * from a stick that was written from it and has since been provisioned. LBA 1 is
+     * one logical sector in. That read used to be at byte 512 regardless, so on a 4Kn
+     * device -- where sgdisk, like the kernel, puts the header at byte 4096 -- a
+     * provisioned stick kept reading as the medium, for good, with no way to
+     * re-provision it and a message that was false.
+     *
+     * The unit test in disks.rs proves the read moves with the sector size, over
+     * fixture files it wrote itself. What it cannot prove is the premise: that on a
+     * device with 4096-byte logical sectors the GPT provisioning writes really has its
+     * header at byte 4096 and nothing a 512-byte reader would take for one at byte
+     * 512, and that the identifier at byte 32768 really does survive a provisioning
+     * run at that sector size -- the gap before the first partition is measured in
+     * sectors too, and a run that cleared it would drop the stick from the list for a
+     * reason that has nothing to do with the header. Both are claims about what sgdisk
+     * and mkfs do, and this is where they are checked: a loop device told to present
+     * 4096-byte sectors, which every program that asks sees as a 4Kn disk.
+     *
+     * The scan skips loop devices by name, since on a real machine they are never
+     * media, so the device is offered to it under a disk's name: a sysfs tree and a
+     * dev directory holding one symlink each to the real entries. Nothing else is
+     * staged. The size, the sector size and every byte read are the kernel's.
+     *
+     * Mutation: `has_gpt` seeking to 512 instead of to `sector` leaves the device
+     * listed after provisioning, and the last assertion fails. The identifier check
+     * just before it is what keeps that assertion honest -- a run that had wiped byte
+     * 32768 would also empty the list, for the wrong reason, and a mutated `has_gpt`
+     * would pass unnoticed behind it.
+     */
+    if skip() {
+        return;
+    }
+    const SECTOR: u64 = 4096;
+    const VOLID: &str = "OUBLIETTE-E2E-4KN";
+    let loop_dev = LoopDevice::with_sector_size("4kn", 1024 * MIB, SECTOR);
+    assert_eq!(
+        device::logical_sector_size(loop_dev.path()),
+        SECTOR,
+        "the kernel did not take the sector size, so nothing below would be about 4Kn"
+    );
+
+    // A Primary Volume Descriptor where an ISO9660 image keeps it: sector 16 of 2048
+    // bytes, type 1 and `CD001` and version 1 at its head, the identifier space-padded
+    // at offset 40. The same bytes `iso_volume_id` in disks.rs measures against an
+    // image xorriso built; all the scan reads of a descriptor is these fields.
+    let mut pvd = vec![b' '; 2048];
+    pvd[..8].copy_from_slice(b"\x01CD001\x01\x00");
+    pvd[40..40 + VOLID.len()].copy_from_slice(VOLID.as_bytes());
+    {
+        use std::io::{Seek, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(loop_dev.path())
+            .expect("open the device for writing");
+        f.seek(std::io::SeekFrom::Start(16 * 2048))
+            .expect("seek to the descriptor");
+        f.write_all(&pvd).expect("write the descriptor");
+        f.sync_all().expect("flush the descriptor");
+    }
+
+    // The two symlinks that let the scan see a loop device as a disk.
+    let fixture = scratch::Scratch::namespaced("e2e-4kn-fixture").expect("scratch");
+    let sys = fixture.dir().join("sys");
+    let dev = fixture.dir().join("dev");
+    std::fs::create_dir_all(sys.join("block")).expect("fixture sysfs");
+    std::fs::create_dir_all(&dev).expect("fixture dev");
+    let kernel_name = loop_dev
+        .path()
+        .file_name()
+        .expect("a loop device has a name")
+        .to_owned();
+    std::os::unix::fs::symlink(
+        Path::new("/sys/block").join(&kernel_name),
+        sys.join("block/sdz"),
+    )
+    .expect("link the sysfs entry");
+    std::os::unix::fs::symlink(loop_dev.path(), dev.join("sdz")).expect("link the node");
+
+    // Unprovisioned, it is the medium: the identifier is there and no table is.
+    let before = disks::media_by_volume_id(&sys, &dev, VOLID);
+    assert_eq!(
+        before,
+        vec!["sdz".to_string()],
+        "an unprovisioned 4Kn disk carrying the identifier must read as the medium"
+    );
+
+    let r = recipe(1024 * MIB);
+    let provisioned = provision_stick(&loop_dev, &r, "e2e-4kn");
+    assert!(
+        provisioned.layout.persistence().bytes > 0,
+        "provisioning planned no persistence"
+    );
+
+    // The premise, on the device itself: the header is one 4096-byte sector in, and
+    // byte 512 holds nothing a reader of 512-byte sectors would take for one.
+    let at_lba1 = device::read_at(loop_dev.path(), SECTOR, 8).expect("read LBA 1");
+    assert!(
+        &at_lba1[..] == b"EFI PART",
+        "no GPT header at byte 4096 on a 4Kn device: {at_lba1:?}"
+    );
+    let at_512 = device::read_at(loop_dev.path(), 512, 8).expect("read byte 512");
+    assert!(
+        &at_512[..] != b"EFI PART",
+        "a header at byte 512 of a 4Kn device is a 512-byte-sector table"
+    );
+
+    // The identifier survived the run: the gap before the first partition is untouched
+    // at this sector size as at 512. Without this the assertion below could pass for
+    // the wrong reason.
+    let descriptor = device::read_at(loop_dev.path(), 16 * 2048, 2048).expect("read the PVD");
+    assert_eq!(
+        &descriptor[..6],
+        b"\x01CD001",
+        "provisioning overwrote the volume descriptor"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&descriptor[40..72]).trim_end(),
+        VOLID,
+        "provisioning changed the volume identifier"
+    );
+
+    // Provisioned, it is a stick: the identifier is still there and the table is too.
+    let after = disks::media_by_volume_id(&sys, &dev, VOLID);
+    assert!(
+        after.is_empty(),
+        "a provisioned 4Kn stick is still taken for the medium: {after:?}"
     );
 }
