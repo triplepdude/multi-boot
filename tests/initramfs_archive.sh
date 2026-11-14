@@ -49,18 +49,10 @@ require() {
     exit 0
 }
 
-# Ask cargo whether a binary is current, rather than comparing timestamps: cargo knows
-# the real dependency graph, and the first version of this check in tests/duress_e2e.sh
-# declared the helper stale whenever any unrelated crate was touched. Idempotent and
-# silent when there is nothing to do. $1 is the binary; the rest is the cargo command.
-ensure_current() {
-    binary="$1"
-    shift
-    if command -v cargo > /dev/null 2>&1; then
-        (cd "$ROOT" && cargo "$@" > /dev/null 2>&1) || true
-    fi
-    [ -x "$binary" ]
-}
+# Ask cargo whether a binary is current, rather than comparing timestamps; one copy of
+# that, with its reasoning, in tests/lib-rebuild.sh.
+# shellcheck source=tests/lib-rebuild.sh
+. "$ROOT/tests/lib-rebuild.sh"
 
 command -v cpio > /dev/null 2>&1 || require "cpio is not installed"
 if ! ensure_current "$UNLOCK" build -p oubliette-unlock --profile initramfs \
@@ -78,7 +70,6 @@ fi
 
 WORK=$(mktemp -d)
 LOOP=""
-LOOPS_BEFORE=""
 SANDBOX_MAPPER=""
 cleanup() {
     # The sandbox's mounts die with the unshare, but a device-mapper name does not:
@@ -93,18 +84,23 @@ cleanup() {
         cryptsetup status "$SANDBOX_MAPPER" 2> /dev/null | grep -q "$LOOP"; then
         cryptsetup close "$SANDBOX_MAPPER" 2> /dev/null || true
     fi
-    # What else outlives it: the loop devices the helper attached for the container
-    # extents, the stick's own loop device, and the /dev/disk/by-uuid link stood up
-    # for it.
-    if [ -n "$LOOPS_BEFORE" ]; then
-        for dev in $(losetup -a 2> /dev/null | cut -d: -f1); do
-            case " $LOOPS_BEFORE " in
-            *" $dev "*) ;;
-            *) losetup -d "$dev" 2> /dev/null || true ;;
-            esac
-        done
-    fi
+    # What else outlives it: the loop devices the helper attached over the stick's
+    # partitions for the container extents, and the stick's own loop device.
+    #
+    # Only those. This used to detach every loop device that was not attached when the
+    # script started -- `losetup -a` minus a snapshot -- which is every loop device any
+    # other process attached while the test ran: another test in the same CI job, a
+    # snap being mounted, a person's own image. Asked by backing device instead: the
+    # helper's loops are over "$LOOP"p<n>, and `losetup -j` lists exactly the devices
+    # backed by a given path, so a loop that belongs to someone else is never named.
+    # tests/duress_e2e.sh does the same, for the same reason.
     if [ -n "$LOOP" ]; then
+        for p in "$LOOP"p*; do
+            [ -e "$p" ] || continue
+            for l in $(losetup -j "$p" -O NAME --noheadings 2> /dev/null || true); do
+                losetup -d "$l" 2> /dev/null || true
+            done
+        done
         losetup -d "$LOOP" 2> /dev/null || true
     fi
     rm -rf "$WORK"
@@ -334,7 +330,6 @@ EOF
 
 printf 'work-passphrase\ncover-passphrase\npanic-passphrase\n' > "$WORK/pw.txt"
 
-LOOPS_BEFORE=$(losetup -a 2> /dev/null | cut -d: -f1 | tr '\n' ' ')
 truncate -s $((1024 * MIB)) "$WORK/stick.img"
 LOOP=$(losetup -fP --show "$WORK/stick.img")
 "$OUBLIETTE" provision --recipe "$WORK/recipe.toml" --device "$LOOP" --yes \

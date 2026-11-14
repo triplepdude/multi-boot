@@ -41,30 +41,10 @@ fi
 [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
 [ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl)"
 
-# A binary older than the sources it was built from is the worst kind of test input: it
-# fails somewhere deep and the failure describes the symptom rather than the cause.
-# Renaming the on-disk slot magic produced exactly that -- provisioning wrote the new
-# magic, a helper built before the rename looked for the old one, and the test reported
-# "work passphrase did not report 'normal'", which reads like broken crypto.
-#
-# cargo decides, not a timestamp comparison. The first version of this check compared
-# the binary's mtime against every .rs under crates/, which fires whenever any
-# unrelated crate is touched -- editing oubliette-boot made it declare the
-# oubliette-unlock helper stale, which it was not, because cargo knows the helper does
-# not depend on it. Asking cargo to build is idempotent, costs nothing when the binary
-# is current, and uses the real dependency graph instead of guessing at one.
-# $1 is the binary; everything after it is the cargo invocation that produces it.
-ensure_current() {
-    binary="$1"
-    shift
-    if command -v cargo >/dev/null 2>&1; then
-        # Idempotent: no output and no work when the binary is already current. A
-        # failure here (no musl target, say) is not fatal on its own -- the test only
-        # needs the binary to exist, and the check below says so if it does not.
-        cargo "$@" >/dev/null 2>&1 || true
-    fi
-    [ -x "$binary" ]
-}
+# A binary older than its sources fails deep and describes the symptom rather than the
+# cause; the rebuild, and the reasoning, live in tests/lib-rebuild.sh.
+# shellcheck source=tests/lib-rebuild.sh
+. "$ROOT/tests/lib-rebuild.sh"
 
 # Reported directly rather than through fail(), which is defined further down and tears
 # down a loop device and a work tree that do not exist yet.

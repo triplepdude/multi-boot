@@ -74,9 +74,15 @@ set -eu
 # --help prints the header above, as scripts/ci.sh does. The first argument is otherwise
 # the suite to run, read further down; before this, `--help` was taken for a suite name
 # and the script went on to build the test binaries and boot a machine to look for it.
+#
+# The header is every comment line from the second line to the first that is not one.
+# This was `sed -n '2,63p'` while the header ran to line seventy, so --help stopped in
+# the middle of the paragraph on emulation and never printed the one that says what the
+# script needs and which variable makes a skip a failure. A line range is a count that
+# nothing keeps current; tests/harness_checks.sh now compares the output with the file.
 case "${1:-}" in
     -h | --help)
-        sed -n '2,63p' "$0" | sed 's/^# \{0,1\}//'
+        awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"
         exit 0
         ;;
 esac

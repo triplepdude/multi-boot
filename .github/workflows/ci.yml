@@ -328,6 +328,10 @@ jobs:
         run: shellcheck tests/askpass_hook.sh
       - name: the duress hook behaves, against a stubbed helper
         run: ./tests/askpass_hook.sh boot/initramfs/oubliette-askpass
+      - name: the harness prints whole headers and rebuilds from the workspace
+        run: ./tests/harness_checks.sh
+      - name: the image build's settings, without building an image
+        run: ./tests/build_settings.sh
 
   supply-chain:
     name: dependency policy

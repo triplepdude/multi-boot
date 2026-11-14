@@ -268,7 +268,10 @@ for arg in "$@"; do
         --list) MODE=list ;;
         --manifest) MODE=manifest; WITH_IMAGE=1 ;;
         -h | --help)
-            sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'
+            # Every comment line of the header, to the first line that is not one.
+            # Not a line range: the two scripts that copied this idea drifted from
+            # their headers, one of them by seven lines. See tests/harness_checks.sh.
+            awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"
             exit 0
             ;;
         *)
@@ -366,6 +369,11 @@ run_check 'shellcheck every script' "$NO_SHELLCHECK" shellcheck_everything
 run_check 'shellcheck the test harness' "$NO_SHELLCHECK" shellcheck tests/askpass_hook.sh
 run_check 'the duress hook, against a stubbed helper' '' \
     ./tests/askpass_hook.sh boot/initramfs/oubliette-askpass
+# The plumbing the other checks stand on: --help prints a whole header, and the
+# end-to-end scripts rebuild from the workspace wherever they are run from.
+run_check 'the harness: help text and the rebuild helper' '' ./tests/harness_checks.sh
+# What image/build.sh decides before it needs root, without building an image.
+run_check 'the image build settings, before a build' '' ./tests/build_settings.sh
 
 # --- job: dependency policy -------------------------------------------------------------------
 

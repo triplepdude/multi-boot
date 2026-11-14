@@ -57,12 +57,11 @@ fi
 [ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
 
 # A binary older than its sources fails deep and describes the symptom rather than the
-# cause. See the longer note in tests/duress_e2e.sh, where a helper built before the slot
-# magic was renamed reported a wrong passphrase role instead of a stale build -- and
-# where comparing mtimes against every crate turned out to misfire on unrelated edits.
-if command -v cargo >/dev/null 2>&1; then
-    cargo build -p oubliette-cli >/dev/null 2>&1 || true
-fi
+# cause; the rebuild, and the reasoning, live in tests/lib-rebuild.sh. Best effort here:
+# the binary was already checked for above, and a failed rebuild leaves it as it was.
+# shellcheck source=tests/lib-rebuild.sh
+. "$ROOT/tests/lib-rebuild.sh"
+ensure_current "$OUBLIETTE" build -p oubliette-cli || true
 modprobe exfat 2>/dev/null || true
 # EXFAT_T is this script's own mount type, for the independent checks further down.
 # It must be worked out the same way the tool works it out, or the test passes on a
