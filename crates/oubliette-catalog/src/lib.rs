@@ -478,6 +478,20 @@ pub enum PlanError {
     /// A selection referenced an id the catalog does not have.
     #[error("no operating system with id {0:?} in the catalog")]
     UnknownOs(String),
+    /// Two catalog entries carry the same id.
+    ///
+    /// A selection names an entry by its id and [`Catalog::get`] returns the first
+    /// match, so with a repeated id the image installed is whichever entry came first
+    /// in the file, not necessarily the one shown and chosen -- and nothing downstream
+    /// notices, because the download is checked against that entry's own digest. The
+    /// shipped catalog is held unique by a test in the installer; a catalog loaded from
+    /// outside the binary, signed or not, was not checked at all until here.
+    #[error(
+        "the catalog has two entries with the id {0:?}. A selection names an entry by its \
+         id, so with a repeated one the image installed would be whichever entry came \
+         first in the file rather than the one chosen."
+    )]
+    DuplicateId(String),
     /// A catalog entry had a malformed digest.
     #[error(
         "catalog entry {id:?} has a malformed sha256 (expected 64 lowercase hex characters, this \
@@ -683,6 +697,19 @@ impl Catalog {
             return Err(PlanError::UnsupportedCatalog {
                 found: c.format_version,
             });
+        }
+        // Ids first, because every later lookup goes through `get`, which returns the
+        // first entry with the id and so would quietly resolve a repeated one to
+        // whichever came first. The planner takes ids from the installer's request
+        // body and the body takes them from a page built from this same catalog, so a
+        // repeated id is one the page showed twice and the planner resolved once. A
+        // signed catalog is not exempt: the signature says who published the file, not
+        // that its ids are distinct.
+        let mut ids = std::collections::BTreeSet::new();
+        for e in &c.entries {
+            if !ids.insert(e.id.as_str()) {
+                return Err(PlanError::DuplicateId(e.id.clone()));
+            }
         }
         for e in &c.entries {
             // Lowercase, not merely hex: the field is normalized on deserialization, so
@@ -1831,6 +1858,24 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_with_a_repeated_id_is_refused() {
+        // `get` returns the first entry with the id, so a catalog with two entries
+        // called `fedora-43` installed the first one whichever the person picked. The
+        // only uniqueness check in the project was the installer's test over the
+        // built-in catalog, which says nothing about a catalog loaded from a file.
+        let mut c = catalog();
+        c.entries[2].id = c.entries[0].id.clone();
+        assert_ne!(
+            c.entries[2].url, c.entries[0].url,
+            "the two entries have to be different images for the repeat to matter"
+        );
+        let text = toml::to_string(&c).expect("serialize");
+        let err = Catalog::from_toml(&text).expect_err("a repeated id must be refused");
+        assert_eq!(err, PlanError::DuplicateId("fedora-43".into()), "{err}");
+        assert!(err.to_string().contains("fedora-43"), "{err}");
+    }
+
+    #[test]
     fn an_uppercase_digest_in_a_catalog_becomes_lowercase() {
         // A catalog entry's digest decides whether a downloaded image is installed.
         // `Download::verify` compares case-insensitively, so an uppercase one would
@@ -1923,6 +1968,31 @@ mod signed_loading_tests {
             Catalog::from_signed_toml(text.as_bytes(), &sig, &[signer.public()]).unwrap();
         assert_eq!(cat.entries.len(), 1);
         assert_eq!(key, signer.public());
+    }
+
+    #[test]
+    fn a_signed_catalog_with_a_repeated_id_is_refused_after_its_signature_checks_out() {
+        // The signature says who published the file, not that its ids are distinct.
+        // `from_signed_toml` hands the verified text to `from_toml`, so the uniqueness
+        // check applies on this path too -- which is the path an external catalog
+        // takes, and the one the installer's built-in-catalog test does not cover.
+        let text = format!(
+            "{}\n[[os]]\n\
+             id = \"real\"\n\
+             name = \"Another image under the same id\"\n\
+             description = \"d\"\n\
+             recipe = \"casper\"\n\
+             url = \"https://example.invalid/other.iso\"\n\
+             bytes = 2048\n\
+             sha256 = \"{}\"\n",
+            catalog_toml(),
+            "b".repeat(64)
+        );
+        let signer = CatalogSigner::generate();
+        let sig = signer.sign(text.as_bytes()).render();
+        let err = Catalog::from_signed_toml(text.as_bytes(), &sig, &[signer.public()])
+            .expect_err("a repeated id must be refused even when the signature is good");
+        assert_eq!(err, PlanError::DuplicateId("real".into()), "{err}");
     }
 
     #[test]
