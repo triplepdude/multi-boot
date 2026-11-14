@@ -595,6 +595,73 @@ test("a failure during the install offers no way back", async () => {
     );
 });
 
+test("a page resumed onto a refusal that wrote nothing can start again", async () => {
+    /* The bug. The live error path offers the way back for `wrote: false`, because the
+     * server gives its latch back for exactly that case. The resume path showed
+     * "Stopped" and the log and offered nothing, so a reload after such a refusal --
+     * the kiosk's compositor restarting, a tab closed by mistake -- left the operator
+     * on a dead panel with a stick the server was ready to write.
+     *
+     * The target is the first step and not the passphrases: after a reload nothing of
+     * the walk survives, so the passphrase step would be an empty list and the review
+     * a plan with no disk to confirm. */
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/state": {
+                phase: "failed",
+                wrote: false,
+                error: "/dev/sdb is not attached any more",
+                events: [
+                    { t: "log", text: "examining the images" },
+                    { t: "error", wrote: false, text: "/dev/sdb is not attached any more" },
+                ],
+            },
+        }),
+    );
+    assert.equal(page.step(), "install");
+    assert.equal(page.shown("#install-title"), "Stopped");
+    assert.match(page.shown("#install-sub"), /Nothing was written to the disk/);
+    assert.ok(
+        page.shown("#install-back"),
+        "a resumed refusal that wrote nothing offered no way to start again",
+    );
+
+    await page.click("#install-back");
+    assert.equal(
+        page.step(),
+        "disk",
+        "the way back from a reloaded page must be the first step: nothing of the walk survives a reload",
+    );
+    assert.equal(page.shown("#install-error"), null);
+    assert.equal(page.polling(), true, "the disk step reached from a resume must still refresh its list");
+    // And the walk works from there: the disk list was read at load.
+    assert.ok(page.rows().length > 0, "no disks to choose from after the way back");
+});
+
+test("a page resumed onto a failure after the disk was written offers no way back", async () => {
+    // The other value of the same flag. Offering to start again here would be offering
+    // to walk away from a half-formatted stick as though nothing had happened.
+    const page = await open(
+        server([STICK], {
+            "/api/catalog": { entries: [UBUNTU] },
+            "/api/state": {
+                phase: "failed",
+                wrote: true,
+                error: "writing random bytes to the persistence partition failed: input/output error",
+                events: [{ t: "log", text: "creating partitions" }],
+            },
+        }),
+    );
+    assert.equal(page.shown("#install-title"), "Stopped");
+    assert.match(page.shown("#install-sub"), /likely to be partly provisioned/);
+    assert.equal(
+        page.shown("#install-back"),
+        null,
+        "a part-written disk was offered a way back after a reload",
+    );
+});
+
 test("a page resumed onto a finished install stops telling the reader to wait", async () => {
     /* index.html's subtitle is "Leave the stick plugged in. This takes a while -- most
      * of it is filling the encrypted region with random bytes." That is right while an

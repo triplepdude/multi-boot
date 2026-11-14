@@ -231,8 +231,9 @@
        -- the stick replugged, something mounted from it, two containers sharing a
        passphrase -- cost the whole walk through five steps and every passphrase typed.
        Never shown for a failure during the install, where the disk is already part
-       written; the error event's `wrote` flag is what tells the two apart, and app.js
-       sets this button's label and target from it. -->
+       written; the `wrote` flag -- on the error event for a live page, in /api/state
+       for a reloaded one -- is what tells the two apart, and app.js sets this button's
+       label and target from it. -->
   <button class="ghost" id="install-back" type="button" hidden>Back to the summary</button>
   <div class="card done" id="done-card" hidden>
     <h2>Done</h2>

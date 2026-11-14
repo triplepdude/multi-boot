@@ -1014,6 +1014,16 @@ async function main() {
   watchNetwork();
   await Promise.all([loadDisks(), loadCatalog()]);
 
+  // Disks come and go while someone is reading the page, and a catalog read that
+  // failed has nothing else behind it: this is the only thing that will try again.
+  // Installed before the resume below rather than after it, because a page resumed
+  // onto a refusal that wrote nothing is sent back to the disk step, and a disk step
+  // without the refresh would show the list as it was when the page loaded.
+  setInterval(() => {
+    if (state.step === "disk") loadDisks();
+    if (!state.catalogRead) loadCatalog();
+  }, 3000);
+
   // If the installer is already running — a reloaded page, a restarted browser —
   // resume on the progress step rather than offering to start a second install.
   try {
@@ -1047,11 +1057,33 @@ async function main() {
         $("#install-error").textContent = st.error || "the install stopped";
         $("#install-title").textContent = "Stopped";
         $("#install-sub").hidden = false;
-        /* `wrote` travels with the error event, which a resumed page has not seen, so
-           this cannot repeat the live path's "nothing was written" either way. What it
-           can say is where to look, which is the log the resume has just replayed. */
-        $("#install-sub").textContent = "The install stopped. The log below is what it \
+        if (st.wrote === false) {
+          /* The state says the disk was never touched, and for that case the server has
+             given its one-install latch back (release_if_untouched in src/job.rs), so
+             starting again works -- the live path offers it, and this one did not: a
+             page reloaded onto such a refusal showed "Stopped" and the log and nothing
+             to do about it, with a stick the server was ready to write.
+
+             The way back is the first step, not the passphrases the live path returns
+             to. The live page still holds the disk, the selection and the plan, and
+             only the passphrases were cleared; this page has just loaded, so `state` is
+             fresh and holds none of them. Sent to the passphrase step it would draw an
+             empty list (renderPassphrases returns before drawing without a plan) and a
+             review with no disk to confirm -- a dead end one step later. */
+          $("#install-sub").textContent = "Nothing was written to the disk. The page was \
+reloaded, so to start again choose the disk and the systems once more.";
+          $("#install-back").dataset.target = "disk";
+          $("#install-back").textContent = "Start again from the first step";
+          $("#install-back").hidden = false;
+        } else if (st.wrote === true) {
+          $("#install-sub").textContent = "Nothing further was written. The disk is \
+likely to be partly provisioned.";
+        } else {
+          /* A server that does not say: the log the resume has just replayed is all
+             there is to go on. */
+          $("#install-sub").textContent = "The install stopped. The log below is what it \
 got through.";
+        }
       } else if (st.phase === "done") {
         $("#install-title").textContent = "Finished";
         $("#install-sub").textContent = "The stick is ready.";
@@ -1062,13 +1094,6 @@ got through.";
       return;
     }
   } catch (_) { /* a fresh server with no state is the normal case */ }
-
-  // Disks come and go while someone is reading the page, and a catalog read that
-  // failed has nothing else behind it: this is the only thing that will try again.
-  setInterval(() => {
-    if (state.step === "disk") loadDisks();
-    if (!state.catalogRead) loadCatalog();
-  }, 3000);
 }
 
 main();

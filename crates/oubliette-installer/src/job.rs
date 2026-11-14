@@ -108,6 +108,15 @@ pub struct JobState {
     pub phase: Phase,
     /// The failure message, if it failed.
     pub error: Option<String>,
+    /// Whether the target disk has been written to.
+    ///
+    /// The same answer the `error` event carries, for the page that was not there to
+    /// receive it. A page reloaded onto a failed install reads this snapshot and
+    /// nothing else, and without the flag it could only say "the install stopped":
+    /// not whether the disk was touched, and not that the server had re-armed itself
+    /// (`release_if_untouched`) so that starting again would work. The operator was
+    /// left on a dead panel with a stick the server was ready to write.
+    pub wrote: bool,
     /// Every event so far, so a reloaded page can redraw the log.
     pub events: Vec<serde_json::Value>,
 }
@@ -130,6 +139,7 @@ impl Job {
         JobState {
             phase: self.phase.lock().map(|p| *p).unwrap_or(Phase::Failed),
             error: self.error.lock().ok().and_then(|e| e.clone()),
+            wrote: self.has_written(),
             events: self
                 .progress
                 .snapshot()
@@ -1080,6 +1090,42 @@ mod tests {
             .find(|e| e["t"] == "error")
             .expect("the failure is in the log");
         assert_eq!(said["wrote"], serde_json::json!(true), "{said}");
+    }
+
+    #[test]
+    fn the_state_says_whether_the_disk_was_touched() {
+        /* The error event says it, and the live page reads it there; a reloaded page
+         * never sees that event. It reads /api/state, which carried the phase, the
+         * message and the log, and not this -- so a page reloaded onto a refusal that
+         * wrote nothing could not offer to start again, although the server had already
+         * given the latch back for exactly that case. */
+        let job = Job::new();
+        job.fail("refused before anything was written".to_string());
+        let state = job.state();
+        assert_eq!(state.phase, Phase::Failed);
+        assert!(
+            !state.wrote,
+            "/api/state claims the disk was written by a run refused before the wipe"
+        );
+        let json = serde_json::to_value(&state).expect("the state serializes");
+        assert_eq!(
+            json["wrote"],
+            serde_json::json!(false),
+            "the flag must reach the page under the name app.js reads: {json}"
+        );
+
+        let job = Job::new();
+        job.wrote_to_disk();
+        job.fail("the random fill failed".to_string());
+        let state = job.state();
+        assert!(
+            state.wrote,
+            "/api/state says the disk was untouched after the point of no return"
+        );
+        assert_eq!(
+            serde_json::to_value(&state).expect("the state serializes")["wrote"],
+            serde_json::json!(true)
+        );
     }
 
     #[test]
