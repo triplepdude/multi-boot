@@ -354,6 +354,7 @@ run_check 'relative links resolve' "$NO_PYTHON" python3 scripts/check-doc-links.
 run_check 'counted claims match the repository' "$NO_PYTHON" python3 scripts/check-doc-facts.py
 run_check 'no message carries a run of spaces' "$NO_PYTHON" python3 scripts/check-messages.py
 run_check 'shell functions defined before called' "$NO_PYTHON" python3 scripts/check-shell-order.py
+run_check 'python sources compile with warnings as errors' "$NO_PYTHON" python3 scripts/check-python-warnings.py
 run_check 'the image units say what they mean' "$NO_PYTHON" python3 scripts/check-units.py
 run_check 'the bill of materials matches its lockfiles' "$NO_PYTHON" python3 scripts/sbom.py --check
 # Only the self-check: the verifier itself needs a dozen publishers to be up, and is

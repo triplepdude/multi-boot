@@ -49,7 +49,8 @@ def strip_code(text: str, filler: str = "") -> str:
 
     `filler` is what an inline span collapses to. Deleting it is right for working out
     a heading's anchor, and wrong for finding links: a link whose label is
-    code-formatted, `[\`packages.list\`](packages.list)`, collapses to `[](...)` and
+    code-formatted, `[` + backtick + `packages.list` + backtick + `](packages.list)`,
+    collapses to `[](...)` and
     stops looking like a link at all, so it was silently never checked. A one-character
     filler keeps the label non-empty while still taking any brackets out of the span.
     """

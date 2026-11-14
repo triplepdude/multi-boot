@@ -285,6 +285,12 @@ jobs:
         # always in the same direction: a check is added here, where CI lives, and the
         # script quietly keeps reporting green for a smaller set.
         run: python3 scripts/check-ci-parity.py
+      - name: python sources compile with warnings as errors
+        # Python warns, once and on stderr, about an escape sequence it does not know,
+        # and a pipeline that reads a checker's last line never sees it. One such
+        # warning sat in check-doc-links.py unseen; each interpreter release moves it
+        # closer to an error that would stop the checker mid-run.
+        run: python3 scripts/check-python-warnings.py
       - name: the installer image's systemd units say what they mean
         # A unit file is not compiled and not run until a machine boots the image, and
         # systemd carries on when one is wrong. A key in the wrong section is ignored:
