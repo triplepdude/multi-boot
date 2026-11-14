@@ -155,6 +155,33 @@ def build_knobs_are_documented() -> list[str]:
     return problems
 
 
+ONES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen"]
+TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+
+
+def number_word(n: int) -> str:
+    """`n` spelled out, as prose spells a small count: 'ten', 'twenty-three'."""
+    if n < 20:
+        return ONES[n]
+    if n < 100:
+        return TENS[n // 10] + ("" if n % 10 == 0 else "-" + ONES[n % 10])
+    return str(n)
+
+
+def number_from(text: str) -> int | None:
+    """The inverse of `number_word`, for digits and for the words it produces."""
+    if text.isdigit():
+        return int(text)
+    words = {number_word(n): n for n in range(100)}
+    return words.get(text)
+
+
+# Every spelling `number_from` understands, as one alternation for a pattern.
+NUMBER = r"(\d+|" + "|".join(sorted({number_word(n) for n in range(100)}, key=len, reverse=True)) + ")"
+
+
 def claims(
     third: int, total: int, systems: int, debs: int
 ) -> list[tuple[str, re.Pattern[str], str]]:
@@ -185,6 +212,28 @@ def claims(
             "docs/INSTALLING.md",
             re.compile(rf"\b{systems} systems are on offer\b"),
             f"docs/INSTALLING.md should say '{systems} systems are on offer'",
+        ),
+        # The same counts said in other words. Each of these restates a number the
+        # sentences above anchor, without the phrase those sentences use, so neither
+        # the anchored claim nor the sweep over its phrase could see it go stale --
+        # and a reviewer showed exactly that: a catalog of 73 flagged the two anchored
+        # sentences and left 'All 72, grouped by family' standing after both were
+        # fixed. Anchored here in their own words, and swept below in those words.
+        (
+            "README.md",
+            re.compile(rf"\bAll {systems}, grouped by family\b"),
+            f"README.md should say 'All {systems}, grouped by family' on the selection step",
+        ),
+        (
+            "docs/OPENNESS.md",
+            re.compile(rf"\bfor the {third} that come from crates\.io\b"),
+            f"docs/OPENNESS.md should say 'for the {third} that come from crates.io'",
+        ),
+        (
+            "docs/OPENNESS.md",
+            re.compile(rf"\bour own {number_word(total - third)}\b"),
+            f"docs/OPENNESS.md should say 'our own {number_word(total - third)}' for the "
+            f"{total - third} workspace crates in Cargo.lock",
         ),
         # The bill of materials is generated and checked, so its own numbers cannot go
         # stale -- but the sentences *about* it can, and have: the dependency count in
@@ -226,6 +275,9 @@ def repeated_phrases(third: int, total: int, systems: int, debs: int) -> list[tu
         (re.compile(r"\b(\d+) components\b"), total + debs, "components in the bill of materials"),
         (re.compile(r"\b(\d+) from `image/packages\.lock`"), debs, "packages from image/packages.lock"),
         (re.compile(r"\b(\d+) for a\s+full build with firmware\b"), debs, "packages in a full build"),
+        (re.compile(r"\bAll (\d+), grouped by family\b"), systems, "systems on the selection step"),
+        (re.compile(r"\bfor the (\d+) that come from crates\.io\b"), third, "crates from crates.io"),
+        (re.compile(rf"\bour own {NUMBER}\b"), total - third, "workspace crates of our own"),
     ]
 
 
@@ -234,7 +286,10 @@ def stale_repeats_in(text: str, name: str, phrases: list[tuple[re.Pattern[str], 
     problems: list[str] = []
     for pattern, want, what in phrases:
         for hit in pattern.finditer(text):
-            got = int(hit.group(1))
+            got = number_from(hit.group(1))
+            if got is None:
+                # 'our own' followed by a word that is not a number: not a count.
+                continue
             if got != want:
                 line = text.count("\n", 0, hit.start()) + 1
                 problems.append(
@@ -258,15 +313,23 @@ def self_check() -> list[str]:
     phrases = repeated_phrases(88, 150, 40, 402)
     good = (
         "There are 88 third-party crates, 150 entries in `Cargo.lock`, and 40 systems. "
-        "The bill lists 552 components, 150 from `Cargo.lock` and\n402 from `image/packages.lock`."
+        "The bill lists 552 components, 150 from `Cargo.lock` and\n402 from `image/packages.lock`. "
+        "All 40, grouped by family; for the 88 that come from crates.io; our own sixty-two; "
+        "our own tooling is not a count."
     )
-    stale = "Elsewhere it still says 87 third-party crates and 39 systems are on offer."
+    stale = (
+        "Elsewhere it still says 87 third-party crates and 39 systems are on offer, "
+        "All 39, grouped by family, and our own sixty-one."
+    )
     problems: list[str] = []
     if stale_repeats_in(good, "good", phrases):
         problems.append("self-check: a document with the right counts was reported")
     found = stale_repeats_in(good + "\n" + stale, "stale", phrases)
-    if len(found) != 2 or not any("87" in f for f in found) or not any("39" in f for f in found):
-        problems.append(f"self-check: two stale counts should be reported, got {found}")
+    if len(found) != 4 or not any("87" in f for f in found) or not any("39 systems" in f for f in found) \
+            or not any("All 39" in f for f in found) or not any("sixty-one" in f for f in found):
+        problems.append(f"self-check: four stale counts should be reported, got {found}")
+    if number_word(10) != "ten" or number_word(62) != "sixty-two" or number_from("sixty-two") != 62:
+        problems.append("self-check: number words do not round-trip")
     with_suite = 'warn "scripts/sbom.py --record x.packages \\\n--suite $OUBLIETTE_SUITE"'
     without = 'warn "scripts/sbom.py --record x.packages"'
     if build_record_hint_names_the_suite_in(with_suite):
