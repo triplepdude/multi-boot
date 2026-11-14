@@ -2,7 +2,7 @@
 //!
 //! Deliberately not TOML. This file is read inside an initramfs by a binary whose size
 //! matters, the whole schema is six keys, and `KEY=value` is also directly sourceable
-//! by the shell hooks that sit alongside this binary — `oubliette-pre-mount.sh` reads
+//! by the shell hooks that sit alongside this binary — `oubliette-initqueue.sh` reads
 //! the same file with `.` to get `OUBLIETTE_MAPPER`. One format, two readers, no parser
 //! dependency.
 //!
@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn the_rendered_file_is_sourceable_by_the_shell_hooks() {
-        // oubliette-pre-mount.sh reads this with `.`, so every line must be a plain
+        // oubliette-initqueue.sh reads this with `.`, so every line must be a plain
         // assignment or a comment -- no TOML tables, no bare words.
         let c = Config::parse(&full()).expect("parse");
         for line in c.render().lines() {

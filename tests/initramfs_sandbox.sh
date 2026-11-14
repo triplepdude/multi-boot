@@ -55,7 +55,7 @@ MODE="${1:?usage: initramfs_sandbox.sh outside <root> <archive> <yes|no> <pw> <s
 # outside binds what each one needs, and the inside refuses to start with one missing
 # -- naming it -- rather than failing at its first use, deep in a check, with the
 # shell's "not found".
-NEEDED="blkid cat chmod cmp cp cryptsetup cut grep mkdir mount mv rm sed sh tr umount wc"
+NEEDED="blkid cat chmod cmp cp cryptsetup cut grep mkdir mknod mount mv rm sed sh tr umount wc"
 
 # --- building the sandbox ----------------------------------------------------------
 
@@ -479,14 +479,146 @@ session's persistence, not the session."
 [ "$(sed -n 3p /tmp/stub-stdin)" = "three" ] || fail "the third attempt sent the wrong line"
 ok "a refused passphrase is retried three times, each with the next line typed"
 
+# --- the dracut hook, sourced the way dracut's queue sources it --------------------
+#
+# The casper hook above is executed once. dracut's initqueue *sources* every job in its
+# settled queue, on every pass of its loop until the root is found, from a service whose
+# stdin is /dev/null. So the dracut hook is driven here the same way: `.` from a fresh
+# sh, once per pass, with the typed lines on that shell's stdin -- which is where
+# prompt.sh's fallback reads from when /dev/console is not writable, as in this sandbox.
+#
+# Until these checks existed the dracut hook got `sh -n` and nothing else, and it sat in
+# a stage that runs after dmsquash-live-root has already settled for a RAM overlay; the
+# stage is held by a unit test in crates/oubliette-boot, and what is measured here is
+# the behaviour that stage demands of a hook sourced repeatedly: that it waits for the
+# stick instead of spending its attempts before udev has produced the device, that it
+# asks once per boot and not once per pass, that the passphrase reaches the helper on
+# stdin, and that the sourcing shell survives every outcome -- an `exit` in a sourced
+# job is the end of dracut-initqueue, and of the boot.
+
+DHOOK=/var/lib/dracut/hooks/initqueue/settled/00-oubliette.sh
+[ -x "$DHOOK" ] || fail "$DHOOK did not unpack, or did not unpack executable"
+# cpio -d created the parent directory the kernel would not, so the <=057 spelling is
+# here too, and it has to be the same bytes.
+LEGACY_DHOOK=/usr/lib/dracut/hooks/initqueue/settled/00-oubliette.sh
+if [ -e "$LEGACY_DHOOK" ]; then
+    cmp -s "$DHOOK" "$LEGACY_DHOOK" || fail "the two spellings of the dracut hook differ"
+fi
+
+PAYLOAD_UUID=$(grep '^OUBLIETTE_PAYLOAD_UUID=' "$CONF" | cut -d= -f2)
+[ -n "$PAYLOAD_UUID" ] ||
+    fail "boot.conf names no payload UUID, so the dracut hook has nothing to wait for"
+BY_UUID="/dev/disk/by-uuid/$PAYLOAD_UUID"
+
+# One pass of dracut's queue over the hook: sourced, never executed, stdin as given.
+# SURVIVED is printed after the dot so that a hook which `exit`s is told apart from one
+# that returns; the status alone cannot, when both are 0.
+pass_over_dracut_hook() {
+    set +e
+    sh -c '. "$1"; echo SURVIVED' sh "$DHOOK" > /tmp/out 2> /tmp/err
+    set -e
+    grep -qx SURVIVED /tmp/out ||
+        fail "sourcing the dracut hook ended the shell that sourced it, which in a real \
+boot is dracut-initqueue dying:
+$(cat /tmp/err)"
+}
+
+# No stick yet: the by-uuid link is not there. Nothing may be asked and nothing
+# remembered, because the next pass has to be free to ask when the stick arrives.
+rm -f /run/oubliette/asked
+PLANTED_NODE=no
+if [ -e "$BY_UUID" ]; then
+    mv "$BY_UUID" /tmp/by-uuid-link
+fi
+reset_stub 0
+printf 'typed too early\n' > /tmp/typed
+pass_over_dracut_hook < /tmp/typed
+[ "$(prompts)" = "0" ] ||
+    fail "the dracut hook prompted before the payload partition existed, spending an \
+attempt on a stick that has not arrived"
+[ ! -s /tmp/stub-argv ] ||
+    fail "the dracut hook called the helper before the payload partition existed"
+[ ! -e /run/oubliette/asked ] ||
+    fail "the dracut hook marked the passphrase as asked for on a pass where it could not ask"
+ok "the dracut hook waits for the stick instead of asking before udev has produced it"
+
+# The stick arrives. Any block node will do here: the hook tests the type of what the
+# link points at, and the decision under test is the hook's, not the device's.
+if [ -e /tmp/by-uuid-link ]; then
+    mv /tmp/by-uuid-link "$BY_UUID"
+else
+    mknod "$BY_UUID" b 7 250 || fail "could not plant a block node at $BY_UUID"
+    PLANTED_NODE=yes
+fi
+reset_stub 0
+printf '%s\n' "$AWKWARD" > /tmp/typed
+pass_over_dracut_hook < /tmp/typed
+[ "$(prompts)" = "1" ] ||
+    fail "with the stick present the dracut hook drew $(prompts) prompts, expected 1"
+[ "$(wc -l < /tmp/stub-argv | tr -d ' ')" = "1" ] ||
+    fail "with the stick present the dracut hook called the helper $(wc -l < /tmp/stub-argv) times, expected 1"
+got=$(sed -n 1p /tmp/stub-stdin)
+[ "$got" = "$AWKWARD" ] ||
+    fail "the dracut hook handed the helper [$got] on stdin, but [$AWKWARD] was typed"
+argv=$(sed -n 1p /tmp/stub-argv)
+case "$argv" in
+*"--config $CONF "*"--open"*"--mapper $MAPPER"*) ;;
+*) fail "the dracut hook invoked the helper as [$argv], without the configuration, --open and the mapper from boot.conf in that order" ;;
+esac
+case "$argv" in
+*"$AWKWARD"*) fail "the passphrase appeared in the helper's arguments from the dracut hook: [$argv]" ;;
+*) ;;
+esac
+[ -e /run/oubliette/asked ] || fail "the dracut hook did not remember that it asked"
+ok "once the stick is there, the dracut hook asks once and the passphrase reaches the helper on stdin"
+
+# The pass after. The queue keeps looping until the root is found, and a stub helper
+# maps nothing, so there is no /dev/mapper/<name> to notice: only the memory of having
+# asked keeps this pass quiet.
+reset_stub 0
+printf 'asked again\n' > /tmp/typed
+pass_over_dracut_hook < /tmp/typed
+[ "$(prompts)" = "0" ] || fail "the dracut hook asked again on the pass after it had asked"
+[ ! -s /tmp/stub-argv ] ||
+    fail "the dracut hook called the helper again on the pass after it had asked"
+ok "the pass after is silent: one set of attempts per boot, not per pass"
+
+# Three refusals: the attempts are spent on one pass, the boot goes on, the person is
+# told, and the passes after stay quiet. The notice reaches stderr here because
+# /dev/console is read-only in the sandbox, which is the fallback for exactly that.
+rm -f /run/oubliette/asked
+reset_stub 1
+printf 'one\ntwo\nthree\nfour\n' > /tmp/three
+pass_over_dracut_hook < /tmp/three
+[ "$(prompts)" = "3" ] ||
+    fail "three refusals drew $(prompts) prompts from the dracut hook, expected 3"
+[ "$(wc -l < /tmp/stub-argv | tr -d ' ')" = "3" ] ||
+    fail "three refusals called the helper $(wc -l < /tmp/stub-argv) times from the dracut hook, expected 3"
+grep -q 'persistence not unlocked' /tmp/err ||
+    fail "three refusals produced no notice that persistence is off:
+$(cat /tmp/err)"
+reset_stub 0
+pass_over_dracut_hook < /tmp/three
+[ "$(prompts)" = "0" ] || fail "the dracut hook asked again after three refusals"
+ok "three refusals cost the session's persistence, say so, and are not asked again"
+rm -f /run/oubliette/asked
+
 # And a helper that is missing entirely must not take the boot down either.
 mv "$HELPER" /tmp/stub-helper
 run_hook < /dev/null
 [ "$hook_status" = "0" ] || fail "the hook exited $hook_status with no helper installed"
-ok "a missing helper costs persistence, not the boot"
+reset_stub 0
+pass_over_dracut_hook < /tmp/three
+[ "$(prompts)" = "0" ] || fail "the dracut hook prompted with no helper installed"
+ok "a missing helper costs persistence, not the boot, for both hooks"
 
 cp /tmp/real-helper "$HELPER"
 chmod 0755 "$HELPER"
+# The node planted for the no-stick tier would send the real helper to a device that
+# does not exist; the real tier has the real link.
+if [ "$PLANTED_NODE" = "yes" ]; then
+    rm -f "$BY_UUID"
+fi
 
 # --- the real helper, against the real vault ---------------------------------------
 #
@@ -637,6 +769,30 @@ run_hook < /tmp/three
 ok "an already-open container is left alone, with no second prompt"
 
 cryptsetup close "$MAPPER" || fail "could not close $MAPPER"
+
+# The same unlock through the dracut hook, sourced as the queue sources it. This is the
+# path the Fedora family takes, and until this check existed nothing ran it past
+# `sh -n`: the hook could be in the wrong stage -- it was -- with a green suite.
+rm -f /run/oubliette/asked
+printf '%s\n' "$WORK_PASS" > /tmp/right
+pass_over_dracut_hook < /tmp/right
+[ -b "/dev/mapper/$MAPPER" ] ||
+    fail "/dev/mapper/$MAPPER is not a block device after the dracut hook was given the \
+right passphrase:
+$(cat /tmp/err)"
+WE_OPENED_MAPPER=yes
+[ "$(prompts)" = "1" ] ||
+    fail "the dracut hook drew $(prompts) prompts for a correct passphrase, expected 1"
+ok "the dracut hook opens the container at /dev/mapper/$MAPPER"
+
+# The pass after: the mapping exists, so nothing is asked, memory or no memory.
+rm -f /run/oubliette/asked
+pass_over_dracut_hook < /dev/null
+[ "$(prompts)" = "0" ] ||
+    fail "the dracut hook prompted again although /dev/mapper/$MAPPER was already open"
+ok "an open container keeps every later pass of the queue quiet"
+
+cryptsetup close "$MAPPER" || fail "could not close $MAPPER after the dracut hook opened it"
 
 # Duress, at the boot prompt. --open applies the policy itself, before it opens
 # anything, so that nothing in this readable hook behaves differently for a duress

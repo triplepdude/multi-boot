@@ -305,9 +305,13 @@ def initramfs_hooks_get_the_files_they_source() -> list[str]:
         installed.update(re.findall(r"(/usr/lib/oubliette/[\w.\-/]+)", line))
 
     problems: list[str] = []
-    for name in ("oubliette-pre-mount.sh", "casper-premount.sh"):
+    for name in ("oubliette-initqueue.sh", "casper-premount.sh"):
         hook = REPO / "boot/initramfs" / name
         if not hook.is_file():
+            # A problem, not a skip. The dracut hook was renamed once, and a check
+            # that quietly moved on from a name it no longer found would have gone
+            # on reporting nothing about a hook it was no longer reading.
+            problems.append(f"boot/initramfs/{name}: missing, so its sourced paths were not checked")
             continue
         for sourced in sorted(
             set(re.findall(r"^\s*\.\s+(/usr/lib/oubliette/[\w.\-/]+)", hook.read_text("utf-8"), re.M))

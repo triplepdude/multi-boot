@@ -170,7 +170,7 @@ scripts/live-premount
 scripts/live-premount/05oubliette
 usr
 usr/lib
-usr/lib/dracut/hooks/pre-mount/05-oubliette.sh
+usr/lib/dracut/hooks/initqueue/settled/00-oubliette.sh
 usr/lib/oubliette
 usr/lib/oubliette/oubliette-unlock
 usr/lib/oubliette/prompt.sh
@@ -178,8 +178,9 @@ var
 var/lib
 var/lib/dracut
 var/lib/dracut/hooks
-var/lib/dracut/hooks/pre-mount
-var/lib/dracut/hooks/pre-mount/05-oubliette.sh
+var/lib/dracut/hooks/initqueue
+var/lib/dracut/hooks/initqueue/settled
+var/lib/dracut/hooks/initqueue/settled/00-oubliette.sh
 EOF
 sort -o "$WORK/expected" "$WORK/expected"
 diff -u "$WORK/expected" "$WORK/listing" > "$WORK/listing.diff" 2>&1 ||
@@ -196,7 +197,7 @@ mode_of() { stat -c '%a' "$WORK/unpacked/$1"; }
 for entry in \
     'usr/lib/oubliette/oubliette-unlock 755' \
     'usr/lib/oubliette/prompt.sh 644' \
-    'var/lib/dracut/hooks/pre-mount/05-oubliette.sh 755' \
+    'var/lib/dracut/hooks/initqueue/settled/00-oubliette.sh 755' \
     'etc/oubliette/boot.conf 644' \
     'scripts/casper-premount/05oubliette 755' \
     'scripts/live-premount/05oubliette 755' \
@@ -216,7 +217,7 @@ ok "the helper round-trips byte for byte"
 # with no persistence and no explanation.
 for script in \
     "$WORK/unpacked/usr/lib/oubliette/prompt.sh" \
-    "$WORK/unpacked/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh" \
+    "$WORK/unpacked/usr/lib/dracut/hooks/initqueue/settled/00-oubliette.sh" \
     "$WORK/unpacked/scripts/casper-premount/05oubliette" \
     "$WORK/unpacked/conf/conf.d/oubliette"; do
     sh -n "$script" || fail "$script does not parse as POSIX sh"

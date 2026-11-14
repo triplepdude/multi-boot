@@ -27,8 +27,8 @@
 //! | `/usr/lib/oubliette/oubliette-unlock` | the helper. Statically linked, so it needs none of the distribution's libraries |
 //! | `/usr/lib/oubliette/prompt.sh` | the passphrase prompt, shared by both hooks |
 //! | `/etc/oubliette/boot.conf` | salt, KDF parameters, payload UUID. Public information; see `docs/ARCHITECTURE.md` |
-//! | `/var/lib/dracut/hooks/pre-mount/05-oubliette.sh` | dracut runs every `.sh` in its hook directories. `/var/lib` because that is the real directory in dracut-ng ≥ 102 and `/usr/lib/dracut/hooks` is the compatibility *symlink* to it — and an archive entry for a *directory* at a symlink's path is a conflict the kernel resolves by deleting the link, taking every hook the distribution shipped with it |
-//! | `/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh` | the same hook where dracut ≤ 057 (RHEL 9) looks for it. A file with no directory entry, so on ≥ 102 it follows the symlink to the path above and on a non-dracut initramfs it is skipped |
+//! | `/var/lib/dracut/hooks/initqueue/settled/00-oubliette.sh` | dracut's initqueue loop sources every `.sh` in its settled queue, in name order, and `dmsquash-live-root` is a job in that same queue — so this is the one stage that runs before the overlay is chosen, and `00-` sorts it ahead. `/var/lib` because that is the real directory in dracut-ng ≥ 102 and `/usr/lib/dracut/hooks` is the compatibility *symlink* to it — and an archive entry for a *directory* at a symlink's path is a conflict the kernel resolves by deleting the link, taking every hook the distribution shipped with it |
+//! | `/usr/lib/dracut/hooks/initqueue/settled/00-oubliette.sh` | the same hook where dracut ≤ 057 (RHEL 9) looks for it. A file with no directory entry, so on ≥ 102 it follows the symlink to the path above and on a non-dracut initramfs it is skipped |
 //! | `/scripts/casper-premount/05oubliette` | casper's hook stage, before `find_cow_device` |
 //! | `/scripts/live-premount/05oubliette` | live-boot's equivalent, same file |
 //! | `/conf/conf.d/oubliette` | rewrites initramfs-tools' `ORDER` at runtime, which is the only way the two hooks above ever run. See that file |
@@ -56,22 +56,31 @@ pub const ARCHIVE_ESP_PATH: &str = "/EFI/oubliette/oubliette.img";
 /// Where the helper is installed inside the archive.
 pub const HELPER_PATH: &str = "usr/lib/oubliette/oubliette-unlock";
 
-/// Where the dracut pre-mount hook goes, for dracut-ng >= 102.
+/// Where the dracut hook goes, for dracut-ng >= 102: the settled initqueue.
 ///
 /// Under `var/lib`, which every dracut version makes as a real directory. See the
 /// entry list in [`archive`] for why the `usr/lib` spelling cannot be used for the
 /// directory.
-pub const DRACUT_HOOK_PATH: &str = "var/lib/dracut/hooks/pre-mount/05-oubliette.sh";
+///
+/// The stage and the name are both load-bearing, and the test
+/// `the_dracut_hook_is_a_settled_job_sorted_ahead_of_dmsquash_live_root` holds them.
+/// dracut's `dmsquash-live-root` is not a hook but a job queued into
+/// `initqueue/settled/` by a udev rule, and `dracut-initqueue.sh` sources that
+/// directory's `*.sh` in glob order. Anything that has to run before it must be in the
+/// same directory with a name that sorts earlier. The `pre-mount` stage this used to
+/// use is a different service ordered `After=dracut-initqueue.service`: by then the
+/// job had run, found no `/dev/mapper/<name>`, and fallen back to a RAM overlay.
+pub const DRACUT_HOOK_PATH: &str = "var/lib/dracut/hooks/initqueue/settled/00-oubliette.sh";
 
 /// The same hook at the location dracut <= 057 reads, written as a file with no
 /// directory entry of its own. See [`archive`].
-pub const DRACUT_HOOK_PATH_LEGACY: &str = "usr/lib/dracut/hooks/pre-mount/05-oubliette.sh";
+pub const DRACUT_HOOK_PATH_LEGACY: &str = "usr/lib/dracut/hooks/initqueue/settled/00-oubliette.sh";
 
 /// The shared prompt, sourced by both hooks.
 const PROMPT: &str = include_str!("../../../boot/initramfs/prompt.sh");
 
-/// The dracut pre-mount hook.
-const DRACUT_HOOK: &str = include_str!("../../../boot/initramfs/oubliette-pre-mount.sh");
+/// The dracut initqueue hook.
+const DRACUT_HOOK: &str = include_str!("../../../boot/initramfs/oubliette-initqueue.sh");
 
 /// The initramfs-tools premount hook, used for both casper and live-boot.
 const PREMOUNT_HOOK: &str = include_str!("../../../boot/initramfs/casper-premount.sh");
@@ -191,7 +200,11 @@ pub fn archive(helper: &[u8], boot_conf: &str) -> Result<Vec<u8>, ArchiveError> 
             mode: 0o755,
         },
         Entry::Dir {
-            path: "var/lib/dracut/hooks/pre-mount",
+            path: "var/lib/dracut/hooks/initqueue",
+            mode: 0o755,
+        },
+        Entry::Dir {
+            path: "var/lib/dracut/hooks/initqueue/settled",
             mode: 0o755,
         },
         Entry::File {
@@ -207,7 +220,7 @@ pub fn archive(helper: &[u8], boot_conf: &str) -> Result<Vec<u8>, ArchiveError> 
         // As a `File` with no `Dir` entry above it, which is what makes it safe in all
         // three shapes. On dracut <= 057 the directory already exists and the hook
         // lands in it. On >= 102 the path is the distribution's symlink, so the write
-        // follows it to `var/lib/dracut/hooks/pre-mount/05-oubliette.sh` -- the same
+        // follows it to `var/lib/dracut/hooks/initqueue/settled/00-oubliette.sh` -- the same
         // file written twice, and the link survives because no entry declares a
         // different type at its path. On an initramfs with no dracut at all the parent
         // does not exist, and the kernel's unpacker skips the entry: `do_name` returns
@@ -523,10 +536,11 @@ mod tests {
          * 67 is "oubliette_unlock_loop() {". So both needles were satisfied by
          * prompt.sh alone, whatever the hooks said. Measured: delete the source and the
          * call from the dracut hook, put `return 0` in their place, and this test still
-         * passed. Nothing else covers that hook -- the sandbox test only ever runs the
-         * casper one, and the archive test only `sh -n`-checks the dracut file and
-         * stats its mode -- so the regression shipped on Fedora and RHEL with a green
-         * suite.
+         * passed. Nothing else covered that hook at the time -- the sandbox test only
+         * ran the casper one, and the archive test only `sh -n`-checked the dracut
+         * file and stat'd its mode -- so the regression shipped on Fedora and RHEL
+         * with a green suite. tests/initramfs_sandbox.sh sources the dracut hook now
+         * too, the way dracut's queue does.
          *
          * Asserted on each hook's own source now, and on a call with an argument rather
          * than the definition, which is the thing that was never being checked.
@@ -550,6 +564,68 @@ mod tests {
         assert!(
             text.contains("usr/lib/oubliette/prompt.sh"),
             "the archive does not carry the prompt the hooks source"
+        );
+    }
+
+    #[test]
+    fn the_dracut_hook_is_a_settled_job_sorted_ahead_of_dmsquash_live_root() {
+        /* The stage bug. dracut's live module does not unlock the overlay device in a
+         * hook stage at all: `dmsquash-live-genrules.sh` writes a udev rule that, when
+         * the root device appears, runs `initqueue --settled --onetime --unique
+         * /sbin/dmsquash-live-root`, which drops `dmsquash-live-root.sh` into
+         * `initqueue/settled/`. `dracut-initqueue.sh` then loops over every `*.sh`
+         * in that directory with `job=$job . "$job"`, in glob order, every time udev
+         * is quiet. (Spelled out rather than quoted: the literal glob would open a
+         * nested block comment here.) `iso-scan.sh` is queued the same way from the
+         * cmdline stage and is what finds the image on the payload partition.
+         *
+         * The hook lived under `pre-mount`, justified by that stage's unit being
+         * `After=cryptsetup.target`. The unit is also `After=dracut-initqueue.service`,
+         * so every job above had run by then -- and `do_live_overlay` had tried
+         * `mount -n -t auto /dev/mapper/oubliette`, found no such device, swallowed
+         * the failure with `|| :` and taken a RAM overlay. The unlock that followed was
+         * correct and useless, on every dracut boot, and
+         * `rd.live.overlay.nouserconfirmprompt=1` kept dracut from saying so.
+         *
+         * So two things have to hold, both spellings of the path included. The hook
+         * must sit in the settled queue, because that is where the job it has to
+         * precede runs. And its name must sort before `dmsquash-live-root.sh` and
+         * before `iso-scan.sh` in the order a shell glob yields -- byte order, under
+         * the C locale an initramfs runs in -- so that on the pass where the stick has
+         * appeared the unlock happens before iso-scan loop-mounts the image and before
+         * dmsquash-live-root looks for the mapping on the pass after.
+         */
+        for path in [DRACUT_HOOK_PATH, DRACUT_HOOK_PATH_LEGACY] {
+            let (dir, name) = path.rsplit_once('/').expect("a path with a directory");
+            assert!(
+                dir.ends_with("/dracut/hooks/initqueue/settled"),
+                "{path} is not in dracut's settled initqueue, which is the only stage \
+                 that runs before dmsquash-live-root chooses the overlay"
+            );
+            assert!(
+                name.ends_with(".sh"),
+                "{path}: the queue loop globs *.sh and would never source this"
+            );
+            for job in ["dmsquash-live-root.sh", "iso-scan.sh"] {
+                assert!(
+                    name.as_bytes() < job.as_bytes(),
+                    "{name} sorts after {job}, so dracut would run that job first"
+                );
+            }
+        }
+        // The hook is sourced on every pass of the queue, so it has to wait for the
+        // stick rather than spend its three attempts before udev has produced the
+        // device, and it has to remember that it asked rather than ask again on every
+        // pass after a refusal. Both are in the script; the sandbox test drives them.
+        assert!(
+            DRACUT_HOOK.contains("/dev/disk/by-uuid/$OUBLIETTE_PAYLOAD_UUID"),
+            "the hook does not wait for the payload partition the helper finds the \
+             stick by"
+        );
+        assert!(
+            DRACUT_HOOK.contains("/run/oubliette/asked"),
+            "the hook has no memory of having asked, so a refused passphrase would be \
+             asked for again on every pass of the queue"
         );
     }
 

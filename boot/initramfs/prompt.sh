@@ -18,8 +18,8 @@
 #
 # # Why it reads /dev/console rather than stdin
 #
-# A dracut pre-mount hook runs under systemd, whose stdin for the service is not the
-# terminal the person is looking at. /dev/console is, on every machine this can boot on,
+# A dracut initqueue hook runs inside dracut-initqueue.service, whose stdin is
+# `StandardInput=null` and not the terminal the person is looking at. /dev/console is, on every machine this can boot on,
 # because the kernel guarantees it. casper's hooks usually do have a terminal, but
 # reading the same way in both places means one code path to be wrong in.
 

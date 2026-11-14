@@ -151,9 +151,14 @@ Three traps here, all of which have bitten people:
    dracut-ng, which is why Fedora 43 can ship 107 at all.
 2. **A failed overlay mount is swallowed** with `|| :`. If the dm-crypt mapping is not
    ready when `dmsquash-live-root` runs, dracut silently falls back to a RAM overlay and
-   the user's persistence appears to work until reboot. Any injected unlock must
-   therefore run in the `pre-mount` stage, whose unit carries
-   `After=...cryptsetup.target`.
+   the user's persistence appears to work until reboot. And `dmsquash-live-root` is not
+   a hook stage: it is a job in the **settled initqueue**, queued by a udev rule the
+   moment the root device appears and sourced by `dracut-initqueue.sh` in name order
+   with every other job there. Any injected unlock must therefore be a settled
+   initqueue job itself, named to sort before `dmsquash-live-root.sh` and before
+   `iso-scan.sh`. The `pre-mount` stage, which this project used first because its unit
+   carries `After=...cryptsetup.target`, is also `After=dracut-initqueue.service` — the
+   queue has drained and the RAM overlay is already chosen by the time it runs.
 3. **There is no `/usr/sbin/cryptsetup` in Fedora's live initrd** — only
    `systemd-cryptsetup` and `libcryptsetup.so.12`. An injected script cannot call
    `cryptsetup luksOpen` unless it ships the binary.
@@ -174,7 +179,7 @@ arguments, so the addendum is simply appended.
 So the injection is a cpio archive, not a busybox userland that unpacks the
 distribution's initramfs and swaps device nodes underneath it.
 
-If a hook script is needed — to perform a LUKS unlock before `pre-mount` — the
+If a hook script is needed — to perform a LUKS unlock before `dmsquash-live-root` — the
 directory depends on the dracut version, and this is a genuine trap:
 `/lib/dracut/hooks` for ≤102 (RHEL 9), `/var/lib/dracut/hooks` for ≥103 (Fedora 41–43),
 with `/etc/dracut/hooks` only from 110. A hook dropped in the wrong one is silently
@@ -196,7 +201,7 @@ ended in the emergency shell.
 Measured on Linux 6.12.107 under qemu against a fixture laid out as ≥103 does it.
 Without the archive, `/usr/lib/dracut/hooks` is a symlink and `/lib/dracut/hooks` lists
 both `cmdline` and `pre-mount`; with it, the path became a real directory and `cmdline`
-was gone. The hook now goes to `var/lib/dracut/hooks/pre-mount/`, which every dracut
+was gone. The hook now goes to `var/lib/dracut/hooks/initqueue/settled/`, which every dracut
 makes as a real directory, and the ≤057 spelling is shipped as a *file* with no
 directory entry above it — so on ≥102 it follows the distribution's symlink to the same
 place, and on an initramfs with no dracut the kernel skips it and carries on.
@@ -309,8 +314,8 @@ persistence entry in the generated menu. Eight files:
 | `/usr/lib/oubliette/oubliette-unlock` | the helper. Statically linked against musl, so it needs none of the distribution's libraries |
 | `/usr/lib/oubliette/prompt.sh` | the passphrase prompt, shared by both hooks |
 | `/etc/oubliette/boot.conf` | salt, KDF parameters, payload UUID. Public information; [ARCHITECTURE.md](ARCHITECTURE.md) says why |
-| `/var/lib/dracut/hooks/pre-mount/05-oubliette.sh` | dracut runs every `.sh` in its hook directories. The `var/lib` spelling because that is the real directory on ≥102 and `usr/lib/dracut/hooks` is the compatibility symlink to it; see the trap above |
-| `/usr/lib/dracut/hooks/pre-mount/05-oubliette.sh` | the same hook where ≤057 looks for it, written as a file with no directory entry of its own |
+| `/var/lib/dracut/hooks/initqueue/settled/00-oubliette.sh` | dracut's initqueue loop sources every `.sh` in its settled queue in name order, and `dmsquash-live-root` runs from that same queue, so `00-` puts the unlock ahead of it; see trap 2 above. The `var/lib` spelling because that is the real directory on ≥102 and `usr/lib/dracut/hooks` is the compatibility symlink to it; see the trap above |
+| `/usr/lib/dracut/hooks/initqueue/settled/00-oubliette.sh` | the same hook where ≤057 looks for it, written as a file with no directory entry of its own |
 | `/scripts/casper-premount/05oubliette` | casper's hook stage, before `find_cow_device` |
 | `/scripts/live-premount/05oubliette` | live-boot's equivalent, the same file |
 | `/conf/conf.d/oubliette` | rewrites initramfs-tools' `ORDER` at runtime, which is the only way the two hooks above ever run |
@@ -331,8 +336,8 @@ wrong:
 - **The hooks prompt; the helper never does.** `oubliette-unlock` reads the passphrase
   from stdin and nothing else, so it never appears in `argv`, which is world-readable
   through `/proc`. The prompt reads `/dev/console` rather than stdin because a dracut
-  pre-mount hook runs under systemd, whose stdin for the service is not the terminal
-  the person is looking at.
+  initqueue hook runs inside `dracut-initqueue.service`, whose stdin is
+  `StandardInput=null` and not the terminal the person is looking at.
 
 Nothing in the archive branches on a duress passphrase. It is readable on the stick
 without any passphrase at all, so anything there that treated one differently would
@@ -473,7 +478,9 @@ where they fit — every file in `/conf/conf.d/` is sourced by `init`, and
 
 This does not apply to dracut, which does enable a stage by the presence of a file:
 `dracut-pre-mount.service` carries `ConditionDirectoryNotEmpty=|` for each hook
-directory.
+directory, and `dracut-initqueue.service` runs whenever a `cmdline` hook called
+`need_initqueue` — which `parse-dmsquash-live.sh` does, through `wait_for_dev`, on
+every live boot.
 
 ## Resulting plan
 
@@ -483,7 +490,7 @@ directory.
 | Fedora/dracut | `loopback` + `iso-scan/filename=` + `root=live:CDLABEL=` | none |
 | Debian live-boot | `loopback` + `findiso=` | none |
 | archiso | `loopback` + `img_dev=`/`img_loop=` | none |
-| encrypted persistence, dracut | `pre-mount` hook recovers the header from the vault and unlocks, then `rd.live.overlay=/dev/mapper/…`. Not `rd.luks.uuid=`: there is no LUKS2 header on the medium for it to find. **Needs `cryptsetup` and `losetup` already in the image's own initrd** — the addendum ships neither, and Fedora's initrd has neither, so there the helper reports that it cannot map the container and persistence stays unmounted | a second `initrd`, appended by the menu |
+| encrypted persistence, dracut | a settled initqueue job, sorted ahead of `dmsquash-live-root`, recovers the header from the vault and unlocks, then `rd.live.overlay=/dev/mapper/…`. Not `rd.luks.uuid=`: there is no LUKS2 header on the medium for it to find. **Needs `cryptsetup` and `losetup` already in the image's own initrd** — the addendum ships neither, and Fedora's initrd has neither, so there the helper reports that it cannot map the container and persistence stays unmounted | a second `initrd`, appended by the menu |
 | encrypted persistence, casper | unlock before premount so the `writable` label appears, then `persistent` | the same second `initrd`: a `casper-premount` script **and a rewritten `ORDER`** |
 | encrypted persistence, live-boot | `persistence` + `persistence-label=writable`, and a `persistence.conf` inside the container | the same second `initrd`, as a `live-premount` script |
 | Windows installer | **not built**: recognized, then chainloaded as WinPE, which cannot reach `\sources\install.wim` | n/a |

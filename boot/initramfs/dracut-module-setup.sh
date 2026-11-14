@@ -5,14 +5,20 @@
 # POSIX sh because dracut sources these with bash and provides bash-only helpers
 # (inst, inst_hook, inst_simple).
 #
-# Three things are installed: the askpass diversion that performs the duress check, a
-# pre-mount hook, and the prompt loop that hook sources.
+# Three things are installed: the askpass diversion that performs the duress check, an
+# initqueue hook in the settled queue, and the prompt loop that hook sources.
 #
-# pre-mount is the correct stage and not an arbitrary choice --
-# dracut-pre-mount.service carries `After=...cryptsetup.target`, so by then a LUKS
-# unlock has happened and /dev/mapper/<name> exists. Running earlier means
-# dmsquash-live-root finds no overlay device and silently falls back to a RAM overlay,
-# because that mount failure is swallowed with `|| :`.
+# The settled queue is the one stage that is early enough, and this used to be wrong.
+# dmsquash-live-root is itself a settled initqueue job -- `dmsquash-live-genrules.sh`
+# queues it from a udev rule the moment the root device appears -- and
+# `dracut-initqueue.sh` sources the jobs in `initqueue/settled/` in glob order. A
+# pre-mount hook, where this was, runs from `dracut-pre-mount.service`, which is
+# `After=dracut-initqueue.service`: the queue had drained, dmsquash-live-root had found
+# no `/dev/mapper/<name>`, swallowed the mount failure with `|| :` and taken a RAM
+# overlay, and the unlock that followed opened a device nothing would use. Priority 00
+# makes the installed name sort before `dmsquash-live-root.sh` and `iso-scan.sh`, so on
+# the pass where the stick has appeared the unlock comes first; the hook's own header
+# walks through the passes.
 
 # shellcheck disable=SC2317  # dracut sources this; functions are called by dracut.
 # shellcheck disable=SC2154  # moddir and hostonly are set by dracut before sourcing.
@@ -29,7 +35,7 @@ depends() {
 }
 
 install() {
-    inst_hook pre-mount 05 "$moddir/oubliette-pre-mount.sh"
+    inst_hook initqueue/settled 00 "$moddir/oubliette-initqueue.sh"
 
     # The prompt loop the hook sources, which was missing. Without it the hook is
     # installed and useless: it tests `[ -r /usr/lib/oubliette/prompt.sh ]`, finds
