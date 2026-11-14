@@ -535,32 +535,45 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
         let model = attr(&dir, "device/model").unwrap_or_default();
         let label = format!("{vendor} {model}").trim().to_string();
         let removable = attr(&dir, "removable").as_deref() == Some("1");
-        // A device the kernel will not write is refused on that alone, ahead of what
-        // the running system may be doing with it: unmounting changes nothing about a
-        // write-protect switch. Then a mount or a swap gives the better message, so
-        // `holders/` is only consulted when neither had anything to say about this
-        // disk, and the blanket ZFS rule only when nothing did.
-        let blocked = read_only(sys, &name)
-            .or_else(|| {
-                committed
-                    .disks
-                    .iter()
-                    .find(|(disk, _)| *disk == name)
-                    .map(|(_, why)| why.clone())
-            })
-            .or_else(|| held_by(sys, &name))
-            .or_else(|| {
-                // A pool's members cannot be identified, so the only safe answer is to
-                // offer no fixed disk while one is imported. The stick this tool exists
-                // to write is removable and is still offered.
-                (committed.zfs_imported && !removable).then(|| {
-                    "in use: ZFS is in use on this machine -- a pool is imported, or a \
+        // What the running system is doing with the disk comes first, and a device the
+        // kernel will not write is said after it, or alone when nothing else applies.
+        //
+        // This was the other way round -- read-only first, on the reasoning that
+        // unmounting changes nothing about a write-protect switch -- and the installer's
+        // own medium showed what that costs. tests/image_boot.sh attaches the image as a
+        // read-only drive, so the emulated stick reports /sys/block/<disk>/ro as 1, and
+        // the list then said "read-only: the kernel will not write this device" about
+        // the disk the installer had booted from, while the sentence that tells a person
+        // which stick that is was never shown; the test's check for it failed, and so
+        // would a person reading the page with a write-protected installer stick. Both
+        // facts are true, and both are kept: the mount, swap or medium reason leads,
+        // because it says what the disk is, and the write-protect fact follows it. Then
+        // `holders/` is consulted only when neither had anything to say, and the blanket
+        // ZFS rule only when nothing did.
+        let in_use = committed
+            .disks
+            .iter()
+            .find(|(disk, _)| *disk == name)
+            .map(|(_, why)| why.clone());
+        let blocked = match (in_use, read_only(sys, &name)) {
+            (Some(why), Some(ro)) => Some(format!("{why}. Also {ro}")),
+            (Some(why), None) => Some(why),
+            (None, Some(ro)) => Some(ro),
+            (None, None) => None,
+        }
+        .or_else(|| held_by(sys, &name))
+        .or_else(|| {
+            // A pool's members cannot be identified, so the only safe answer is to
+            // offer no fixed disk while one is imported. The stick this tool exists
+            // to write is removable and is still offered.
+            (committed.zfs_imported && !removable).then(|| {
+                "in use: ZFS is in use on this machine -- a pool is imported, or a \
                      dataset is mounted -- and a pool's member disks cannot be told \
                      apart from /proc, so no fixed disk is offered while that is true. \
                      The command-line tool will write a disk you name."
-                        .to_string()
-                })
-            });
+                    .to_string()
+            })
+        });
         disks.push(Disk {
             path: format!("/dev/{name}"),
             bytes: sectors * SYSFS_SECTOR,
@@ -2999,20 +3012,58 @@ mod tests {
         assert_eq!(not_writable(&f.root, Path::new("/dev/sdc")), None);
         assert_eq!(not_writable(&f.root, Path::new("/tmp/stick.img")), None);
 
-        // Read-only is the reason even when something is mounted from it, because
-        // unmounting would change nothing about the switch.
+        // When something is mounted from it as well, the mount leads -- it says what
+        // the disk is -- and the write-protect fact follows, since unmounting would
+        // change nothing about the switch. The medium test below is the case that
+        // decided the order.
         let disks = enumerate(&f.root, InUse::mounted("/dev/sdb1 /mnt vfat ro 0 0\n"));
         let locked = disks.iter().find(|d| d.name == "sdb").unwrap();
         assert!(
-            locked
-                .blocked
-                .as_deref()
-                .is_some_and(|w| w.starts_with("read-only:")),
+            locked.blocked.as_deref().is_some_and(|w| {
+                w.starts_with("in use: something is mounted from it at /mnt")
+                    && w.contains("Also read-only:")
+            }),
             "{:?}",
             locked.blocked
         );
     }
 
+    #[test]
+    fn a_read_only_medium_is_still_named_as_the_disk_the_installer_booted_from() {
+        /* The two facts met on the installer's own stick. tests/image_boot.sh attaches
+         * the image as a read-only drive, the emulated stick reports ro as 1, and with
+         * the write-protect check ahead of everything the list said "read-only: the
+         * kernel will not write this device" about the medium -- true, and not the
+         * sentence a person reading the page needs, which is that this is the disk the
+         * installer booted from. The in-use reason leads; the write-protect fact is
+         * kept after it, since a released medium that is write-protected still cannot
+         * be written. */
+        let f = Fixture::new("read-only-medium");
+        f.disk("sdb", 1 << 21, true, "Live")
+            .partition("sdb", "sdb1")
+            .devno("sdb", "8:16")
+            .devno("sdb1", "8:17")
+            .disk("sdc", 1 << 21, true, "Other");
+        std::fs::write(f.root.join("block/sdb/ro"), "1\n").unwrap();
+        let table = "40 27 8:17 / /run/live/medium ro - iso9660 /dev/sdb1 ro\n";
+        let disks = enumerate(&f.root, InUse::mounted(table));
+        let medium = disks.iter().find(|d| d.name == "sdb").unwrap();
+        let why = medium.blocked.as_deref().unwrap_or_default();
+        assert!(
+            why.starts_with(LIVE_MEDIUM_REASON),
+            "a read-only medium was not named as the disk the installer booted from: {why}"
+        );
+        assert!(
+            why.contains("read-only") && why.contains("/sys/block/sdb/ro is 1"),
+            "the write-protect fact was dropped: {why}"
+        );
+        // The command line gets the same sentence.
+        assert_eq!(
+            why_not(&f.root, InUse::mounted(table), Path::new("/dev/sdb1")).as_deref(),
+            Some(why)
+        );
+        assert!(disks.iter().find(|d| d.name == "sdc").unwrap().usable());
+    }
     #[test]
     fn every_assembled_prefix_is_also_one_enumerate_skips() {
         // ASSEMBLED is documented as a subset of NEVER. If a prefix were added here and
