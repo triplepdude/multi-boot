@@ -212,9 +212,16 @@ $(helper_said)"
 }
 
 # Let udev finish reacting to the partition table provisioning just wrote before
-# anything relies on /dev/disk/by-uuid. On a host whose udev manages that directory
-# for loop devices too, it may still be removing and re-creating links for these
-# partitions, and a helper run that lands in the gap finds no stick. Advisory, like
+# anything relies on /dev/disk/by-uuid. This is what failed on GitHub's run 133, and
+# the mechanism was then reproduced on purpose in the device-mapper machine, with
+# udev 257: its persistent-storage rules do not exclude loop devices, so it creates
+# the by-uuid link for a loop partition itself; processing a remove event deletes
+# whatever link is at that path, the one planted above included; the add event that
+# follows re-creates it once blkid has run. A partition table re-read -- what sgdisk
+# and partprobe do during provisioning -- produces exactly that remove and add, and
+# the link was missing in 2 of 20 polls over the second after one, present again
+# after `udevadm settle`. A helper run in that gap finds no stick and reports no
+# role, which is what the third of the three checks below did once. Advisory, like
 # every other use of it in this tree.
 if command -v udevadm > /dev/null 2>&1; then
     udevadm settle 2> /dev/null || true
