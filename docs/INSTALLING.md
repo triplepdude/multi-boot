@@ -369,7 +369,11 @@ lines as there are containers and refuses duplicates.
 
 ```sh
 # A directory copies every .iso in it. --recipe also verifies each image against the
-# SHA-256 the recipe recorded, and writes the public manifest onto the stick.
+# SHA-256 the recipe recorded, and writes the public manifest onto the stick. An image
+# cataloged under another name (catalog-add --name) goes onto the stick under that
+# name, which is the one the menu asks for; the copy finds its entry by digest and says
+# so. An image the recipe does not list is copied under its own name, and the output
+# says the menu will not list it.
 sudo $O copy-images --device /dev/sdX --recipe mine.toml ~/Downloads/isos/
 
 # After adding an image to the recipe, rebuild the boot chain so the menu lists it.

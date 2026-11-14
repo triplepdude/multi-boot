@@ -15,6 +15,8 @@
 #   5. the digests on the stick match what the recipe recorded
 #   6. the manifest on the stick is the reduced one: no container names or roles
 #   7. the payload is unmounted afterwards
+#   8. an image cataloged under another name (--name) lands under that name, which
+#      is the one the menu and SHA256SUMS use, and not under the source file's
 #
 # Needs root and some way to mount exFAT. Skips otherwise unless
 # OUBLIETTE_REQUIRE_EXFAT=1, which CI sets so that a skip there cannot quietly mean
@@ -174,28 +176,44 @@ grep -q 'payload' "$WORK/provision.log" || fail "provisioning never mentioned th
 # --force because these are valid ISO9660 but match no known boot recipe, which
 # catalog-add refuses by default and tells you to override. That refusal is correct and
 # is covered elsewhere; here it is in the way of testing the copy.
+#
+# The second image is cataloged under a name other than its file's. The recipe, the
+# menu and SHA256SUMS then all say beta-renamed.iso, and copy-images used to write
+# beta.iso regardless: the menu entry asked the kernel for a file that was not on the
+# stick, the verification loop stepped over the entry it could not find without a word,
+# and the command reported success. The copy now resolves the source to its entry --
+# by digest, since no entry is named beta.iso -- and writes the recipe's name.
 "$OUBLIETTE" catalog-add --recipe "$WORK/recipe.toml" --iso "$WORK/images/alpha.iso" \
     --name alpha.iso --force > "$WORK/cat.log" 2>&1 ||
     { cat "$WORK/cat.log" >&2; fail "catalog-add failed"; }
 "$OUBLIETTE" catalog-add --recipe "$WORK/recipe.toml" --iso "$WORK/images/beta.iso" \
-    --name beta.iso --force >> "$WORK/cat.log" 2>&1 ||
+    --name beta-renamed.iso --force >> "$WORK/cat.log" 2>&1 ||
     { cat "$WORK/cat.log" >&2; fail "catalog-add failed for the second image"; }
-ok "cataloged both images in the recipe"
+ok "cataloged both images in the recipe, the second under another name"
 
 "$OUBLIETTE" copy-images --device "$LOOP" --recipe "$WORK/recipe.toml" \
     "$WORK/images" > "$WORK/copy.log" 2>&1 ||
     { cat "$WORK/copy.log" >&2; fail "copy-images failed"; }
 
 grep -q 'alpha.iso' "$WORK/copy.log" || fail "copy-images did not mention alpha.iso"
-grep -q 'beta.iso' "$WORK/copy.log" || fail "copy-images did not mention beta.iso"
+grep -q 'beta-renamed.iso' "$WORK/copy.log" ||
+    fail "copy-images did not mention beta-renamed.iso: $(cat "$WORK/copy.log")"
 ok "copy-images copied both images from the directory"
+
+grep -q 'beta.iso is listed in the recipe as beta-renamed.iso' "$WORK/copy.log" ||
+    fail "copy-images did not say it was renaming beta.iso: $(cat "$WORK/copy.log")"
+ok "copy-images said which name the recipe gives the second image"
 
 grep -q 'README.txt' "$WORK/copy.log" && fail "copy-images copied a non-image"
 ok "the non-image in the same directory was left alone"
 
-grep -qE '^  ok +(alpha|beta)\.iso' "$WORK/copy.log" ||
-    fail "copy-images did not verify the digests: $(cat "$WORK/copy.log")"
-ok "the digests on the stick match what the recipe recorded"
+grep -qE '^  ok +alpha\.iso' "$WORK/copy.log" ||
+    fail "copy-images did not verify alpha.iso: $(cat "$WORK/copy.log")"
+grep -qE '^  ok +beta-renamed\.iso' "$WORK/copy.log" ||
+    fail "copy-images did not verify beta-renamed.iso: $(cat "$WORK/copy.log")"
+grep -q 'missing' "$WORK/copy.log" &&
+    fail "copy-images reported an entry missing from the stick: $(cat "$WORK/copy.log")"
+ok "the digests on the stick match what the recipe recorded, under the recipe's names"
 
 # ---------------------------------------------------------------- read it back
 
@@ -204,12 +222,21 @@ ok "the digests on the stick match what the recipe recorded"
 mkdir -p "$WORK/mnt"
 mount -t "$EXFAT_T" -o ro "$PAYLOAD" "$WORK/mnt" || fail "could not mount the payload"
 [ -f "$WORK/mnt/isos/alpha.iso" ] || fail "alpha.iso is not in /isos on the stick"
-[ -f "$WORK/mnt/isos/beta.iso" ] || fail "beta.iso is not in /isos on the stick"
+[ -f "$WORK/mnt/isos/beta-renamed.iso" ] ||
+    fail "beta-renamed.iso is not in /isos on the stick: $(ls "$WORK/mnt/isos")"
 ok "both images are in /isos on the stick"
+
+# Under the recipe's name only. A copy under the source's name as well would be a
+# second multi-gigabyte file nothing on the stick refers to.
+[ ! -e "$WORK/mnt/isos/beta.iso" ] ||
+    fail "beta.iso is on the stick under the source file's name, which the menu never asks for"
+ok "the renamed image is on the stick under the recipe's name and not the source's"
 
 cmp -s "$WORK/images/alpha.iso" "$WORK/mnt/isos/alpha.iso" ||
     fail "alpha.iso on the stick differs from the original"
-ok "the copied bytes are identical to the original"
+cmp -s "$WORK/images/beta.iso" "$WORK/mnt/isos/beta-renamed.iso" ||
+    fail "beta-renamed.iso on the stick differs from the original beta.iso"
+ok "the copied bytes are identical to the originals"
 
 MANIFEST=$(find "$WORK/mnt" -maxdepth 1 -name '*.toml' | head -1)
 [ -n "$MANIFEST" ] || fail "no manifest was written to the payload"

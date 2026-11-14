@@ -1559,6 +1559,16 @@ fn cmd_copy_images(
         }
     }
 
+    // Read before anything is mounted, because the copy consults it: an image the
+    // recipe lists under another name -- `catalog-add --name` -- goes onto the stick
+    // under that name, which is the one the menu and SHA256SUMS use. It used to be read
+    // afterwards, for the verification only, and the copy used the source file's name
+    // for everything.
+    let recipe = match recipe {
+        Some(path) => Some((path, load_recipe(&path.to_path_buf(), None)?)),
+        None => None,
+    };
+
     let scratch = scratch::Scratch::namespaced("copy-images").map_err(CliError::Scratch)?;
     let mount = payload::PayloadMount::open(device, scratch.dir())?;
     println!(
@@ -1568,15 +1578,15 @@ fn cmd_copy_images(
     );
 
     let mut say = |s: &str| println!("  {s}");
-    let copied = payload::copy_images(&mount, &files, &mut say)?;
+    let entries = recipe.as_ref().map(|(_, r)| r.isos.as_slice());
+    let copied = payload::copy_images(&mount, &files, entries, &mut say)?;
 
     // Verify after copying rather than before. What matters is that the bytes on the
     // stick are right, and a stick is exactly where a bad write happens.
-    if let Some(recipe_path) = recipe {
+    if let Some((recipe_path, recipe)) = recipe {
         println!();
         println!("verifying against {}", recipe_path.display());
         let dir = mount.path().join(payload::ISO_DIR);
-        let recipe = load_recipe(&recipe_path.to_path_buf(), None)?;
 
         // Write the public manifest while the payload is mounted, which is the step
         // that completes the command-line path: `provision` can only print the
@@ -1606,22 +1616,9 @@ fn cmd_copy_images(
         })?;
         println!("  wrote    {}", oubliette_boot::SHA256SUMS_NAME);
 
-        let mut bad = 0usize;
-        for iso in &recipe.isos {
-            let on_stick = dir.join(&iso.path);
-            if !on_stick.exists() {
-                continue;
-            }
-            let got = oubliette_iso::sha256_file(&on_stick)
-                .map_err(|e| CliError::CatalogSigning(e.to_string()))?;
-            if got == iso.sha256 {
-                println!("  ok       {}", iso.path);
-            } else {
-                println!("  MISMATCH {}", iso.path);
-                println!("    recipe {}", iso.sha256);
-                println!("    stick  {got}");
-                bad += 1;
-            }
+        let (report, bad) = verify_images(&dir, &recipe.isos)?;
+        for line in &report {
+            println!("  {line}");
         }
         if bad > 0 {
             // Unmount before returning, so the stick is consistent even though the
@@ -1639,6 +1636,43 @@ fn cmd_copy_images(
         human(copied.iter().map(|(_, b)| b).sum())
     );
     Ok(())
+}
+
+/// Check every recipe entry against what is in the stick's image directory.
+///
+/// Returns the lines to print and the number of mismatches. A mismatch is an error: the
+/// bytes on the stick are not the bytes the recipe recorded, and the stick is exactly
+/// where a bad write happens. An entry with no file is reported and is not an error --
+/// `copy-images` can be run with some of the images, and the rest later -- but it is
+/// reported, where it used to be skipped with `continue` and nothing said. That silence
+/// is how a renamed image went unnoticed: the copy had written it under the source's
+/// name, the entry's name was not on the stick, the loop stepped over it, and the
+/// command reported success for a stick whose menu asked for a file that was not there.
+fn verify_images(
+    dir: &Path,
+    isos: &[oubliette_manifest::IsoEntry],
+) -> Result<(Vec<String>, usize), CliError> {
+    let mut report = Vec::new();
+    let mut bad = 0usize;
+    for iso in isos {
+        let name = iso.path.trim_start_matches('/');
+        let on_stick = dir.join(name);
+        if !on_stick.exists() {
+            report.push(format!("missing  {name} (not on the stick)"));
+            continue;
+        }
+        let got = oubliette_iso::sha256_file(&on_stick)
+            .map_err(|e| CliError::CatalogSigning(e.to_string()))?;
+        if got == iso.sha256 {
+            report.push(format!("ok       {name}"));
+        } else {
+            report.push(format!("MISMATCH {name}"));
+            report.push(format!("  recipe {}", iso.sha256));
+            report.push(format!("  stick  {got}"));
+            bad += 1;
+        }
+    }
+    Ok((report, bad))
 }
 
 fn cmd_status(device: PathBuf, manifest: Option<PathBuf>) -> Result<(), CliError> {
@@ -1825,6 +1859,65 @@ mod tests {
         );
         drop(helper);
         std::fs::remove_dir_all(scratch.dir()).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verification_reports_an_entry_that_is_not_on_the_stick() {
+        // The loop said `if !on_stick.exists() { continue; }` and nothing else, so an
+        // entry whose file was not there -- which is what a renamed image produced, every
+        // time -- went unmentioned, and the command reported success. Missing is
+        // reported and not an error; a mismatch is both.
+        let dir = test_dir("verify-images");
+        std::fs::write(dir.join("alpha.iso"), b"alpha bytes").unwrap();
+        std::fs::write(dir.join("gamma.iso"), b"not what was recorded").unwrap();
+        let sha = |name: &str| oubliette_iso::sha256_file(&dir.join(name)).unwrap();
+        let with = |path: &str, sha256: String| {
+            let mut e = an_iso();
+            e.path = path.into();
+            e.sha256 = sha256;
+            e
+        };
+        let isos = [
+            with("alpha.iso", sha("alpha.iso")),
+            with("beta-renamed.iso", "b".repeat(64)),
+            with("gamma.iso", "c".repeat(64)),
+        ];
+
+        let (report, bad) = verify_images(&dir, &isos).expect("verify");
+        assert_eq!(bad, 1, "{report:?}");
+        // Compared word by word, and the name's column separately, because the padding
+        // between the verdict and the name is what lines the three verdicts up and a
+        // literal with that padding in it reads as an eaten line join to
+        // scripts/check-messages.py.
+        let line = |first: &str| {
+            report
+                .iter()
+                .find(|l| l.split_whitespace().next() == Some(first))
+                .unwrap_or_else(|| panic!("no {first} line: {report:?}"))
+        };
+        assert_eq!(
+            line("ok").split_whitespace().collect::<Vec<_>>(),
+            ["ok", "alpha.iso"]
+        );
+        assert_eq!(
+            line("missing").split_whitespace().collect::<Vec<_>>(),
+            ["missing", "beta-renamed.iso", "(not", "on", "the", "stick)"],
+            "no line says beta-renamed.iso is missing: {report:?}"
+        );
+        assert_eq!(
+            line("MISMATCH").split_whitespace().collect::<Vec<_>>(),
+            ["MISMATCH", "gamma.iso"]
+        );
+        for first in ["ok", "missing", "MISMATCH"] {
+            assert_eq!(
+                line(first)
+                    .find(".iso")
+                    .map(|at| line(first)[..at].rfind(' ')),
+                Some(Some(8)),
+                "the names do not line up in one column: {report:?}"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

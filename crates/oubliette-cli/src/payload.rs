@@ -18,6 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
+use oubliette_manifest::IsoEntry;
 use oubliette_sys::{Live, Sys};
 
 /// A mounted payload partition, unmounted when this is dropped.
@@ -78,6 +79,14 @@ pub enum PayloadError {
          To read a stick's manifest without mounting it, pass --manifest <path>."
     )]
     NeedsRoot,
+    /// A source image could not be hashed to find which recipe entry it is.
+    #[error("hashing {path} to find its entry in the recipe: {source}")]
+    Hash {
+        /// The source file.
+        path: String,
+        /// Underlying error.
+        source: oubliette_iso::IsoError,
+    },
 }
 
 impl PayloadMount {
@@ -285,24 +294,110 @@ pub fn find_exfat_partition(device: &Path) -> Result<PathBuf, PayloadError> {
 /// Where images live on the payload partition.
 pub const ISO_DIR: &str = "isos";
 
+/// The name a source file takes on the stick, and how it was decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placement {
+    /// A recipe entry names it. `name` is the entry's path, which the menu and
+    /// SHA256SUMS use; `renamed` says it differs from the source's own file name.
+    Listed {
+        /// The entry's path, with no leading slash.
+        name: String,
+        /// Whether the source file is called something else.
+        renamed: bool,
+    },
+    /// No entry matches it, by name or by digest, so it keeps its own name -- and the
+    /// menu, generated from the recipe, will not list it.
+    Unlisted {
+        /// The source's own file name.
+        name: String,
+    },
+}
+
+/// Decide [`Placement`] for one source file against the recipe's entries.
+///
+/// `catalog-add --name X` records the image under `X` -- `IsoEntry::path` is that bare
+/// name, see `catalog::describe` -- and the menu and SHA256SUMS then name `X`. The copy
+/// used the source file's own name regardless, so a renamed image landed on the stick
+/// under a name nothing on the stick referred to: the menu entry asked the kernel for a
+/// file that was not there, and the verification afterwards skipped the entry it could
+/// not find without a word and reported success.
+///
+/// By name first, since that is the ordinary case and costs nothing. Otherwise by
+/// digest, because the digest is the one thing the recipe recorded that identifies the
+/// bytes rather than the name: `sha256` is called at most once, on the source, only
+/// when the name did not settle it. The caller supplies it so the hashing of a
+/// multi-gigabyte file -- and the saying so -- stays in the caller, and so this can be
+/// tested with a hasher that returns what the test says.
+///
+/// A leading slash on an entry's path is ignored, as `catalog::verify` ignores it: the
+/// path is relative to the payload root whether or not it is written with one.
+pub fn place_image<E>(
+    source_name: &str,
+    source: &Path,
+    entries: &[IsoEntry],
+    sha256: impl FnOnce(&Path) -> Result<String, E>,
+) -> Result<Placement, E> {
+    let bare = |entry: &IsoEntry| entry.path.trim_start_matches('/').to_string();
+    if let Some(entry) = entries.iter().find(|e| bare(e) == source_name) {
+        return Ok(Placement::Listed {
+            name: bare(entry),
+            renamed: false,
+        });
+    }
+    let digest = sha256(source)?;
+    if let Some(entry) = entries.iter().find(|e| e.sha256 == digest) {
+        return Ok(Placement::Listed {
+            name: bare(entry),
+            renamed: true,
+        });
+    }
+    Ok(Placement::Unlisted {
+        name: source_name.to_string(),
+    })
+}
+
 /// Copy `images` into the payload's image directory.
 ///
-/// Returns what was copied, as (name, bytes). Reports progress per file because a
-/// 6 GB image over USB 2 takes minutes and silence looks like a hang.
+/// Returns what was copied, as (name on the stick, bytes). Reports progress per file
+/// because a 6 GB image over USB 2 takes minutes and silence looks like a hang.
+///
+/// With `entries`, each source goes under the name its recipe entry gives it -- see
+/// [`place_image`] -- and the progress lines say when that differs from the file's own
+/// name, and when a file matches no entry at all. Without a recipe there is nothing to
+/// consult and the file's own name is the only one there is.
 pub fn copy_images(
     mount: &PayloadMount,
     images: &[PathBuf],
+    entries: Option<&[IsoEntry]>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<Vec<(String, u64)>, PayloadError> {
     let dir = mount.path().join(ISO_DIR);
-    std::fs::create_dir_all(&dir).map_err(|source| PayloadError::Io {
+    let copied = copy_images_into(&dir, images, entries, progress)?;
+
+    // Flush before the unmount, so a stick pulled immediately after this returns has
+    // the data on it. The unmount syncs too; doing it here as well means the progress
+    // output does not finish before the writes do.
+    let mut sys = Sys::new(Live);
+    sys.sync()?;
+    Ok(copied)
+}
+
+/// [`copy_images`] without the mount and the flush, so the naming can be tested on a
+/// directory. Creates `dir` if it is not there.
+pub fn copy_images_into(
+    dir: &Path,
+    images: &[PathBuf],
+    entries: Option<&[IsoEntry]>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Vec<(String, u64)>, PayloadError> {
+    std::fs::create_dir_all(dir).map_err(|source| PayloadError::Io {
         what: format!("creating {}", dir.display()),
         source,
     })?;
 
     let mut copied = Vec::new();
     for source in images {
-        let name = source
+        let own = source
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| PayloadError::Io {
@@ -313,20 +408,51 @@ pub fn copy_images(
             what: format!("reading {}", source.display()),
             source: e,
         })?;
+        let name = match entries {
+            None => own.clone(),
+            Some(entries) => {
+                let placed = place_image(&own, source, entries, |path| {
+                    // Said before it starts: the file can be gigabytes, and a pause
+                    // with nothing on screen looks like a hang.
+                    progress(&format!(
+                        "hashing {own} to find its entry in the recipe, since no entry \
+                         is named {own}"
+                    ));
+                    oubliette_iso::sha256_file(path).map_err(|source| PayloadError::Hash {
+                        path: path.display().to_string(),
+                        source,
+                    })
+                })?;
+                match placed {
+                    Placement::Listed {
+                        name,
+                        renamed: true,
+                    } => {
+                        progress(&format!(
+                            "{own} is listed in the recipe as {name}, which is the name \
+                             the menu and SHA256SUMS use, so it goes on the stick as {name}"
+                        ));
+                        name
+                    }
+                    Placement::Listed { name, .. } => name,
+                    Placement::Unlisted { name } => {
+                        progress(&format!(
+                            "{name} matches no entry in the recipe, by name or by digest: \
+                             copied under its own name, and the menu will not list it"
+                        ));
+                        name
+                    }
+                }
+            }
+        };
         progress(&format!("copying {name} ({} bytes)", meta.len()));
         let dest = dir.join(&name);
         std::fs::copy(source, &dest).map_err(|source_err| PayloadError::Io {
-            what: format!("copying {name} to {}", dest.display()),
+            what: format!("copying {own} to {}", dest.display()),
             source: source_err,
         })?;
         copied.push((name, meta.len()));
     }
-
-    // Flush before the unmount, so a stick pulled immediately after this returns has
-    // the data on it. The unmount syncs too; doing it here as well means the progress
-    // output does not finish before the writes do.
-    let mut sys = Sys::new(Live);
-    sys.sync()?;
     Ok(copied)
 }
 
@@ -431,6 +557,196 @@ mod tests {
             "DEFAULT_ISO_DIR must be absolute on the payload filesystem: {}",
             crate::provision::DEFAULT_ISO_DIR
         );
+    }
+
+    fn entry(path: &str, sha256: &str) -> IsoEntry {
+        IsoEntry {
+            path: path.into(),
+            bytes: 1024,
+            sha256: sha256.into(),
+            recipe: oubliette_manifest::BootRecipe::Casper,
+            volume_id: Some("V".into()),
+            has_loopback_cfg: false,
+            label: None,
+            extra_cmdline: None,
+        }
+    }
+
+    /// A hasher that answers what it is told and counts how often it was asked.
+    fn hasher<'a>(
+        answer: &str,
+        asked: &'a std::cell::Cell<u32>,
+    ) -> impl FnOnce(&Path) -> Result<String, String> + 'a {
+        let answer = answer.to_string();
+        move |_| {
+            asked.set(asked.get() + 1);
+            Ok(answer)
+        }
+    }
+
+    #[test]
+    fn an_image_the_recipe_names_goes_under_the_recipes_name() {
+        // `catalog-add --name beta-renamed.iso --iso beta.iso` records beta-renamed.iso;
+        // the menu and SHA256SUMS say beta-renamed.iso; the copy wrote beta.iso. The
+        // menu entry then asked the kernel for a file that was not on the stick, and the
+        // verification afterwards skipped the entry it could not find, silently, and
+        // the command reported success.
+        let entries = [
+            entry("alpha.iso", &"a".repeat(64)),
+            entry("beta-renamed.iso", &"b".repeat(64)),
+        ];
+        let asked = std::cell::Cell::new(0);
+
+        // By name: no hashing, since the name settles it.
+        let placed = place_image(
+            "alpha.iso",
+            Path::new("/src/alpha.iso"),
+            &entries,
+            hasher("x", &asked),
+        );
+        assert_eq!(
+            placed,
+            Ok(Placement::Listed {
+                name: "alpha.iso".into(),
+                renamed: false
+            })
+        );
+        assert_eq!(
+            asked.get(),
+            0,
+            "a name match must not hash a multi-gigabyte file"
+        );
+
+        // By digest: the source is called beta.iso, no entry is, and its bytes are the
+        // ones the recipe recorded under beta-renamed.iso.
+        let placed = place_image(
+            "beta.iso",
+            Path::new("/src/beta.iso"),
+            &entries,
+            hasher(&"b".repeat(64), &asked),
+        );
+        assert_eq!(
+            placed,
+            Ok(Placement::Listed {
+                name: "beta-renamed.iso".into(),
+                renamed: true
+            })
+        );
+        assert_eq!(asked.get(), 1);
+
+        // Neither: its own name, and the caller says the menu will not list it.
+        let placed = place_image(
+            "gamma.iso",
+            Path::new("/src/gamma.iso"),
+            &entries,
+            hasher(&"c".repeat(64), &asked),
+        );
+        assert_eq!(
+            placed,
+            Ok(Placement::Unlisted {
+                name: "gamma.iso".into()
+            })
+        );
+        assert_eq!(asked.get(), 2);
+
+        // A hasher that cannot read the file is the caller's error, not a silent miss.
+        let failed: Result<Placement, String> =
+            place_image("delta.iso", Path::new("/src/delta.iso"), &entries, |_| {
+                Err("unreadable".to_string())
+            });
+        assert_eq!(failed, Err("unreadable".to_string()));
+    }
+
+    #[test]
+    fn a_leading_slash_on_the_entry_is_not_part_of_the_name() {
+        // `catalog::verify` strips it for the same reason: the path is relative to the
+        // payload root however it is written, and `dir.join("/x.iso")` would otherwise
+        // throw the directory away and name a file at the root of the host.
+        let entries = [entry("/alpha.iso", &"a".repeat(64))];
+        let asked = std::cell::Cell::new(0);
+        let placed = place_image(
+            "alpha.iso",
+            Path::new("/src/alpha.iso"),
+            &entries,
+            hasher("x", &asked),
+        );
+        assert_eq!(
+            placed,
+            Ok(Placement::Listed {
+                name: "alpha.iso".into(),
+                renamed: false
+            })
+        );
+    }
+
+    #[test]
+    fn the_copy_lands_under_the_name_the_recipe_gives_it() {
+        // The decision, applied: the file on the directory is what the menu will ask
+        // for. Against a directory rather than a mount, with real hashing of a small
+        // file, so what is pinned is the whole path from source name to file on disk.
+        let root =
+            std::env::temp_dir().join(format!("oubliette-copy-naming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("alpha.iso"), b"alpha bytes").unwrap();
+        std::fs::write(src.join("beta.iso"), b"beta bytes").unwrap();
+        std::fs::write(src.join("gamma.iso"), b"gamma bytes").unwrap();
+        let sha = |name: &str| oubliette_iso::sha256_file(&src.join(name)).unwrap();
+        let entries = [
+            entry("alpha.iso", &sha("alpha.iso")),
+            entry("beta-renamed.iso", &sha("beta.iso")),
+        ];
+
+        let dir = root.join("isos");
+        let mut said = Vec::new();
+        let copied = copy_images_into(
+            &dir,
+            &[
+                src.join("alpha.iso"),
+                src.join("beta.iso"),
+                src.join("gamma.iso"),
+            ],
+            Some(&entries),
+            &mut |s| said.push(s.to_string()),
+        )
+        .expect("copy");
+
+        assert!(dir.join("alpha.iso").is_file());
+        assert!(
+            dir.join("beta-renamed.iso").is_file(),
+            "the renamed image is not under the recipe's name: {said:?}"
+        );
+        assert!(
+            !dir.join("beta.iso").exists(),
+            "the renamed image is on the stick under the source's name, which nothing \
+             on the stick refers to"
+        );
+        assert!(dir.join("gamma.iso").is_file());
+        assert_eq!(
+            copied.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["alpha.iso", "beta-renamed.iso", "gamma.iso"],
+            "what is reported copied must be what is on the stick"
+        );
+        // And the reader was told: that hashing was happening, what the rename was, and
+        // that the third file is not in the menu.
+        let line = |needle: &str| {
+            said.iter()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("nothing said {needle:?}: {said:?}"))
+        };
+        line("hashing beta.iso");
+        assert!(line("listed in the recipe as beta-renamed.iso").starts_with("beta.iso "));
+        line("gamma.iso matches no entry");
+        line("the menu will not list it");
+
+        // Without a recipe, the file's own name is the only one there is.
+        let plain = root.join("plain");
+        let copied =
+            copy_images_into(&plain, &[src.join("beta.iso")], None, &mut |_| {}).expect("copy");
+        assert!(plain.join("beta.iso").is_file());
+        assert_eq!(copied[0].0, "beta.iso");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
