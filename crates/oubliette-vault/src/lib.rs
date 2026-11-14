@@ -454,6 +454,24 @@ pub struct KdfParams {
     pub p_cost: u32,
 }
 
+impl KdfParams {
+    /// Whether Argon2id will accept these parameters at all.
+    ///
+    /// Asked here, before anything is written, rather than discovered at the first
+    /// derivation. A recipe with `t_cost = 0`, `p_cost = 0` or a memory cost below
+    /// 8 KiB per lane parsed, validated, planned and provisioned: the GPT was zapped,
+    /// the filesystems made and the whole persistence partition filled with random
+    /// bytes -- tens of minutes -- and only then did `Unlocker::derive` learn from
+    /// argon2 that the parameters were unusable, on a disk already erased. The
+    /// question is argon2's own, so argon2 answers it, and every caller asks it the
+    /// same way through [`Keying::new`].
+    pub fn validate(&self) -> Result<(), VaultError> {
+        argon2::Params::new(self.m_cost_kib, self.t_cost, self.p_cost, Some(32))
+            .map(|_| ())
+            .map_err(|e| VaultError::Kdf(e.to_string()))
+    }
+}
+
 impl Default for KdfParams {
     /// 256 MiB, 4 iterations, 1 lane.
     ///
@@ -515,6 +533,7 @@ impl<'a> Keying<'a> {
         if vault_salt.len() != VAULT_SALT_LEN {
             return Err(VaultError::BadSaltLen(vault_salt.len()));
         }
+        kdf.validate()?;
         Ok(Self { vault_salt, kdf })
     }
 
@@ -664,11 +683,26 @@ impl Unlocker {
         let kdf = keying.kdf;
         let params = argon2::Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32))
             .map_err(|e| VaultError::Kdf(e.to_string()))?;
+        let block_count = params.block_count();
         let argon =
             argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
         let mut master = Zeroizing::new([0u8; 32]);
+        // The working memory is ours, so it is wiped. `hash_password_into` allocates
+        // the block array itself -- 256 MiB at the shipped cost -- fills it, and frees
+        // it as it stands; with one lane the last block of that array is a direct
+        // preimage of the master key, left in freed heap for as long as nothing
+        // reuses the pages, in a process whose one secret this is. argon2's own
+        // `zeroize` feature, now enabled, wipes its initial hash and final block hash
+        // but not memory the caller did not hand it. Handed, then, in a buffer that
+        // zeroizes when dropped; `Block` implements `Zeroize` under that feature.
+        let mut blocks = Zeroizing::new(vec![argon2::Block::default(); block_count]);
         argon
-            .hash_password_into(passphrase, keying.vault_salt, master.as_mut())
+            .hash_password_into_with_memory(
+                passphrase,
+                keying.vault_salt,
+                master.as_mut(),
+                &mut blocks,
+            )
             .map_err(|e| VaultError::Kdf(e.to_string()))?;
         Ok(Self { master })
     }
@@ -1596,6 +1630,60 @@ mod tests {
     /// stopped at the hit from one that went on -- so this asserts the one thing it
     /// can, that the answers agree, and the property is held by the three lines of
     /// `probe_all` being read. The test used to be named as if it checked both.
+    #[test]
+    fn keying_refuses_kdf_parameters_argon2_would() {
+        let salt = generate_vault_salt();
+        for kdf in [
+            KdfParams {
+                m_cost_kib: 65536,
+                t_cost: 0,
+                p_cost: 1,
+            },
+            KdfParams {
+                m_cost_kib: 65536,
+                t_cost: 2,
+                p_cost: 0,
+            },
+            KdfParams {
+                m_cost_kib: 4,
+                t_cost: 2,
+                p_cost: 1,
+            },
+        ] {
+            let why = Keying::new(&salt, kdf).expect_err("argon2 refuses these");
+            assert!(matches!(why, VaultError::Kdf(_)), "{kdf:?}: {why:?}");
+        }
+        Keying::new(
+            &salt,
+            KdfParams {
+                m_cost_kib: 32,
+                t_cost: 1,
+                p_cost: 1,
+            },
+        )
+        .expect("small, and legal");
+    }
+
+    #[test]
+    fn derive_is_argon2id_over_the_vault_salt() {
+        // The derivation hands argon2 memory of its own so that it can wipe it. That the
+        // result is the derivation argon2 performs with memory of its own choosing is
+        // what this pins; a wrong block count fails inside argon2.
+        let salt = generate_vault_salt();
+        let kdf = KdfParams {
+            m_cost_kib: 32,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let ours = Unlocker::derive(b"pass", Keying::new(&salt, kdf).unwrap()).unwrap();
+        let params = argon2::Params::new(32, 1, 1, Some(32)).unwrap();
+        let mut theirs = [0u8; 32];
+        argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+            .hash_password_into(b"pass", &salt, &mut theirs)
+            .unwrap();
+        assert_eq!(ours.master.as_slice(), &theirs);
+    }
+
     #[test]
     fn probe_all_agrees_with_probe() {
         let salt = generate_vault_salt();
