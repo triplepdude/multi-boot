@@ -827,6 +827,29 @@ function appendLog(text) {
   log.scrollTop = log.scrollHeight;
 }
 
+/* The subtitle index.html ships under "Installing", read once at load so there is one
+ * copy of it. Every outcome rewrites that line -- "The stick is ready.", "Nothing was
+ * written to the disk.", "The disk is likely to be partly provisioned." -- and the
+ * panel is reused for the next install, so what it says has to be put back. */
+const INSTALL_SUB_DEFAULT = $("#install-sub").textContent;
+
+/* Put the install panel back the way index.html ships it.
+ *
+ * Called when an install starts and when the way back is taken, from one place, so the
+ * two cannot disagree about what "reset" means. They did: the back button restored the
+ * title and unhid the subtitle but left the subtitle's text as the last outcome had set
+ * it, so after a refusal that arrived on the stream -- "Nothing was written to the
+ * disk." -- the next install ran under that sentence for the whole of an hour-long
+ * fill, telling the operator the disk was untouched while it was being written. */
+function resetInstallPanel() {
+  $("#install-title").textContent = "Installing";
+  $("#install-sub").textContent = INSTALL_SUB_DEFAULT;
+  $("#install-sub").hidden = false;
+  $("#install-error").hidden = true;
+  $("#install-back").hidden = true;
+  $("#done-card").hidden = true;
+}
+
 $("#go").addEventListener("click", async () => {
   const body = {
     ...planRequest(),
@@ -839,6 +862,7 @@ $("#go").addEventListener("click", async () => {
      * writing it costs. */
     overwriteInstaller: Boolean(state.disk && state.disk.caution),
   };
+  resetInstallPanel();
   go("install");
   renderPhases("downloading");
   try {
@@ -874,10 +898,7 @@ $("#go").addEventListener("click", async () => {
  * POST the passphrases are still in hand, after it they have been cleared. */
 $("#install-back").addEventListener("click", () => {
   const target = $("#install-back").dataset.target || "review";
-  $("#install-back").hidden = true;
-  $("#install-error").hidden = true;
-  $("#install-sub").hidden = false;
-  $("#install-title").textContent = "Installing";
+  resetInstallPanel();
   go(target);
 });
 

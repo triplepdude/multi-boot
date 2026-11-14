@@ -329,6 +329,49 @@ test("going back keeps the passphrases, so a second attempt is one retype away",
     );
 });
 
+test("a second install starts under the subtitle the page ships, not the last outcome's", async () => {
+    /* The bug. The error arm rewrites the subtitle -- "Nothing was written to the
+     * disk." -- and the back button unhid it and reset the title but left that text in
+     * place, so the next install, started from the same page, ran under a sentence
+     * saying the disk was untouched for the whole of a fill that was writing it. The
+     * expected text is read off the page before anything happens rather than typed
+     * here, so this stays tied to what index.html actually ships. */
+    const page = await open(
+        server([STICK], { "/api/catalog": { entries: [UBUNTU] }, "/api/install": {} }),
+    );
+    const shipped = page.shown("#install-sub");
+    assert.match(shipped, /Leave the stick plugged in/, "index.html no longer ships the expected subtitle");
+
+    await walkToReview(page);
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+    assert.ok(
+        await page.send({ t: "error", wrote: false, text: "/dev/sdb is not attached any more" }),
+    );
+    assert.equal(page.shown("#install-sub"), "Nothing was written to the disk.");
+
+    await page.click("#install-back");
+    assert.equal(page.step(), "passphrases");
+    for (const input of page.passphraseInputs()) {
+        input.value = "a passphrase for work, again";
+        input.fire("input", { target: input });
+    }
+    await page.click('[data-panel="passphrases"] [data-next]');
+    await settle();
+    assert.equal(page.step(), "review");
+    page.type("#confirm-device", "/dev/sdb");
+    await page.click("#go");
+
+    assert.equal(page.step(), "install");
+    assert.equal(page.shown("#install-title"), "Installing");
+    assert.equal(
+        page.shown("#install-sub"),
+        shipped,
+        "the next install ran under the previous outcome's subtitle",
+    );
+    assert.equal(page.shown("#install-error"), null, "the previous outcome's error followed into the next install");
+});
+
 test("delivering an event to a page with no stream open reports that it did not", async () => {
     /* `page.send` is how every test of the install panel's running state drives the
      * handler, and a stub that reported success with nothing listening would let such a
