@@ -39,7 +39,11 @@ ProtectHome=yes
 PrivateNetwork=no
 NoNewPrivileges=no
 ProtectKernelLogs=no
-RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+# AF_INET6 too: the installer downloads images by spawning curl, which inherits this
+# filter, and without it socket(AF_INET6) fails with EAFNOSUPPORT. On a dual-stack
+# network curl falls back to the A record and nothing shows; on an IPv6-only one (a
+# phone hotspot behind NAT64, say) every download fails with "Couldn't connect".
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
