@@ -184,6 +184,51 @@ test("two containers cannot be given the same passphrase", async () => {
     assert.equal(page.shown("#passphrase-error"), null);
 });
 
+test("a passphrase the boot prompt could not type is refused on the page, with the reason", async () => {
+    /* The server refuses it too (oubliette_cli::passphrase::check, through src/job.rs),
+     * but the page is where the field is still on screen. The boot prompt reads the
+     * console under whatever keymap the initramfs loaded -- often the kernel's US map,
+     * since nothing on the stick loads another -- so a passphrase with a character
+     * outside ASCII seals a container the prompt may never be able to open, and the
+     * helper is deliberately silent about why. The rule is stated above the fields,
+     * which is asserted too: a refusal with no rule in sight is a puzzle, not help. */
+    const page = await open(server([STICK], { "/api/catalog": { entries: [UBUNTU] } }));
+    page.q("#disks .opt").fire("click");
+    await page.click('[data-panel="disk"] [data-next]');
+    page.q("#catalog .os").fire("click");
+    await page.click('[data-panel="systems"] [data-next]');
+    await page.click('[data-panel="encryption"] [data-next]');
+    await settle();
+
+    const stated = page.shown('[data-panel="passphrases"] header');
+    assert.match(stated, /Letters, digits, space and ASCII punctuation only/);
+    assert.match(stated, /US layout/);
+
+    const inputs = page.passphraseInputs();
+    assert.equal(inputs.length, 1);
+    const type = (value) => {
+        inputs[0].value = value;
+        inputs[0].fire("input", { target: inputs[0] });
+    };
+    for (const odd of ["caf\u00e9 au lait", "pa\tss", "na\u00efve", "\u{1F600} face"]) {
+        type(odd);
+        assert.equal(
+            page.q('[data-panel="passphrases"] [data-next]').disabled,
+            true,
+            `${JSON.stringify(odd)} was allowed through`,
+        );
+        const said = page.shown("#passphrase-error");
+        assert.match(said, /^work: /, `${JSON.stringify(odd)}: the refusal should name the container`);
+        assert.match(said, /only letters, digits, space and ASCII punctuation/);
+        assert.match(said, /US keymap/);
+    }
+
+    // Every printable ASCII character at once: allowed.
+    type("correct horse battery staple! #$%^&*()_+-=[]{};':\",./<>?~`|\\");
+    assert.equal(page.q('[data-panel="passphrases"] [data-next]').disabled, false);
+    assert.equal(page.shown("#passphrase-error"), null);
+});
+
 test("the stick the installer booted from is offered once it is free, with the cost", async () => {
     /* The one-stick install. Normally that disk is blocked outright -- the installer is
      * reading its own filesystem off it. After the menu's "copy to RAM first" entry the

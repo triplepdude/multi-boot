@@ -677,9 +677,20 @@ function checkPassphrases() {
   const values = names.map((n) => state.passphrases.get(n) || "");
 
   const missing = names.filter((n, i) => values[i].length === 0);
+  // The rule the server applies (oubliette_cli::passphrase::check, through src/job.rs):
+  // nothing outside printable ASCII. The boot prompt reads the console under whatever
+  // keymap the initramfs loaded, often the kernel's built-in US map, so a character
+  // another layout produces may have no key there -- and the helper is silent about
+  // why a passphrase did not match. A password field cannot hold a line break, but it
+  // holds a pasted tab and anything the keyboard offers. Stated in the header above
+  // the fields and checked here, so it is caught while the field is on screen.
+  const untypable = names.filter((n, i) => /[^\x20-\x7E]/.test(values[i]));
   let problem = null;
   if (missing.length) {
     problem = `still needed: ${missing.join(", ")}`;
+  } else if (untypable.length) {
+    problem = `${untypable.join(", ")}: only letters, digits, space and ASCII punctuation ` +
+              `can be typed at the boot prompt, which may run under the US keymap`;
   } else {
     // The same check the server makes. Shown here so it is caught while the fields
     // are still on screen rather than after the confirmation.

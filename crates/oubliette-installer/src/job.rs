@@ -467,8 +467,12 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
     // out after the wipe and the fill. Both cryptsetup calls read to end of file now,
     // but the prompt still reads one line, and the same reasoning covers a carriage
     // return or a tab: the prompt cannot deliver it, so the container must not be
-    // sealed with it. One rule in one place, so the installer and the command-line tool
-    // cannot drift apart again.
+    // sealed with it. Nor a character outside ASCII, which the prompt can deliver only
+    // under a keymap that has the key, and the initramfs it runs in usually has the
+    // kernel's US map. One rule in one place, so the installer and the command-line
+    // tool cannot drift apart again; the page states the rule beside the fields and
+    // applies the same one, so this is normally reached only by a client that is not
+    // the page.
     for (name, p) in &req.passphrases {
         if let Err(why) = oubliette_cli::passphrase::check(p.as_bytes()) {
             return Err(format!("the passphrase for the {name} container {why}"));
@@ -1303,7 +1307,8 @@ mod tests {
     }
 
     /// A passphrase the boot prompt could never deliver -- a line break, a carriage
-    /// return, a tab, nothing at all -- is refused before anything is looked at, here
+    /// return, a tab, a letter the US keymap has no key for, nothing at all -- is
+    /// refused before anything is looked at, here
     /// with a device that does not exist, which is the next refusal. The rule is the
     /// command-line tool's (`oubliette_cli::passphrase::check`), so what is pinned here
     /// is that the installer goes through it, names the container, and says which byte
@@ -1340,6 +1345,7 @@ mod tests {
             ("secret\r", "carriage return"),
             ("pa\tss", "a tab"),
             ("pa\u{1}ss", "control character (byte 0x01)"),
+            ("caf\u{e9}", "outside ASCII"),
             ("", "is empty"),
         ] {
             let why = start(&app, request(passphrase))
@@ -1357,6 +1363,14 @@ mod tests {
                 "{passphrase:?} reached the disk check before the rule: {why}"
             );
         }
+        // The one the page can actually produce -- a password field cannot hold a line
+        // break -- carries the reason a person can act on.
+        let why = start(&app, request("caf\u{e9}")).expect_err("refused");
+        assert!(why.contains("US layout"), "{why}");
+        assert!(
+            !why.contains("caf"),
+            "the refusal should not echo the passphrase: {why}"
+        );
     }
 
     #[test]

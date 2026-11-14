@@ -262,6 +262,15 @@ vault slot and takes the first that opens, so two containers sharing a passphras
 means one silently opens the other's volume — which would make a duress passphrase
 open the real data. The installer refuses it, and so does the command-line tool.
 
+Letters, digits, space and ASCII punctuation only, and the step says so above the
+fields. The boot prompt reads the console under whatever keymap that system's initramfs
+loaded — for most systems the kernel's built-in US layout, since nothing on the stick
+loads another — so a character another layout produces may have no key there, and a
+stick sealed with one could never be unlocked at boot. Both the page and the installer
+behind it refuse such a passphrase, naming the container; see
+[the keymap note](#unlocking-persistence-at-boot) for what that means on a non-US
+keyboard.
+
 **Write down the vault salt.** It is printed in the log during the install. It is not
 secret, but it is required: without it the vault cannot be probed at all, and the
 stick is unopenable.
@@ -365,12 +374,17 @@ Provisioning asks for one passphrase per container, in recipe order. To script i
 them in a file one per line and pass `--passphrase-file`; it requires exactly as many
 passphrases as there are containers and refuses duplicates. Blank lines are skipped. A
 line may end in `\n`, `\r\n` or a bare `\r`: that one ending is stripped and nothing
-else is, so a passphrase may end in a space. A passphrase may not contain a control
-character — a tab, or a carriage return left over from a file whose Windows line endings
-were converted twice — because the boot prompt could never deliver one: it reads a line
-from the console, and the console acts on control characters rather than passing them
-on. Provisioning refuses such a file naming the line and the character, before anything
-is written. `unlock --passphrase-file` reads the same kind of file and takes the first
+else is, so a passphrase may end in a space. A passphrase may contain only letters,
+digits, space and ASCII punctuation. Not a control character — a tab, or a carriage
+return left over from a file whose Windows line endings were converted twice — because
+the boot prompt could never deliver one: it reads a line from the console, and the
+console acts on control characters rather than passing them on. And nothing outside
+ASCII, because the prompt reads that console under whatever keymap the initramfs
+loaded, usually the kernel's built-in US layout, which may have no key for the
+character (see [the keymap note](#unlocking-persistence-at-boot)). Provisioning refuses
+such a file naming the line and the character class, before anything is written, and
+the interactive prompt refuses the same way before asking for the passphrase to be
+repeated. `unlock --passphrase-file` reads the same kind of file and takes the first
 passphrase in it, and `unlock --passphrase-stdin` reads one line by the same rule, so the
 file that provisioned a stick opens its first container either way; `unlock` warns about
 a passphrase that breaks the rule but tries it, since a stick may have been written
@@ -456,6 +470,17 @@ Three things worth knowing:
 - **Getting it wrong costs the session's persistence, not the session.** Three wrong
   passphrases and the system boots as a plain live session. Nothing is destroyed and
   nothing is revealed; you can reboot and try again.
+- **The prompt reads the console under the keymap that initramfs loaded**, and nothing
+  on the stick loads one, so for most systems that is the kernel's built-in US layout.
+  This is why provisioning and the installer accept only letters, digits, space and
+  ASCII punctuation in a passphrase: those are the characters every keymap can produce.
+  It also means that on a keyboard with another layout the keys may not say what they
+  type — on a German keyboard Y and Z trade places, and on most layouts the punctuation
+  moves. Type the passphrase as a US keyboard would read your keys, or choose one from
+  the characters whose keys sit in the same place on both layouts. Nothing says which
+  keymap is active, and the prompt does not say why a passphrase did not match, so a
+  passphrase refused three times on a non-US keyboard is worth retrying this way before
+  anything else.
 - **The container already has a filesystem in it**, created by the installer, labeled
   `writable` and carrying what each live-system family looks for — including two
   directories that belong to Ubuntu's casper rather than to this tool, because casper

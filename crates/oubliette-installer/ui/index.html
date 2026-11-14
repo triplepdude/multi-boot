@@ -170,6 +170,12 @@
     <p>One per container. They must all be different: unlocking tries every slot and
        takes the first that opens, so a repeated passphrase would open the wrong
        volume.</p>
+    <p>Letters, digits, space and ASCII punctuation only. The boot prompt reads the
+       console under whatever keymap that system's initramfs loaded -- often the
+       kernel's built-in US layout, since nothing on the stick loads another -- so a
+       character another layout produces may have no key there. If your keyboard is not
+       US, prefer characters whose keys sit in the same place on the US layout: on a
+       German keyboard, for one, Y and Z trade places, and most punctuation moves.</p>
   </header>
   <div class="list" id="passphrase-rows"></div>
   <p class="error" id="passphrase-error" hidden></p>

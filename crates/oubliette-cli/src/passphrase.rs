@@ -22,17 +22,24 @@
 //! `IFS= read -r`, or takes plymouth's answer, and hands the helper the bytes with no
 //! line ending. The console is in canonical mode, so Enter ends the line, a carriage
 //! return is turned into one on the way in, and the other control characters are acted
-//! on -- end of input, erase -- rather than passed along. So the only passphrases that
-//! can ever be typed at boot are single lines of printable characters.
+//! on -- end of input, erase -- rather than passed along. And the keys produce whatever
+//! the console keymap says they do, which is whatever that distribution's initramfs
+//! loaded: nothing on the stick loads one, and on most of the systems a stick boots
+//! that is the kernel's built-in US map. So the only passphrases that can ever be typed
+//! at boot are single lines of the characters every keymap can produce -- letters,
+//! digits, space and ASCII punctuation -- and even those come out of a non-US keyboard
+//! as the US layout reads its keys, which docs/INSTALLING.md tells the person.
 //!
 //! [`check`] is that rule, and the places where a passphrase is *chosen* apply it:
 //! [`read_all`] and [`read_confirmed`], which `provision` uses, and the installer's
 //! `start`, whose passphrases come from a web page rather than through this module.
 //! Before the rule, the readers stripped one line ending and took the rest as given,
 //! so "secret\r\r\n" -- a Windows text file converted twice -- sealed a container with
-//! a carriage return in its passphrase that no boot prompt could reproduce, and the
-//! helper is deliberately silent about why a passphrase did not match. The person
-//! found out after the wipe and the fill, with nothing to go on.
+//! a carriage return in its passphrase that no boot prompt could reproduce, and a
+//! passphrase with an accented letter in it sealed one the prompt could reproduce only
+//! under a keymap that has the key. The helper is deliberately silent about why a
+//! passphrase did not match, so the person found out after the wipe and the fill, with
+//! nothing to go on.
 //!
 //! [`read`], which `unlock` uses, is the one place a passphrase is presented rather
 //! than chosen, and it applies only the emptiness part. A container sealed before the
@@ -138,6 +145,10 @@ pub enum Refusal {
     /// Any other ASCII control character: 0x00 to 0x1F, or 0x7F. Carries the byte so
     /// the message can say which, and name a tab, the likely one.
     Control(u8),
+    /// A byte outside ASCII: part of a character the US keymap, which the boot prompt
+    /// is likely running under, may have no key for. The byte is not carried: it is
+    /// a piece of the passphrase, and the message is better without it.
+    NonAscii,
 }
 
 impl std::fmt::Display for Refusal {
@@ -169,12 +180,19 @@ impl std::fmt::Display for Refusal {
                 ),
                 b
             ),
+            Self::NonAscii => f.write_str(concat!(
+                "contains a character outside ASCII, which the boot prompt may not be ",
+                "able to type: it reads the console under whatever keymap that system's ",
+                "initramfs loaded, often the kernel's built-in US layout, so letters, ",
+                "digits, space and ASCII punctuation are the only characters every ",
+                "keymap can produce",
+            )),
         }
     }
 }
 
 /// Check that `bytes`, with their line ending already stripped, are a passphrase the
-/// boot prompt could deliver: not empty, and no control character.
+/// boot prompt could deliver: not empty, no control character, nothing outside ASCII.
 ///
 /// The first offending byte decides, in byte order, so a message names one problem.
 /// The module comment has why the rule exists and where it is applied.
@@ -187,6 +205,7 @@ pub fn check(bytes: &[u8]) -> Result<(), Refusal> {
             b'\n' => return Err(Refusal::LineFeed),
             b'\r' => return Err(Refusal::CarriageReturn),
             0x00..=0x1F | 0x7F => return Err(Refusal::Control(b)),
+            0x80.. => return Err(Refusal::NonAscii),
             _ => {}
         }
     }
@@ -651,10 +670,16 @@ mod tests {
             (b"a\x01b", Refusal::Control(0x01)),
             (b"a\x7fb", Refusal::Control(0x7f)),
             (b"a\x01b\n", Refusal::Control(0x01)),
+            ("caf\u{e9}".as_bytes(), Refusal::NonAscii),
+            (b"a\xffb", Refusal::NonAscii),
+            ("\u{1F600} face".as_bytes(), Refusal::NonAscii),
         ] {
             assert_eq!(check(bytes), Err(want), "{bytes:?}");
         }
         let said = |r: Refusal| r.to_string();
+        assert!(said(Refusal::NonAscii).contains("outside ASCII"));
+        assert!(said(Refusal::NonAscii).contains("US layout"));
+        assert!(said(Refusal::NonAscii).contains("letters, digits, space and ASCII punctuation"));
         assert!(said(Refusal::LineFeed).contains("line break"));
         assert!(said(Refusal::CarriageReturn).contains("carriage return"));
         assert!(said(Refusal::Control(b'\t')).contains("a tab"));
@@ -679,6 +704,56 @@ mod tests {
             via_file("oubliette-pass-ordinary-one", content).expect("accepted"),
             want
         );
+    }
+
+    #[test]
+    fn a_character_outside_ascii_is_refused_where_the_passphrase_is_chosen_with_the_keymap_reason()
+    {
+        // "caf\u{e9}" is two bytes of UTF-8 for the last letter, and a key the US keymap
+        // has not got. Chosen: refused, with the reason. Presented to an existing
+        // container: taken as given, as with the control characters.
+        let err = via_read_all("oubliette-pass-accent", "fine\ncaf\u{e9}\n".as_bytes())
+            .map(|_| ())
+            .expect_err("provisioning must refuse a character outside ASCII");
+        assert!(
+            matches!(
+                err,
+                PassphraseError::RefusedLine {
+                    line: 2,
+                    why: Refusal::NonAscii,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let said = err.to_string();
+        assert!(
+            said.contains("line 2: the passphrase contains a character outside ASCII"),
+            "{said}"
+        );
+        assert!(
+            said.contains("keymap"),
+            "the message should say why: {said}"
+        );
+        assert!(
+            !said.contains("caf"),
+            "the message should not echo the passphrase: {said}"
+        );
+
+        let p = std::env::temp_dir().join("oubliette-pass-accent-confirm");
+        std::fs::write(&p, "na\u{ef}ve\n".as_bytes()).expect("write");
+        assert!(matches!(
+            read_confirmed(&Source::File(p.clone()), "x")
+                .expect_err("choosing such a passphrase must be refused"),
+            PassphraseError::Refused(Refusal::NonAscii)
+        ));
+        assert_eq!(
+            read(&Source::File(p.clone(),), "x")
+                .expect("the opener takes the bytes as given")
+                .as_slice(),
+            "na\u{ef}ve".as_bytes()
+        );
+        std::fs::remove_file(&p).ok();
     }
 
     #[test]

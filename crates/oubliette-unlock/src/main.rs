@@ -114,6 +114,17 @@ fn usage() -> String {
 }
 
 /// Read the passphrase from stdin, stripping at most one trailing newline.
+///
+/// The hooks never send one: `prompt.sh` prints the line `read -r` took, or plymouth's
+/// answer, with `printf '%s'`, so what arrives here at boot is exactly the bytes typed.
+/// The strip is for driving the helper by hand -- `echo pass | oubliette-unlock` -- and
+/// treats `\n` and `\r\n` as the command-line tool's readers do. A bare trailing `\r`
+/// is left alone, which they strip: no passphrase chosen by `provision` or the
+/// installer can hold a carriage return at all (`oubliette_cli::passphrase::check`
+/// refuses one anywhere), and nothing the hooks deliver ends in one, so stripping it
+/// here would be code for a line ending that cannot arrive. Nor is the rest of that
+/// rule applied: this is the opener, and a container sealed before the rule existed has
+/// to stay openable with the bytes it was sealed with.
 fn read_passphrase() -> std::io::Result<Zeroizing<Vec<u8>>> {
     let mut buf = Vec::new();
     std::io::stdin().read_to_end(&mut buf)?;
