@@ -518,7 +518,13 @@ fn probe_el_torito<R: ImageRead>(image: &mut R, size: u64) -> Result<(bool, Vec<
                     // same effect wherever one sat. Zero padding after the last entry
                     // is harmless to scan, since a zero record starts with neither
                     // header id, and the sector is one read whatever is done with it.
-                    for record in cat.chunks_exact(32).skip(1) {
+                    //
+                    // `as_chunks`, not `chunks_exact(32)`: the sector is exactly 64
+                    // records, the remainder is empty by construction, and clippy on
+                    // Rust 1.100 (GitHub's stable) refuses a constant chunk size spelt
+                    // the other way -- which is how run 143 failed on this line while
+                    // an older local toolchain let it through.
+                    for record in cat.as_chunks::<32>().0.iter().skip(1) {
                         if let (Some(0x90 | 0x91), Some(&p)) = (record.first(), record.get(1)) {
                             if !platforms.contains(&p) {
                                 platforms.push(p);
