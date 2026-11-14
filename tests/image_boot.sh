@@ -89,6 +89,14 @@ console() {
 }
 fail() {
     echo "FAIL: $1" >&2
+    # The self-test's and the install's own lines first: they are the account of what
+    # the booted system did, and the eighty-line tail that follows is usually the
+    # shutdown, which says nothing about why. Run 148 on GitHub failed with the error
+    # in a line this did not print.
+    if console | grep -qF 'oubliette-selftest'; then
+        echo "--- the booted system's own report ---" >&2
+        console | grep -F 'oubliette-selftest' | tail -60 | cut -c1-2000 >&2
+    fi
     echo "--- serial console (last 80 lines) ---" >&2
     console | tail -80 >&2
     exit 1

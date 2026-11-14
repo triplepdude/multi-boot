@@ -23,7 +23,11 @@
 set -u
 
 URL=http://127.0.0.1:7865
-say() { echo "oubliette-selftest-install $1: $2"; }
+# printf, not echo: dash's echo interprets backslash escapes, and a JSON snapshot
+# carries the installer's error with its newlines escaped as \n -- echo turned each
+# into a real line break, so the console got the first line of the error under this
+# prefix and the rest, the mount's or cryptsetup's own words, on a line nothing reads.
+say() { printf '%s\n' "oubliette-selftest-install $1: $2"; }
 
 # The verdict, the last word, and then power off. `exit` rather than letting the
 # script run on: systemctl returns at once and the shutdown takes a moment.
