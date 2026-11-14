@@ -127,11 +127,18 @@ have() {
 # Run a command with the privilege the checks run with. Probes go through this too: the
 # first version probed /dev/mapper/control as the invoking user while the tests it
 # gated ran under sudo, so a machine with working device-mapper was told it had none.
+#
+# The rustup and cargo homes are named outright rather than left to -E. Ubuntu 26.04's
+# sudo ignores -E ("preserving the entire environment is not supported") and resets
+# HOME to /root, so root's cargo read /root/.rustup and found no musl target there,
+# which is where the workflow's image build failed on run 129. -E stays for the sudo
+# builds that honor it, so anything else exported reaches the checks too.
 as_root() {
     if is_root; then
         env "PATH=$PATH" "$@"
     else
-        sudo -E env "PATH=$PATH" "$@"
+        sudo -E env "PATH=$PATH" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "$@"
     fi
 }
 

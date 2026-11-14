@@ -308,8 +308,10 @@ rm -rf "$grub_probe"
 #
 # It is easy to hit, because this script runs as root and rustup is per-user. A target
 # added as your own user lives in ~/.rustup, and `sudo` resets HOME to /root, so cargo
-# reads /root/.rustup and finds no musl there. CI never saw it: the workflow adds the
-# target explicitly in both jobs that need it.
+# reads /root/.rustup and finds no musl there. CI did see it, on the day GitHub's
+# ubuntu-latest became 26.04: that sudo ignores -E, so `sudo -E env "PATH=$PATH"` kept
+# the runner's cargo but not its rustup home, and this probe stopped the build a second
+# in rather than after the bootstrap. The workflow now names both homes outright.
 #
 # Compiled rather than inferred, for the same reason the GRUB check above looks for the
 # module directory: `rustup target list --installed` describes rustup's bookkeeping,
@@ -333,9 +335,10 @@ it for root:
 
     sudo rustup target add $MUSL_TARGET
 
-or keep your own rustup when elevating:
+or keep your own rustup when elevating -- named outright, because some sudo builds
+ignore -E and reset HOME:
 
-    sudo -E env \"PATH=\$PATH\" ./image/build.sh
+    sudo env \"PATH=\$PATH\" \"RUSTUP_HOME=\$HOME/.rustup\" \"CARGO_HOME=\$HOME/.cargo\" ./image/build.sh
 
 In use now: $(command -v rustc), $(rustc -vV 2>/dev/null | sed -n 's/^release: /rustc /p'), \
 HOME=$HOME, RUSTUP_HOME=${RUSTUP_HOME:-\$HOME/.rustup}"

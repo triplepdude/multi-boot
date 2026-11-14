@@ -58,10 +58,12 @@ per-user — a target added as yourself lives in `~/.rustup`, while `sudo` sets
 sudo rustup target add x86_64-unknown-linux-musl
 ```
 
-If your Rust is installed only for your own user, keep it when elevating instead:
+If your Rust is installed only for your own user, keep it when elevating instead. The
+homes are named outright because some `sudo` builds, Ubuntu 26.04's among them, ignore
+`-E` and reset `HOME`:
 
 ```sh
-sudo -E env "PATH=$PATH" ./image/build.sh
+sudo env "PATH=$PATH" "RUSTUP_HOME=$HOME/.rustup" "CARGO_HOME=$HOME/.cargo" ./image/build.sh
 ```
 
 The build checks this before it starts and says which of the two you need, so a
