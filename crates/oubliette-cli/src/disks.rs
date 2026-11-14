@@ -61,7 +61,7 @@ const MEDIUM_MOUNTPOINTS: &[&str] = &["/run/live/medium", "/run/initramfs/live"]
 /// Every ambiguous case answers `false`, which costs a one-stick install and nothing
 /// else.
 ///
-/// `mounts` is either of the two tables [`mount_entries`] reads.
+/// `mounts` is either of the two tables `mount_entries` reads.
 pub fn medium_released(mounts: &str) -> bool {
     let mut saw_tmpfs = false;
     for m in mount_entries(mounts) {
@@ -376,7 +376,7 @@ const NEVER: &[&str] = &["loop", "ram", "zram", "dm-", "sr", "md", "nbd", "zd", 
 
 /// Whether a kernel device name is one we skip entirely.
 ///
-/// The [`NEVER`] prefixes, and an eMMC's hardware areas: see [`mmc_hardware_area`].
+/// The `NEVER` prefixes, and an eMMC's hardware areas: see `mmc_hardware_area`.
 pub fn is_virtual(name: &str) -> bool {
     NEVER.iter().any(|p| name.starts_with(p)) || mmc_hardware_area(name).is_some()
 }
@@ -1003,7 +1003,7 @@ impl Committed {
 /// not change under a running installer, so re-reading it would be two hundred reads
 /// an hour to learn nothing. The mount table, which does change, is read every time.
 ///
-/// The mount table is `/proc/self/mountinfo`, for its device numbers -- see [`Mount`]
+/// The mount table is `/proc/self/mountinfo`, for its device numbers -- see `Mount`
 /// -- and `/proc/mounts` only on a kernel that has no mountinfo, which is none since
 /// 2.6.26 but costs nothing to allow for.
 pub fn committed_here() -> Committed {
