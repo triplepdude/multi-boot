@@ -74,29 +74,59 @@ EXEMPT = {
 }
 
 # Commands inside a `run:` block that are shell plumbing rather than a check.
+# Whole words, followed by a space or the end of the line: `ls` is plumbing, `lsblk` is
+# not, and the first version's prefix match let `find ... -exec shellcheck`, `lsblk`,
+# `rmdir`, `setpriv ... cargo test` and anything else starting with one of these words
+# fall out of the comparison -- which is a check the workflow runs and the script can
+# omit while this prints that it covers everything.
 PLUMBING = re.compile(
-    r"^\s*$|^(set|if|then|else|elif|fi|for|do|done|while|echo|printf|exit|ls|df|cat"
-    r"|sudo apt-get|apt-get|rustup|rm|awk|wc|grep|sed|hits=|found=|sudo rm|sudo sh"
-    r"|sudo modprobe|\}|\{|#)"
+    r"^\s*$"
+    r"|^(set|if|then|else|elif|fi|for|do|done|while|echo|printf|exit|ls|df|cat"
+    r"|sudo apt-get|apt-get|rustup|rm|awk|wc|grep|sed|sudo rm|sudo sh"
+    r"|sudo modprobe)(?=\s|$)"
+    r"|^(hits=|found=|\}|\{|#)"
 )
 
 
-def workflow_steps() -> list[dict]:
-    """Every step of every job, as dicts with name/run/uses/env."""
-    doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+def workflow_steps(doc: dict) -> list[dict]:
+    """Every step of every job, as dicts with name/run/uses/env.
+
+    A step's env is the job's env with the step's own on top, which is what the step
+    sees: a flag set once on the job -- the natural place for one two steps share --
+    used to be invisible here, so the workflow could require something the script
+    never exported and this would not say so.
+    """
     steps = []
     for job_name, job in (doc.get("jobs") or {}).items():
         for step in job.get("steps") or []:
+            env = dict(job.get("env") or {})
+            env.update(step.get("env") or {})
             steps.append(
                 {
                     "job": job_name,
                     "name": step.get("name") or step.get("uses") or "(unnamed)",
                     "run": step.get("run") or "",
                     "uses": step.get("uses") or "",
-                    "env": step.get("env") or {},
+                    "env": env,
                 }
             )
     return steps
+
+
+def self_check() -> list[str]:
+    """What this checker must be able to see, checked before it looks at the tree."""
+    wrong = []
+    for line in ["find boot -name '*.sh' -exec shellcheck {} +", "lsblk -o NAME", "rmdir out",
+                 "setpriv --reuid 1000 cargo test", "sudo shellcheck tests/x.sh", "cargo test -p x"]:
+        if PLUMBING.match(line):
+            wrong.append(f"treats {line!r} as plumbing")
+    for line in ["ls -l out/", "rm -rf out/work", "sudo sh -c 'true'", "echo done", "# a comment", "}"]:
+        if not PLUMBING.match(line):
+            wrong.append(f"does not treat {line!r} as plumbing")
+    doc = {"jobs": {"image": {"env": {"OUBLIETTE_REQUIRE_X": "1"}, "steps": [{"run": "true"}]}}}
+    if "OUBLIETTE_REQUIRE_X" not in workflow_env({}, workflow_steps(doc)):
+        wrong.append("does not see a flag set on a job rather than a step")
+    return wrong
 
 
 def workflow_env(doc_env: dict, steps: list[dict]) -> set[str]:
@@ -166,8 +196,13 @@ def manifest() -> tuple[set[str], set[str], set[str]]:
 
 
 def main() -> int:
+    wrong = self_check()
+    if wrong:
+        for w in wrong:
+            print(f"this checker {w}", file=sys.stderr)
+        return 1
     doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    steps = workflow_steps()
+    steps = workflow_steps(doc)
     if not steps:
         print("found no steps in the workflow, so this checked nothing", file=sys.stderr)
         return 1
