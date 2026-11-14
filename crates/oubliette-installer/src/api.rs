@@ -29,6 +29,8 @@ pub struct Probed {
     pub sha256: String,
     /// Which initramfs family it belongs to.
     pub recipe: BootRecipe,
+    /// As on `OsSummary`: whether a persistence container could be opened for it.
+    pub supports_persistence: bool,
     /// ISO9660 volume identifier, if it has a usable one.
     pub volume_id: Option<String>,
     /// Whether it ships its own `loopback.cfg`.
@@ -62,6 +64,9 @@ pub struct OsSummary {
     pub description: String,
     /// Which initramfs family it belongs to.
     pub recipe: BootRecipe,
+    /// Whether the menu writes a persistence entry for that family, so the page offers
+    /// encryption only where a container could be opened.
+    pub supports_persistence: bool,
     /// Download size.
     pub bytes: u64,
     /// When it was published, if recorded.
@@ -345,6 +350,7 @@ impl App {
             bytes: meta.len(),
             sha256,
             recipe: probe.recipe,
+            supports_persistence: probe.recipe.supports_persistence(),
             volume_id: (!probe.volume_id.trim().is_empty()).then(|| probe.volume_id.clone()),
             has_loopback_cfg: probe.has_loopback_cfg,
             extra_cmdline,
@@ -585,6 +591,7 @@ pub fn route(app: &Arc<App>, req: &Request) -> Response {
                     name: e.name.clone(),
                     description: e.description.clone(),
                     recipe: e.recipe,
+                    supports_persistence: e.recipe.supports_persistence(),
                     bytes: e.bytes,
                     released: e.released.clone(),
                     website: e.website.clone(),
@@ -922,6 +929,9 @@ mod tests {
 
         let mut req = base();
         req.selections[0].source = SourceRef::Local(path.display().to_string());
+        // A minimal ISO probes as an unknown family, which gets no persistence entry
+        // and so may not be given a container; these tests are about the probe record.
+        req.selections[0].encryption = Encryption::None;
         let err = app().plan(&req).unwrap_err();
         assert!(err.contains("never-probed.iso"), "{err}");
         assert!(err.contains("has not been examined"), "{err}");
@@ -1006,6 +1016,9 @@ mod tests {
 
         let mut req = base();
         req.selections[0].source = SourceRef::Local(path.display().to_string());
+        // A minimal ISO probes as an unknown family, which gets no persistence entry
+        // and so may not be given a container; these tests are about the probe record.
+        req.selections[0].encryption = Encryption::None;
         let err = app
             .plan(&req)
             .expect_err("planning from a record that no longer describes the file");
@@ -1057,6 +1070,9 @@ mod tests {
         app.probe(&path).unwrap();
         let mut req = base();
         req.selections[0].source = SourceRef::Local(path.display().to_string());
+        // A minimal ISO probes as an unknown family, which gets no persistence entry
+        // and so may not be given a container; these tests are about the probe record.
+        req.selections[0].encryption = Encryption::None;
         app.plan(&req).expect("an unchanged probed image plans");
         // Twice, because the page re-plans on every slider move.
         app.plan(&req).expect("and goes on planning");
@@ -1076,6 +1092,9 @@ mod tests {
 
         let mut req = base();
         req.selections[0].source = SourceRef::Local(path.display().to_string());
+        // A minimal ISO probes as an unknown family, which gets no persistence entry
+        // and so may not be given a container; these tests are about the probe record.
+        req.selections[0].encryption = Encryption::None;
         let err = app
             .plan(&req)
             .expect_err("a deleted image cannot be planned");

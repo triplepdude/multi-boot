@@ -426,7 +426,11 @@ function renderCatalog() {
         `${bytes(os.bytes)}${os.released ? " · " + os.released : ""}`,
         os.digestNote,
         os.digestStrength,
-        () => toggle(key, { source: { catalog: os.id }, label: os.name }),
+        () => toggle(key, {
+          source: { catalog: os.id },
+          label: os.name,
+          supportsPersistence: os.supportsPersistence,
+        }),
       ));
     }
     host.append(el("h2", { class: "family", text: label }), grid);
@@ -446,7 +450,11 @@ function renderCatalog() {
         bytes(probed.bytes),
         null,
         null,
-        () => toggle(key, { source: { local: path }, label: probed.name }),
+        () => toggle(key, {
+          source: { local: path },
+          label: probed.name,
+          supportsPersistence: probed.supportsPersistence,
+        }),
       ));
     }
     host.append(el("h2", { class: "family", text: "Your own images" }), grid);
@@ -480,7 +488,11 @@ function toggle(key, entry) {
   if (state.picked.has(key)) {
     state.picked.delete(key);
   } else {
-    state.picked.set(key, { ...entry, encryption: "shared", persistenceGib: 8 });
+    /* Encryption only where the stick could open it. The server says which families
+     * the menu writes a persistence entry for; for the others the planner refuses a
+     * container outright, so defaulting to one would show the refusal on every pick. */
+    const encryption = entry.supportsPersistence === false ? "none" : "shared";
+    state.picked.set(key, { ...entry, encryption, persistenceGib: 8 });
   }
   renderCatalog();
 }
@@ -498,7 +510,7 @@ $("#own-add").addEventListener("click", async () => {
     state.picked.set(`local:${probed.path}`, {
       source: { local: probed.path },
       label: probed.name,
-      encryption: "shared",
+      encryption: probed.supportsPersistence === false ? "none" : "shared",
       persistenceGib: 8,
     });
     status.dataset.state = "good";

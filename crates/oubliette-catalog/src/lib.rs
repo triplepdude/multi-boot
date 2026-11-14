@@ -503,6 +503,19 @@ pub enum PlanError {
     /// Nothing was selected.
     #[error("no operating systems selected")]
     NothingSelected,
+    /// Persistence was asked for an image whose boot family gets no persistence entry.
+    #[error(
+        "{image} boots as {}, and the menu writes no persistence entry for that family: \
+         choose no encryption for it, or a container would be made that nothing on the \
+         stick can open",
+        recipe.as_str()
+    )]
+    NoPersistence {
+        /// The image's on-stick name.
+        image: String,
+        /// Its boot family.
+        recipe: BootRecipe,
+    },
     /// Two images would produce the same container name.
     #[error(
         "{second:?} and {first:?} would both be given a container called {name:?}: a \
@@ -820,6 +833,19 @@ pub fn plan(
         }
         image_bytes = image_bytes.saturating_add(bytes);
 
+        // The menu generator writes a `(persistent)` entry only for the families
+        // `BootRecipe::supports_persistence` names. A container for any other family
+        // was made, took a vault slot, demanded a passphrase and appeared on the review
+        // page as the image's persistence -- and then nothing in the menu could open
+        // it, because no kernel line ever named it. Refused here, at planning, where
+        // the page shows the reason beside the choice.
+        if sel.encryption != Encryption::None && !recipe.supports_persistence() {
+            return Err(PlanError::NoPersistence {
+                image: name.clone(),
+                recipe,
+            });
+        }
+
         let container = match sel.encryption {
             Encryption::None => None,
             Encryption::Shared => {
@@ -1079,6 +1105,34 @@ mod tests {
             device_bytes: device_gib * GIB,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn persistence_is_refused_for_a_family_the_menu_writes_no_entry_for() {
+        let arch = |encryption| Selection {
+            source: ImageSource::Local {
+                name: "arch.iso".into(),
+                bytes: GIB,
+                sha256: "a".repeat(64),
+                recipe: BootRecipe::Archiso,
+                volume_id: None,
+                has_loopback_cfg: false,
+                extra_cmdline: None,
+            },
+            encryption,
+            persistence_bytes: GIB,
+        };
+        for encryption in [Encryption::PerOs, Encryption::Shared] {
+            let why = plan(&catalog(), &[arch(encryption)], &opts(64))
+                .expect_err("archiso gets no persistence entry, so no container may be asked for");
+            assert!(
+                matches!(&why, PlanError::NoPersistence { image, recipe: BootRecipe::Archiso } if image == "arch.iso"),
+                "{why:?}"
+            );
+            assert!(why.to_string().contains("archiso"), "{why}");
+        }
+        plan(&catalog(), &[arch(Encryption::None)], &opts(64))
+            .expect("with no persistence asked there is nothing to refuse");
     }
 
     fn pick(id: &str, encryption: Encryption, bytes: u64) -> Selection {

@@ -1097,12 +1097,7 @@ pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String,
         // A persistence entry only makes sense for families that take one. An image
         // that ships its own loopback.cfg still gets one: `entry` hands off only for
         // the plain entry and builds the family line for this one. See there.
-        if opts.offer_persistence
-            && matches!(
-                iso.recipe,
-                BootRecipe::Casper | BootRecipe::Dracut | BootRecipe::LiveBoot
-            )
-        {
+        if opts.offer_persistence && iso.recipe.supports_persistence() {
             out.push_str(&entry(iso, opts, true)?);
             out.push('\n');
         }

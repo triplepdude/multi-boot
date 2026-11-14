@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 
-import { disk, entry, open, server, settle } from "./page.mjs";
+import { disk, entry, open, plan, server, settle } from "./page.mjs";
 
 const UBUNTU = entry({ id: "ubuntu-24.04", name: "Ubuntu 24.04 LTS", recipe: "casper" });
 const DEBIAN = entry({ id: "debian-13", name: "Debian 13", recipe: "live-boot" });
@@ -142,6 +142,40 @@ test("a known recipe does not fall into the catch-all", async () => {
     // The catch-all must not swallow entries that have a heading of their own.
     const page = await open(server([STICK], { "/api/catalog": { entries: [UBUNTU, DEBIAN] } }));
     assert.deepEqual(page.families(), ["Ubuntu family", "Debian family"]);
+});
+
+test("a family the menu writes no persistence entry for is picked without encryption", async () => {
+    /* The planner refuses a container for an archiso or chainloaded image, because the
+     * menu never writes an entry that could open it. The page used to default every
+     * pick to shared encryption, so picking Arch showed that refusal at once; the
+     * server now says per entry whether persistence is possible, and the default
+     * follows it. An entry without the field -- an older server -- keeps the old
+     * default, which is what the second half checks. */
+    for (const [over, expected] of [
+        [{ id: "arch", name: "Arch Linux", recipe: "archiso", supportsPersistence: false }, "none"],
+        [{ id: "fedora-43", name: "Fedora 43", recipe: "dracut", supportsPersistence: true }, "shared"],
+        [{ id: "ubuntu-24.04", name: "Ubuntu 24.04 LTS", recipe: "casper" }, "shared"],
+    ]) {
+        let posted = null;
+        const page = await open(
+            server([STICK], {
+                "/api/catalog": { entries: [entry(over)] },
+                "/api/plan": (_p, opts) => {
+                    posted = JSON.parse(opts.body);
+                    return plan();
+                },
+            }),
+        );
+        page.q("#disks .opt").fire("click");
+        await page.click('[data-panel="disk"] [data-next]');
+        page.q("#catalog .os").fire("click");
+        await page.click('[data-panel="systems"] [data-next]');
+        await settle();
+        assert.ok(posted, `${over.name}: nothing was planned`);
+        assert.equal(posted.selections.length, 1, `${over.name}: one selection expected`);
+        assert.deepEqual(posted.selections[0].source, { catalog: over.id });
+        assert.equal(posted.selections[0].encryption, expected, `${over.name} should default to ${expected}`);
+    }
 });
 
 let failed = 0;
