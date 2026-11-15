@@ -7,7 +7,7 @@ result.
 ## Why the installer is an image rather than an application
 
 Every privileged operation provisioning needs is a call to a Linux-only tool:
-`cryptsetup`, `losetup`, `sgdisk`, `mkfs.exfat`, `blkid`, `blockdev`. A
+`cryptsetup`, `losetup`, `sgdisk`, `mkfs.exfat`, `blkid`, `partx`. A
 native installer for Windows or macOS is therefore not a port — it is a
 reimplementation of GPT writing, FAT32 and exFAT formatting, and LUKS2 container
 creation, in portable Rust, including the anti-forensic keyslot splitter. That is

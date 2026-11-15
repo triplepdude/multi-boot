@@ -502,33 +502,51 @@ impl<R: Runner> Sys<R> {
     /// good partition table and then fails at the first `mkfs` with "No such file or
     /// directory" -- which reads like a bug in the planner and is not.
     ///
-    /// `blockdev --rereadpt` is the `BLKRRPART` ioctl and nothing else, which is the
-    /// point of choosing it. This used to run `partprobe` and then `udevadm settle
-    /// --timeout=10`, and both waited on something that could not happen: provisioning
-    /// holds an exclusive lock on the whole disk for the whole run, udevd cannot take
-    /// its shared lock on the disk while that is held, so it requeues every event for
-    /// the disk and its partitions, and a queue with requeued events in it never
-    /// drains. Our settle spent its ten seconds and gave up; libparted's did not stop
-    /// there -- `partprobe` calls `udevadm settle` itself, through `system()`, with no
-    /// timeout, so it waited udevadm's own two minutes. Measured on GitHub's runner,
-    /// where the work of provisioning a one-gigabyte test stick is under a minute:
-    /// four and a half minutes per run, in the duress suite and the payload suite
-    /// alike, with the two minutes spent here under "asking the kernel to re-read the
-    /// partition table" and nothing on screen. The graphical installer paid the same
-    /// two minutes on every install.
+    /// Two `partx` calls, and here is how it came to be those. This used to run
+    /// `partprobe` and then `udevadm settle --timeout=10`, and both waited on something
+    /// that could not happen: provisioning holds an exclusive lock on the whole disk
+    /// for the whole run, udevd cannot take its shared lock on the disk while that is
+    /// held, so it requeues every event for the disk and its partitions, and a queue
+    /// with requeued events in it never drains. Our settle spent its ten seconds and
+    /// gave up; libparted's did not stop there -- `partprobe` calls `udevadm settle`
+    /// itself, through `system()`, with no timeout, so it waited udevadm's own two
+    /// minutes. Measured on GitHub's runner, where the work of provisioning a
+    /// one-gigabyte test stick is under a minute: four and a half minutes per run, in
+    /// the duress suite and the payload suite alike, with the two minutes spent here
+    /// under "asking the kernel to re-read the partition table" and nothing on screen.
+    /// The graphical installer paid the same two minutes on every install.
+    ///
+    /// The first replacement was `blockdev --rereadpt`, the `BLKRRPART` ioctl alone.
+    /// It is refused with EINVAL on a loop device attached without partition scanning,
+    /// which is what `partprobe` had quietly been covering for: libparted adds and
+    /// removes partitions one at a time through `BLKPG`, which works on any disk,
+    /// scanning or not, and in use or not except for the partition that is. The
+    /// payload suite attaches its loop device that way and failed at once on GitHub,
+    /// every partition "missing" after ten seconds. `partx` is util-linux's `BLKPG`
+    /// tool and asks udev for nothing. `--delete --nr 1-128` first, because `--add`
+    /// refuses a partition the kernel already has and leaves one the new table no
+    /// longer lists -- a stick re-provisioned with fewer partitions kept a stale node
+    /// at the old geometry -- and the range form deletes whatever exists in it without
+    /// complaint about what does not. Measured on a loop device of each kind: a stale
+    /// third partition gone, the two new ones at the new table's offsets and sizes.
     ///
     /// Nothing here needs udev. The partition devices and their nodes are created by
-    /// the kernel and devtmpfs before the ioctl returns, the caller polls sysfs for
+    /// the kernel and devtmpfs before the ioctls return, the caller polls sysfs for
     /// them with its own deadline and reports which is missing if they never come,
     /// and the names provisioning uses afterwards are the kernel's, not udev's links.
     /// udev gets its turn when the claim is released, after the last partition is
-    /// closed. Best-effort, like the `partprobe` it replaces: `blockdev` is
-    /// util-linux and present wherever `losetup` is, but a failure here is not fatal
-    /// because the poll that follows is the real check.
+    /// closed. Best-effort, like the `partprobe` it replaces: `partx` is util-linux
+    /// and present wherever `losetup` is, but a failure here is not fatal because the
+    /// poll that follows is the real check.
     pub fn reread_partition_table(&mut self, device: &Path) -> Result<(), SysError> {
         let _ = self.runner.run(
-            Invocation::new("blockdev", "ask the kernel to re-read the partition table")
-                .arg("--rereadpt")
+            Invocation::new("partx", "forget the partitions the kernel had for the disk")
+                .args(["--delete", "--nr", "1-128"])
+                .arg(device),
+        );
+        let _ = self.runner.run(
+            Invocation::new("partx", "tell the kernel the partitions of the new table")
+                .arg("--add")
                 .arg(device),
         );
         Ok(())
@@ -1484,14 +1502,16 @@ mod tests {
     }
 
     #[test]
-    fn the_partition_table_reread_is_the_ioctl_and_waits_on_nobody() {
+    fn the_partition_table_reread_is_partx_alone_and_waits_on_nobody() {
         /* `partprobe` runs `udevadm settle` itself, with no timeout, and a settle under
          * the whole-disk claim waits udevadm's full two minutes for a queue that cannot
          * drain -- which every provisioning run paid, measured at two of the four and
-         * a half minutes a one-gigabyte test stick took on GitHub's runner. The re-read
-         * is the ioctl alone, through `blockdev`, and nothing here asks udev for
-         * anything; the caller's sysfs poll is the wait. Mutation: the old pair back in
-         * place fails on the first assertion. */
+         * a half minutes a one-gigabyte test stick took on GitHub's runner. And
+         * `blockdev --rereadpt`, tried next, is refused on a loop device attached
+         * without partition scanning, which is how the payload suite attaches its
+         * disk. So the re-read is partx's two BLKPG passes, delete then add, and
+         * nothing here asks udev for anything; the caller's sysfs poll is the wait.
+         * Mutation: the old pair back in place, or blockdev, fails on the assertion. */
         let mut sys = dry();
         sys.reread_partition_table(Path::new("/dev/sdx"))
             .expect("dry run");
@@ -1501,7 +1521,10 @@ mod tests {
             .iter()
             .map(Invocation::redacted)
             .collect();
-        assert_eq!(lines, vec!["blockdev --rereadpt /dev/sdx"]);
+        assert_eq!(
+            lines,
+            vec!["partx --delete --nr 1-128 /dev/sdx", "partx --add /dev/sdx",]
+        );
     }
 
     #[test]

@@ -315,7 +315,7 @@ O=./target/release/oubliette
 ```
 
 You need, on `PATH`: `cryptsetup`, `sgdisk`, `losetup`, `mkfs.vfat`, `mkfs.exfat`,
-`mkfs.ext4`, `blkid`, `blockdev`, `mount`, `umount`, `grub-mkimage`, `mmd` and `mcopy`.
+`mkfs.ext4`, `blkid`, `partx`, `mount`, `umount`, `grub-mkimage`, `mmd` and `mcopy`.
 On Debian or Ubuntu:
 
 ```sh
@@ -334,8 +334,8 @@ both directions.
 `provision` verifies the device-mapper capability and every program it *requires*
 before it writes anything, because several of them are only reached at the very end,
 after the multi-gigabyte random fill. A missing one should cost you a message, not a
-disk. `blockdev` is the one exception: it is run best-effort to have the kernel
-re-read the table it just wrote, provisioning waits for the partition nodes either way
+disk. `partx` is the one exception: it is run best-effort to tell the kernel the
+partitions of the table just written, provisioning waits for the partition nodes either way
 and says so honestly if they never appear, so it is not required and a host without it
 still works.
 

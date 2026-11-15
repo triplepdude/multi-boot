@@ -150,7 +150,7 @@ pub enum ProvisionError {
     #[error(
         "the partition table was written to {device}, but within {seconds}s the kernel \
          still did not show it:\n  {missing:?}\n  \
-         Try `blockdev --rereadpt {device}`, or unplug and replug the device. Provisioning stops \
+         Try `partx --update {device}`, or unplug and replug the device. Provisioning stops \
          here rather than formatting at the previous table's offsets."
     )]
     PartitionNodesMissing {
@@ -406,8 +406,8 @@ fn partition_of(sysfs_class_block: &Path, device: &Path) -> Option<String> {
 
 /// Wait for the kernel to show the partitions the plan just wrote.
 ///
-/// The re-read is advisory -- the kernel refuses it while a partition is in use -- and
-/// the nodes can lag behind it, so poll rather than sleep-and-hope. A timeout here reports which partition is wrong
+/// The re-read is advisory -- the kernel refuses to change a partition that is in use
+/// -- and the nodes can lag behind it, so poll rather than sleep-and-hope. A timeout here reports which partition is wrong
 /// and how, because "mkfs: No such file or directory" three lines later does not.
 ///
 /// # Why existence is not the question
@@ -1297,7 +1297,7 @@ const DM_CONTROL: &str = "/dev/mapper/control";
 
 /// Every program provisioning will run, in the order it needs them.
 ///
-/// `blockdev` is absent on purpose, and that is not an oversight to tidy up:
+/// `partx` is absent on purpose, and that is not an oversight to tidy up:
 /// `Sys::reread_partition_table` runs it with `let _ = run(...)` rather than `checked`,
 /// and says why -- the caller waits for the nodes and reports honestly if they do not
 /// appear, so requiring it would refuse to provision on a host the code is written to
@@ -2280,7 +2280,7 @@ mod tests {
         // The one the plan contains that the pre-flight deliberately does not require.
         // See REQUIRED_TOOLS: it is invoked with `let _ = run(...)`, so provisioning
         // continues without it.
-        const BEST_EFFORT: &[&str] = &["blockdev"];
+        const BEST_EFFORT: &[&str] = &["partx"];
 
         for program in &ran {
             assert!(

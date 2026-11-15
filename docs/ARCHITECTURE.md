@@ -371,7 +371,7 @@ belong here, because they are design decisions rather than mechanism:
   simply not autoloaded yet, and affirmative inside a container on a dm-using host,
   where it is global kernel state and the container still cannot map anything. Every
   external program provisioning *depends on* is checked in the same pre-flight —
-  `blockdev` excepted, since it is run best-effort and a host without it still
+  `partx` excepted, since it is run best-effort and a host without it still
   provisions — for the same reason: `mkfs.ext4`, `mount` and `umount` are reached
   only after the fill.
   [BOOT-CHAIN.md](BOOT-CHAIN.md#nothing-creates-the-thing-inside-the-container-so-provisioning-does)
@@ -415,7 +415,7 @@ Recorded because it is the argument for the integration tests existing at all.
 - **Writing a GPT does not create `/dev/sdb1`.** The kernel holds the old table until
   told; `sgdisk` says so on every run. Provisioning had no reread step, so it wrote a
   good table and failed at the first `mkfs` with "No such file or directory" — which
-  reads like a planner bug. It now asks the kernel directly with `blockdev --rereadpt`
+  reads like a planner bug. It now tells the kernel the partitions itself with `partx`
   and polls sysfs for the nodes with a timeout naming which is missing. It asked udev to
   settle for a while too, and so did the `partprobe` it ran before that, with no
   timeout of its own: both waited on a queue that provisioning's own lock on the disk

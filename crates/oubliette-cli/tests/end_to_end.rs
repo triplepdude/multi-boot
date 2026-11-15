@@ -202,18 +202,20 @@ impl LoopDevice {
 
     /// Re-read the partition table so the `pN` nodes appear after partitioning.
     ///
-    /// The ioctl through `blockdev`, and no settle, for the reason `DeviceClaim`'s
-    /// documentation gives: this runs right after a provisioning run whose claim the
-    /// result still holds, udevd cannot handle the disk's events while it does, and a
-    /// settle only spends its timeout. It used to run `partprobe`, whose own internal
-    /// `udevadm settle` has no timeout, and that cost each test here two minutes the
-    /// moment the claim outlived the run. The nodes are the kernel's and are there when
-    /// the ioctl returns; the short sleep is for the loop driver's own bookkeeping.
+    /// `partx`, delete then add, and no settle -- the same two calls as
+    /// `Sys::reread_partition_table`, for the reasons given there and on `DeviceClaim`:
+    /// this runs right after a provisioning run whose claim the result still holds,
+    /// udevd cannot handle the disk's events while it does, and a settle only spends
+    /// its timeout. It used to run `partprobe`, whose own internal `udevadm settle` has
+    /// no timeout, and that cost each test here two minutes the moment the claim
+    /// outlived the run. The nodes are the kernel's and are there when the ioctls
+    /// return; the short sleep is for the loop driver's own bookkeeping.
     fn rescan(&self) {
-        let _ = Command::new("blockdev")
-            .arg("--rereadpt")
+        let _ = Command::new("partx")
+            .args(["--delete", "--nr", "1-128"])
             .arg(&self.path)
             .status();
+        let _ = Command::new("partx").arg("--add").arg(&self.path).status();
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
 }
