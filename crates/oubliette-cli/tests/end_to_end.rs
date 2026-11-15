@@ -502,6 +502,16 @@ fn provisions_a_stick_and_unlocks_every_role() {
     // under us, which is the installer's lost mount in miniature. On a host with no
     // udevd this holds trivially; the machine suite and GitHub's runner are where it
     // means something.
+    //
+    // udev's backlog first. A re-read is refused with EBUSY while any partition is
+    // open, and udev opens each partition to probe it after a re-read -- including the
+    // one a `run` that dropped its claim provoked on its own, a moment before this.
+    // Measured on GitHub's runner: without the settle, the mutant's own re-read was
+    // still being probed when the trigger below fired, the second re-read was refused,
+    // and this assertion passed on the very code it is meant to catch. Under the claim
+    // the queue cannot drain and the settle spends its ten seconds; that is the cost
+    // of a measurement that means the same thing on both sides of the fix.
+    settle();
     let first_partition = provision::partition_path(loop_dev.path(), 1);
     let inode_before = inode_of(&first_partition);
     drop(
