@@ -129,6 +129,16 @@ pub enum DeviceError {
 /// every use of a partition node that follows provisioning, the installer's mount of
 /// the payload included; `provision::run` hands it back in `Provisioned::claim` for
 /// that reason, and that field tells the story of the install that was lost to it.
+///
+/// And one rule for everything that runs while it is held: do not wait on `udevadm
+/// settle`. udevd takes this same lock, shared, before it handles an event for the
+/// disk or one of its partitions; while the claim is held it cannot, so it requeues
+/// the event, and a queue with requeued events in it does not drain until the claim
+/// goes. Every settle under the claim therefore runs to its timeout and no further --
+/// ten seconds for ours, two minutes for the one `partprobe` runs on its own -- and
+/// the partition re-read and the mapping close both lost that time on every run
+/// before they stopped asking. What a run needs from the kernel it gets from the
+/// kernel, by name and by polling sysfs; udev's links come when the claim is released.
 #[derive(Debug)]
 pub struct DeviceClaim {
     /// Dropping this releases the lock. Never read.

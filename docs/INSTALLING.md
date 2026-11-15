@@ -315,8 +315,8 @@ O=./target/release/oubliette
 ```
 
 You need, on `PATH`: `cryptsetup`, `sgdisk`, `losetup`, `mkfs.vfat`, `mkfs.exfat`,
-`mkfs.ext4`, `blkid`, `partprobe`, `mount`, `umount`, `udevadm`, `grub-mkimage`, `mmd`
-and `mcopy`. On Debian or Ubuntu:
+`mkfs.ext4`, `blkid`, `blockdev`, `mount`, `umount`, `grub-mkimage`, `mmd` and `mcopy`.
+On Debian or Ubuntu:
 
 ```sh
 sudo apt-get install cryptsetup-bin gdisk dosfstools exfatprogs e2fsprogs mtools \
@@ -334,9 +334,10 @@ both directions.
 `provision` verifies the device-mapper capability and every program it *requires*
 before it writes anything, because several of them are only reached at the very end,
 after the multi-gigabyte random fill. A missing one should cost you a message, not a
-disk. `partprobe` and `udevadm` are the two exceptions: both are run best-effort to
-settle device nodes, provisioning waits for the nodes either way and says so honestly
-if they never appear, so neither is required and a host without them still works.
+disk. `blockdev` is the one exception: it is run best-effort to have the kernel
+re-read the table it just wrote, provisioning waits for the partition nodes either way
+and says so honestly if they never appear, so it is not required and a host without it
+still works.
 
 `exfatprogs` supplies `mkfs.exfat`; it does not mount anything. If your kernel has no
 exFAT driver, add `exfat-fuse` as well — see [Put the images on it](#put-the-images-on-it).

@@ -151,8 +151,7 @@ It shells out rather than binding libraries, so these matter as much as the Rust
 | `blkid` | util-linux | reading back the filesystem UUID the boot chain finds the stick by |
 | `sync` | coreutils | flushing writes before the device is released |
 | `mmd`, `mcopy` | mtools | writing GRUB and its config into the ESP without mounting it |
-| `partprobe` | GNU parted | re-reading the partition table — best-effort, not required |
-| `udevadm` | systemd | waiting for the new partition nodes — best-effort, not required |
+| `blockdev` | util-linux | asking the kernel to re-read the partition table — best-effort, not required |
 | GRUB | GNU GRUB | the bootloader |
 
 Plus one kernel capability rather than a package: **device-mapper**. A filesystem can

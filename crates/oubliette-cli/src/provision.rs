@@ -150,7 +150,7 @@ pub enum ProvisionError {
     #[error(
         "the partition table was written to {device}, but within {seconds}s the kernel \
          still did not show it:\n  {missing:?}\n  \
-         Try `partprobe {device}`, or unplug and replug the device. Provisioning stops \
+         Try `blockdev --rereadpt {device}`, or unplug and replug the device. Provisioning stops \
          here rather than formatting at the previous table's offsets."
     )]
     PartitionNodesMissing {
@@ -406,8 +406,8 @@ fn partition_of(sysfs_class_block: &Path, device: &Path) -> Option<String> {
 
 /// Wait for the kernel to show the partitions the plan just wrote.
 ///
-/// `partprobe` and `udevadm settle` are advisory and the nodes can lag behind them,
-/// so poll rather than sleep-and-hope. A timeout here reports which partition is wrong
+/// The re-read is advisory -- the kernel refuses it while a partition is in use -- and
+/// the nodes can lag behind it, so poll rather than sleep-and-hope. A timeout here reports which partition is wrong
 /// and how, because "mkfs: No such file or directory" three lines later does not.
 ///
 /// # Why existence is not the question
@@ -1297,12 +1297,13 @@ const DM_CONTROL: &str = "/dev/mapper/control";
 
 /// Every program provisioning will run, in the order it needs them.
 ///
-/// `partprobe` and `udevadm` are absent on purpose, and that is not an oversight to
-/// tidy up: `Sys::reread_partition_table` runs both with `let _ = run(...)` rather than
-/// `checked`, and says why -- parted and systemd are not guaranteed to be installed,
-/// and the caller waits for the nodes and reports honestly if they do not appear. So
-/// requiring them would refuse to provision on a host the code is written to cope with.
-/// `curl` is absent because it belongs to the installer's download path, not this one.
+/// `blockdev` is absent on purpose, and that is not an oversight to tidy up:
+/// `Sys::reread_partition_table` runs it with `let _ = run(...)` rather than `checked`,
+/// and says why -- the caller waits for the nodes and reports honestly if they do not
+/// appear, so requiring it would refuse to provision on a host the code is written to
+/// cope with. `udevadm` is not run by provisioning at all any more: every settle it
+/// tried waited on a queue the whole-disk claim keeps from draining. `curl` is absent
+/// because it belongs to the installer's download path, not this one.
 ///
 /// Everything that remains is run with `checked`, so a miss is fatal -- and
 /// `mkfs.ext4`, `mount` and `umount` are reached only at the very end, after the fill,
@@ -2276,10 +2277,10 @@ mod tests {
         ran.sort_unstable();
         ran.dedup();
 
-        // The two the plan contains that the pre-flight deliberately does not require.
-        // See REQUIRED_TOOLS: both are invoked with `let _ = run(...)`, so provisioning
-        // continues without them.
-        const BEST_EFFORT: &[&str] = &["partprobe", "udevadm"];
+        // The one the plan contains that the pre-flight deliberately does not require.
+        // See REQUIRED_TOOLS: it is invoked with `let _ = run(...)`, so provisioning
+        // continues without it.
+        const BEST_EFFORT: &[&str] = &["blockdev"];
 
         for program in &ran {
             assert!(
@@ -2296,11 +2297,11 @@ mod tests {
             );
         }
 
-        // And the best-effort two must stay out of the list. Without this the test
-        // passes when one is added back, because both directions above are satisfied
-        // by a program that is in the plan -- which is how `partprobe` came to be
-        // required, refusing on any host without parted for a command whose failure
-        // provisioning is written to shrug off.
+        // And the best-effort one must stay out of the list. Without this the test
+        // passes when it is added back, because both directions above are satisfied
+        // by a program that is in the plan -- which is how `partprobe`, which this step
+        // used to run, came to be required, refusing on any host without parted for a
+        // command whose failure provisioning is written to shrug off.
         for program in BEST_EFFORT {
             assert!(
                 !REQUIRED_TOOLS.contains(program),

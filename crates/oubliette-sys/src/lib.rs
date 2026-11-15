@@ -334,15 +334,6 @@ fn close_was_busy(e: &SysError) -> bool {
     }
 }
 
-/// How long [`Sys::reread_partition_table`] lets `udevadm settle` take.
-///
-/// Matched to the ten seconds the caller spends polling for the partition nodes
-/// afterwards, because that is the real deadline: a settle that outlasts it is waiting
-/// for a queue to drain after the answer it would have informed has already been
-/// decided by polling. Passing it explicitly is the point -- `udevadm`'s own default is
-/// two minutes.
-pub const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// How long [`Sys::luks_close`] keeps retrying a close that cryptsetup reports busy.
 ///
 /// The same ten seconds the device claim waits for udev to let go of a disk, for the
@@ -509,28 +500,36 @@ impl<R: Runner> Sys<R> {
     /// old table until told otherwise, and `sgdisk` says as much on every run ("run
     /// partprobe(8) or kpartx(8)"). Without this step, provisioning writes a perfectly
     /// good partition table and then fails at the first `mkfs` with "No such file or
-    /// directory" — which reads like a bug in the planner and is not.
+    /// directory" -- which reads like a bug in the planner and is not.
     ///
-    /// Both commands are best-effort. `partprobe` comes from parted and `udevadm` from
-    /// systemd, and neither is guaranteed to be installed; a failure here is not fatal
-    /// because the caller then waits for the nodes to appear and reports honestly if
-    /// they do not.
+    /// `blockdev --rereadpt` is the `BLKRRPART` ioctl and nothing else, which is the
+    /// point of choosing it. This used to run `partprobe` and then `udevadm settle
+    /// --timeout=10`, and both waited on something that could not happen: provisioning
+    /// holds an exclusive lock on the whole disk for the whole run, udevd cannot take
+    /// its shared lock on the disk while that is held, so it requeues every event for
+    /// the disk and its partitions, and a queue with requeued events in it never
+    /// drains. Our settle spent its ten seconds and gave up; libparted's did not stop
+    /// there -- `partprobe` calls `udevadm settle` itself, through `system()`, with no
+    /// timeout, so it waited udevadm's own two minutes. Measured on GitHub's runner,
+    /// where the work of provisioning a one-gigabyte test stick is under a minute:
+    /// four and a half minutes per run, in the duress suite and the payload suite
+    /// alike, with the two minutes spent here under "asking the kernel to re-read the
+    /// partition table" and nothing on screen. The graphical installer paid the same
+    /// two minutes on every install.
     ///
-    /// The settle is given an explicit timeout because its own default is **two
-    /// minutes**. That is twelve times the ten seconds the caller then spends polling
-    /// for the nodes, on a step that is an optimization rather than a requirement: one
-    /// hung udev rule -- a scan of a device that is not answering is the usual way --
-    /// and provisioning sits here for two minutes with nothing on screen, in the middle
-    /// of writing a disk, looking wedged. [`SETTLE_TIMEOUT`] is the bound.
+    /// Nothing here needs udev. The partition devices and their nodes are created by
+    /// the kernel and devtmpfs before the ioctl returns, the caller polls sysfs for
+    /// them with its own deadline and reports which is missing if they never come,
+    /// and the names provisioning uses afterwards are the kernel's, not udev's links.
+    /// udev gets its turn when the claim is released, after the last partition is
+    /// closed. Best-effort, like the `partprobe` it replaces: `blockdev` is
+    /// util-linux and present wherever `losetup` is, but a failure here is not fatal
+    /// because the poll that follows is the real check.
     pub fn reread_partition_table(&mut self, device: &Path) -> Result<(), SysError> {
         let _ = self.runner.run(
-            Invocation::new("partprobe", "ask the kernel to re-read the partition table")
+            Invocation::new("blockdev", "ask the kernel to re-read the partition table")
+                .arg("--rereadpt")
                 .arg(device),
-        );
-        let _ = self.runner.run(
-            Invocation::new("udevadm", "wait for device nodes to be created")
-                .arg("settle")
-                .arg(format!("--timeout={}", SETTLE_TIMEOUT.as_secs())),
         );
         Ok(())
     }
@@ -889,27 +888,27 @@ impl<R: Runner> Sys<R> {
 
     /// Tear down a mapped container.
     ///
-    /// Waits for udev first, and retries a close that cryptsetup reports busy for up to
-    /// [`CLOSE_WAIT`], because the moment this is called is the moment udev is most
-    /// likely to hold the mapping open. Provisioning closes a container right after
-    /// `mkfs` wrote a filesystem into it and an unmount released it; both are a
-    /// close-after-write on the device node, which systemd's block rules watch with
-    /// inotify, and each one makes udev synthesize a change event and run its probes
-    /// -- `blkid` among them -- against the mapping, holding it open while they run.
-    /// `cryptsetup close` tries the removal once: with the device open it fails with
-    /// "Device NAME is still in use." and exit status 5, and provisioning failed with
-    /// it, after the fill and the formats, with every byte of the stick written but the
-    /// vault. On a desk the probes take milliseconds and the window is never hit; on a
-    /// two-processor machine without hardware virtualization, running the installer's
-    /// own browser beside udev, it is wide. GitHub run 148's in-image install failed in
-    /// exactly that minute of provisioning, with an error nobody captured; whether this
-    /// was it cannot be known now, and it can no longer be it either way.
+    /// Retries a close that cryptsetup reports busy for up to [`CLOSE_WAIT`], because
+    /// the moment this is called is the moment udev is most likely to hold the mapping
+    /// open. Provisioning closes a container right after `mkfs` wrote a filesystem
+    /// into it and an unmount released it; both are a close-after-write on the device
+    /// node, which systemd's block rules watch with inotify, and each one makes udev
+    /// synthesize a change event and run its probes -- `blkid` among them -- against
+    /// the mapping, holding it open while they run. `cryptsetup close` tries the
+    /// removal once: with the device open it fails with "Device NAME is still in use."
+    /// and exit status 5, and provisioning failed with it, after the fill and the
+    /// formats. On a desk the probes take milliseconds and the window is never hit; on
+    /// a two-processor machine without hardware virtualization, running the installer's
+    /// own browser beside udev, it is wide.
     ///
-    /// The settle is best-effort like the one after a partition reread, and bounded by
-    /// the same [`SETTLE_TIMEOUT`]: a host without `udevadm` goes straight to the
-    /// close, and the retry covers what the settle could not see. Any other failure --
-    /// no such mapping, a wrong name -- is returned at once, because waiting cannot
-    /// change it. A dry run records the settle and one close and never sleeps.
+    /// Polling, not `udevadm settle`. A settle was tried first and cannot work here:
+    /// provisioning holds the whole-disk claim, udevd requeues every event it cannot
+    /// lock the disk for, and a queue with requeued events never drains, so the settle
+    /// only ever spent its timeout. Device-mapper events are not subject to that lock
+    /// -- udevd skips it for `dm-*` -- so the probe that makes a close busy does
+    /// finish, and a retry every 200 ms sees it finish. Any other failure -- no such
+    /// mapping, a wrong name -- is returned at once, because waiting cannot change it.
+    /// A dry run records one close and never sleeps.
     pub fn luks_close(&mut self, mapper_name: &str) -> Result<(), SysError> {
         self.luks_close_within(mapper_name, CLOSE_WAIT)
     }
@@ -921,11 +920,6 @@ impl<R: Runner> Sys<R> {
         mapper_name: &str,
         wait: std::time::Duration,
     ) -> Result<(), SysError> {
-        let _ = self.runner.run(
-            Invocation::new("udevadm", "wait for udev to finish with the mapping")
-                .arg("settle")
-                .arg(format!("--timeout={}", SETTLE_TIMEOUT.as_secs())),
-        );
         let started = std::time::Instant::now();
         loop {
             let attempt = self.checked(
@@ -1404,10 +1398,9 @@ mod tests {
          * moment, and `cryptsetup close` in that moment says "still in use" and exits
          * 5. The close is retried until it goes through. Mutation: with the retry loop
          * reduced to one attempt, the first answer is returned as the error and this
-         * fails on `expect`; with the settle removed, the sequence assertion fails.
+         * fails on `expect`.
          */
         let mut sys = Sys::new(Scripted::new(&[
-            (Some(0), ""),           // udevadm settle
             (Some(5), STILL_IN_USE), // first close: udev still there
             (Some(5), STILL_IN_USE), // second close: still
             (Some(0), ""),           // third close: free
@@ -1417,7 +1410,6 @@ mod tests {
         assert_eq!(
             sys.runner().asked,
             vec![
-                "udevadm settle --timeout=10",
                 "cryptsetup close oubliette-furnish",
                 "cryptsetup close oubliette-furnish",
                 "cryptsetup close oubliette-furnish",
@@ -1430,10 +1422,8 @@ mod tests {
         // A mount nobody released is busy for good, and the caller must hear that
         // rather than wait forever. The bound is passed in so this does not take ten
         // seconds; what it proves is that the loop ends and returns the busy error.
-        // One settle, then every close answers busy.
-        let answers: Vec<(Option<i32>, &'static str)> = std::iter::once((Some(0), ""))
-            .chain(std::iter::repeat_n((Some(5), STILL_IN_USE), 63))
-            .collect();
+        let answers: Vec<(Option<i32>, &'static str)> =
+            std::iter::repeat_n((Some(5), STILL_IN_USE), 64).collect();
         let mut sys = Sys::new(Scripted::new(&answers));
         let started = std::time::Instant::now();
         let err = sys
@@ -1464,7 +1454,6 @@ mod tests {
         // "No such device" does not get better with time, and retrying it would spend
         // ten seconds telling the operator nothing new.
         let mut sys = Sys::new(Scripted::new(&[
-            (Some(0), ""),
             (Some(4), "Device oubliette-furnish is not active.\n"),
             (Some(0), ""), // must never be consumed
         ]));
@@ -1475,20 +1464,44 @@ mod tests {
             matches!(&err, SysError::Failed { code: Some(4), .. }),
             "{err}"
         );
-        assert_eq!(sys.runner().asked.len(), 2, "{:?}", sys.runner().asked);
+        assert_eq!(sys.runner().asked.len(), 1, "{:?}", sys.runner().asked);
     }
 
     #[test]
-    fn the_settle_before_a_close_is_best_effort() {
-        // A host without udevadm closes all the same: the settle's failure is not the
-        // close's, and the retry covers what the settle would have waited for.
-        let mut sys = Sys::new(Scripted::new(&[
-            (Some(127), "udevadm: not found\n"),
-            (Some(0), ""),
-        ]));
+    fn a_close_waits_on_no_udev_settle() {
+        /* The whole-disk claim provisioning holds keeps udevd from processing the
+         * disk's events, and a settle waits for a queue that cannot drain, so a
+         * settle before the close only ever spent its timeout -- ten seconds per
+         * container, per run. The retry is what covers udev's probe of the mapping.
+         * Mutation: putting the settle back makes `udevadm` the first thing asked. */
+        let mut sys = Sys::new(Scripted::new(&[(Some(0), "")]));
         sys.luks_close("oubliette-furnish")
-            .expect("a missing udevadm must not fail the close");
-        assert_eq!(sys.runner().asked.len(), 2);
+            .expect("a free mapping closes");
+        assert_eq!(
+            sys.runner().asked,
+            vec!["cryptsetup close oubliette-furnish"]
+        );
+    }
+
+    #[test]
+    fn the_partition_table_reread_is_the_ioctl_and_waits_on_nobody() {
+        /* `partprobe` runs `udevadm settle` itself, with no timeout, and a settle under
+         * the whole-disk claim waits udevadm's full two minutes for a queue that cannot
+         * drain -- which every provisioning run paid, measured at two of the four and
+         * a half minutes a one-gigabyte test stick took on GitHub's runner. The re-read
+         * is the ioctl alone, through `blockdev`, and nothing here asks udev for
+         * anything; the caller's sysfs poll is the wait. Mutation: the old pair back in
+         * place fails on the first assertion. */
+        let mut sys = dry();
+        sys.reread_partition_table(Path::new("/dev/sdx"))
+            .expect("dry run");
+        let lines: Vec<String> = sys
+            .runner()
+            .recorded
+            .iter()
+            .map(Invocation::redacted)
+            .collect();
+        assert_eq!(lines, vec!["blockdev --rereadpt /dev/sdx"]);
     }
 
     #[test]
@@ -1547,47 +1560,6 @@ mod tests {
             !line.contains("--max-time"),
             "--max-time bounds the whole transfer, which cuts off a large image on a \
              slow link: {line}"
-        );
-    }
-
-    #[test]
-    fn the_settle_after_a_partition_table_write_is_bounded() {
-        /* `udevadm settle` with no --timeout waits two minutes. This step is an
-         * optimization -- the caller polls sysfs for the partition geometry afterwards,
-         * with its own ten-second deadline -- so an unbounded wait here can spend
-         * twelve times that deadline, in the middle of writing somebody's disk, with
-         * nothing on screen. One udev rule stuck on a device that is not answering is
-         * all it takes, and that is an ordinary thing for a machine to have.
-         *
-         * Asserted on the argv rather than the wall clock, because what is wrong with
-         * the unbounded version is not that it is slow: it is that nothing bounds it. */
-        let mut sys = dry();
-        sys.reread_partition_table(Path::new("/dev/sdx"))
-            .expect("dry run");
-        let lines: Vec<String> = sys
-            .runner()
-            .recorded
-            .iter()
-            .map(Invocation::redacted)
-            .collect();
-        let settle = lines
-            .iter()
-            .find(|l| l.starts_with("udevadm "))
-            .expect("the partition table re-read asks udev to settle");
-        assert!(
-            settle.contains("--timeout="),
-            "the settle has no timeout, so it inherits udevadm's own two minutes: \
-             {settle}"
-        );
-        assert!(
-            settle.contains(&format!("--timeout={}", SETTLE_TIMEOUT.as_secs())),
-            "the settle does not use SETTLE_TIMEOUT, which is where the number is \
-             explained: {settle}"
-        );
-        assert!(
-            SETTLE_TIMEOUT <= std::time::Duration::from_secs(30),
-            "SETTLE_TIMEOUT {SETTLE_TIMEOUT:?} is long enough that bounding it has \
-             stopped meaning anything"
         );
     }
 

@@ -371,9 +371,9 @@ belong here, because they are design decisions rather than mechanism:
   simply not autoloaded yet, and affirmative inside a container on a dm-using host,
   where it is global kernel state and the container still cannot map anything. Every
   external program provisioning *depends on* is checked in the same pre-flight —
-  `partprobe` and `udevadm` excepted, since both are run best-effort and a host
-  without them still provisions — for the same
-  reason: `mkfs.ext4`, `mount` and `umount` are reached only after the fill.
+  `blockdev` excepted, since it is run best-effort and a host without it still
+  provisions — for the same reason: `mkfs.ext4`, `mount` and `umount` are reached
+  only after the fill.
   [BOOT-CHAIN.md](BOOT-CHAIN.md#nothing-creates-the-thing-inside-the-container-so-provisioning-does)
   has what each family needs and where that was read from.
 
@@ -415,8 +415,11 @@ Recorded because it is the argument for the integration tests existing at all.
 - **Writing a GPT does not create `/dev/sdb1`.** The kernel holds the old table until
   told; `sgdisk` says so on every run. Provisioning had no reread step, so it wrote a
   good table and failed at the first `mkfs` with "No such file or directory" — which
-  reads like a planner bug. It now reruns `partprobe`, settles udev, and polls for the
-  nodes with a timeout naming which is missing.
+  reads like a planner bug. It now asks the kernel directly with `blockdev --rereadpt`
+  and polls sysfs for the nodes with a timeout naming which is missing. It asked udev to
+  settle for a while too, and so did the `partprobe` it ran before that, with no
+  timeout of its own: both waited on a queue that provisioning's own lock on the disk
+  keeps from draining, and every run spent two minutes there.
 - **`--test-passphrase` does not bind a header to its data.** An early test asserted
   that a header from one slot would refuse another slot's data file. It failed, and the
   test was wrong: `cryptsetup` reads only the header. That is why the extent is sealed
