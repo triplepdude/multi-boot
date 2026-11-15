@@ -1154,9 +1154,21 @@ $(cat /tmp/err)"
 [ ! -e "/dev/mapper/$MAPPER" ] ||
     fail "/dev/mapper/$MAPPER is still there after the casper hook opened it read-only; \
 casper's setup_overlay will panic trying to mount it rw"
+# The device can outlive the detach by a moment. `losetup --detach` on a loop device
+# that something still has open -- udev's probe of it, typically, and on a machine
+# where another suite just left udev busy, often -- sets autoclear and returns, and
+# the device goes when that holder closes it. The hook has done its part the moment it
+# asks; what is measured is that the device goes, within a bound no boot would notice.
+# GitHub run 160 counted one loop device too many on the instant and failed a hook
+# that had detached it.
+_loops_waited=0
+while [ "$(loops)" != "$loops_before" ] && [ "$_loops_waited" -lt 5 ]; do
+    sleep 1
+    _loops_waited=$((_loops_waited + 1))
+done
 [ "$(loops)" = "$loops_before" ] ||
     fail "the casper hook closed the read-only mapping but left its loop device attached \
-($loops_before loop devices before, $(loops) after)"
+($loops_before loop devices before, $(loops) five seconds after)"
 ok "the casper hook closes a read-only mapping, loop device included, and says so"
 
 # dracut: the mapping stays, read-only, and dmsquash-live-root is told so.
