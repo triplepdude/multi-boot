@@ -30,8 +30,15 @@
 # Nothing is cross-compiled and nothing is rebuilt inside the machine. The binaries are
 # this host's: glibc is forward compatible, the host's is older than the image's, and
 # the scripts' `ensure_current` only rebuilds when cargo is present, which inside the
-# machine it is not. What runs is therefore the same binary `scripts/ci.sh` would have
-# run, on a kernel that can carry it.
+# machine it is not. So the rebuild happens here, before the binaries are packed: the
+# same `ensure_current` each suite would run, for the command-line tool, the static
+# helper and the archive dumper. It did not, once. The runner tested that each binary
+# existed and copied it, and then built the end-to-end test binary -- a build that, as
+# a side effect, also rebuilt the command-line tool, after the copy had been taken. A
+# run on a tree whose last commit changed provisioning carried the previous commit's
+# tool into the machine, where a suite failed with the previous commit's message, and
+# the failure was chased as if it were the current code's. What runs is now the same
+# binary `scripts/ci.sh` would have run, on a kernel that can carry it, and current.
 #
 # # Why systemd.run=, which tests/image_boot.sh deliberately does not use
 #
@@ -159,15 +166,22 @@ for t in qemu-system-x86_64 xorriso tar truncate debugfs; do
 done
 [ -r "$OVMF_CODE" ] || require "$OVMF_CODE is not readable (install ovmf)"
 [ -r "$OVMF_VARS" ] || require "$OVMF_VARS is not readable (install ovmf)"
-[ -x "$OUBLIETTE" ] || require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
-[ -x "$UNLOCK" ] || require "$UNLOCK is not built (cargo build -p oubliette-unlock \
+# Rebuilt before they are packed, not merely checked for -- see the header. A host
+# without cargo gets whatever is built, as the suites themselves would.
+# shellcheck source=tests/lib-rebuild.sh
+. "$ROOT/tests/lib-rebuild.sh"
+ensure_current "$OUBLIETTE" build -p oubliette-cli ||
+    require "$OUBLIETTE is not built (cargo build -p oubliette-cli)"
+ensure_current "$UNLOCK" build -p oubliette-unlock --profile initramfs \
+    --target x86_64-unknown-linux-musl ||
+    require "$UNLOCK is not built (cargo build -p oubliette-unlock \
 --profile initramfs --target x86_64-unknown-linux-musl)"
 # tests/initramfs_archive.sh builds the concatenated initramfs with this, and used to
 # do it through `cargo run`, which is the one thing in these suites that needed a
 # toolchain at test time rather than a built binary. It takes DUMP_ARCHIVE the way the
 # other two take OUBLIETTE and UNLOCK, so carrying it is all that is needed.
-[ -x "$DUMP" ] || require "$DUMP is not built (cargo build -p oubliette-boot \
---example dump_archive)"
+ensure_current "$DUMP" build -p oubliette-boot --example dump_archive ||
+    require "$DUMP is not built (cargo build -p oubliette-boot --example dump_archive)"
 
 WORK=$(mktemp -d)
 cleanup() { rm -rf "$WORK"; }

@@ -391,6 +391,11 @@ esac
 disk has been repartitioned"
 ok "mkfs.ext4 is in the image"
 
+[ "$(exp partx)" = "yes" ] ||
+    fail "partx is missing from the image, and provisioning uses it to tell the kernel \
+the partitions it just wrote"
+ok "partx is in the image"
+
 [ "$(exp token-length)" = "32" ] ||
     fail "the page carried a '$(exp token-length)'-character token, expected 32"
 ok "the page carries a 32-character per-run token"

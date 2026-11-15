@@ -84,6 +84,11 @@ say device-mapper "$(
     fi
 )"
 say mkfs-ext4 "$(command -v mkfs.ext4 > /dev/null 2>&1 && echo yes || echo no)"
+# partx is how provisioning tells the kernel the partitions it just wrote, and it is
+# run best-effort, so an image without it would not fail loudly: provisioning would
+# lean on sgdisk's own re-read, which works on a disk the kernel scans and not on one
+# it was told has no partitions. util-linux ships it; this says so for this image.
+say partx "$(command -v partx > /dev/null 2>&1 && echo yes || echo no)"
 
 # The serial port is for output only. systemd reads console=ttyS0 from the kernel
 # command line and would otherwise offer a login there, and root has no password --
