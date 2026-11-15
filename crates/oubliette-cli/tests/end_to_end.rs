@@ -260,6 +260,14 @@ impl Drop for LoopDevice {
     }
 }
 
+/// The inode of a device node: what changes when devtmpfs makes the node anew.
+fn inode_of(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()))
+        .ino()
+}
+
 fn recipe(device_bytes: u64) -> Recipe {
     let mut r = Recipe::new("e2e", device_bytes);
     // Cheap vault KDF: this test is about the plumbing, not KDF cost.
@@ -480,6 +488,35 @@ fn provisions_a_stick_and_unlocks_every_role() {
     // time this takes is -- and once the result is dropped, at the end of this test,
     // granted. Mutation: a `run` that drops the claim before returning makes the first
     // of those two claims succeed.
+    //
+    // First, the consequence itself, measured where udev runs. udevd answers the close
+    // of a disk that was open for writing by re-reading its partition table, which
+    // tears every partition device down and creates it again -- devtmpfs unlinks the
+    // node and makes a new one, so its inode changes. The trigger is provoked here on
+    // purpose: open the whole disk for writing and close it, which is to udev exactly
+    // what dropping the claim was. While the result holds the claim, udevd's
+    // non-blocking lock on the disk fails and it leaves the table alone, so two seconds
+    // later -- far longer than udevd takes to react -- the first partition is the same
+    // device it was. Without the claim it is not: a `run` that drops its claim fails
+    // here before it fails the two assertions below, with the partition re-created
+    // under us, which is the installer's lost mount in miniature. On a host with no
+    // udevd this holds trivially; the machine suite and GitHub's runner are where it
+    // means something.
+    let first_partition = provision::partition_path(loop_dev.path(), 1);
+    let inode_before = inode_of(&first_partition);
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(loop_dev.path())
+            .expect("open the disk for writing"),
+    );
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(
+        inode_of(&first_partition),
+        inode_before,
+        "the partition devices were re-created while the provisioning result still held \
+         the claim: udev re-read the table under us"
+    );
     assert!(
         provisioned.claim.is_some(),
         "a live run returned no device claim"
