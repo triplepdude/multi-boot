@@ -38,6 +38,8 @@ jobs:
   check:
     name: format, lint, unit tests
     runs-on: ubuntu-latest
+    # Three minutes on a warm cache, ten on a cold one; a hung test burns no more than this.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -64,6 +66,10 @@ jobs:
   integration:
     name: integration against real cryptsetup
     runs-on: ubuntu-latest
+    # Thirty-five minutes when nothing waits on udev; the five suites inside wait out
+    # udev in ten-second steps when they must, so the bound leaves room for that and
+    # not for the six hours a hung provisioning step would otherwise cost.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -262,6 +268,8 @@ jobs:
   docs:
     name: documentation checks
     runs-on: ubuntu-latest
+    # Seconds, normally; a bound so a wedged checker cannot run for hours.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: relative links resolve
@@ -331,6 +339,8 @@ jobs:
   shell:
     name: shell scripts
     runs-on: ubuntu-latest
+    # Seconds, normally; a bound so a wedged check cannot run for hours.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
@@ -355,6 +365,8 @@ jobs:
   supply-chain:
     name: dependency policy
     runs-on: ubuntu-latest
+    # A minute for cargo-deny on a warm cache; a bound so a stuck registry fetch ends.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
