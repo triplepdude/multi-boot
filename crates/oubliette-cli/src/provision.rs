@@ -1225,7 +1225,7 @@ pub fn run<R: Runner>(
         vault,
         payload_uuid,
         grub_cfg,
-        claim: device_claim,
+        claim: None,
     })
 }
 
