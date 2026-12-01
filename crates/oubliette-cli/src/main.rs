@@ -850,6 +850,13 @@ fn starter_recipe(device_bytes: u64, name: &str) -> String {
     // Sized as fractions of the device so the starter recipe plans on first try.
     let real = (device_bytes / 4).max(oubliette_layout::MIN_CONTAINER_BYTES);
     let decoy = (device_bytes / 16).max(oubliette_layout::MIN_CONTAINER_BYTES);
+    // The vault's own default, which the installer's recipes use too. This was
+    // written out as 64 MiB under a comment saying every unlock pays it once per
+    // slot: the arithmetic of the per-slot design the vault abandoned, and an argument
+    // for a quarter of the cost the vault's default sets -- see
+    // `oubliette_vault::KdfParams`. A stick made by following INSTALLING.md got that
+    // quarter, in a public manifest and a boot.conf anyone can read.
+    let kdf = oubliette_manifest::KdfSpec::default();
     format!(
         r#"# oubliette recipe -- PRIVATE. Keep this off the stick.
 #
@@ -871,13 +878,14 @@ legacy_bios = false
 alignment = {align}
 
 # Argon2id cost for the vault's header-wrapping layer. Every unlock attempt pays
-# this once per slot, so it is a cost ceiling as much as a security parameter.
-# It governs how expensive it is to work out WHICH slots are real; the volume
-# key itself is protected by the LUKS2 keyslot KDF, which is separate.
+# this once, however many slots the vault has, and so does every guess at a
+# passphrase. It governs how expensive it is to work out WHICH slots are real;
+# the volume key itself is protected by the LUKS2 keyslot KDF, which is separate.
+# The memory has to be allocatable on whatever machine unlocks the stick.
 [kdf]
-m_cost_kib = 65536
-t_cost = 4
-p_cost = 1
+m_cost_kib = {m_cost_kib}
+t_cost = {t_cost}
+p_cost = {p_cost}
 
 # The real volume.
 [[container]]
@@ -932,6 +940,9 @@ opens = "cover"
         align = oubliette_layout::DEFAULT_ALIGNMENT,
         real = real,
         decoy = decoy,
+        m_cost_kib = kdf.m_cost_kib,
+        t_cost = kdf.t_cost,
+        p_cost = kdf.p_cost,
     )
 }
 
@@ -2510,6 +2521,17 @@ mod tests {
                 .unwrap_or_else(|e| panic!("starter recipe for {gib} GiB did not parse: {e}"));
             oubliette_layout::plan(&r.layout_request())
                 .unwrap_or_else(|e| panic!("starter recipe for {gib} GiB did not plan: {e}"));
+
+            // The vault's own KDF cost, which the installer's recipes get too. It was
+            // written out as 64 MiB -- a quarter of the default, under a comment from
+            // the per-slot design -- and that is what a stick made by following
+            // INSTALLING.md carried in its public manifest. Mutation: writing the
+            // number back into the template fails this.
+            assert_eq!(
+                r.kdf,
+                oubliette_manifest::KdfSpec::default(),
+                "the starter recipe's vault KDF is not the vault's default"
+            );
 
             // And the duress entry it ships is the shape that actually works: a second
             // passphrase for the decoy, with no volume of its own.
