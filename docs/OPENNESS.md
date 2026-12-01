@@ -73,6 +73,11 @@ so a dependency on the system OpenSSL means something unintended crept in. Bette
 find out later.
 
 **Advisories and yanked crates fail the build**, via `cargo-deny` with `yanked = "deny"`.
+An advisory can be ignored only by an entry in `deny.toml` that carries, beside it, the
+evidence that the affected code is not compiled here. There is one: RUSTSEC-2026-0620,
+an arithmetic bug in curve25519-dalek's AVX-512 backend, which version 4.1.3 builds only
+on a nightly compiler, while `rust-toolchain.toml` pins stable. The entry says what would
+retire it.
 
 **A bill of materials that cannot go stale.** `sbom.cdx.json` is CycloneDX 1.5, generated
 by `scripts/sbom.py`, and a CI step regenerates it and fails if the committed file differs.
