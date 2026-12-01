@@ -872,15 +872,26 @@ $(cat /tmp/err)"
         fail "the dracut hook asked for a read-only overlay over a writable mapping"
     ok "a writable mapping is left alone by both hooks"
 
-    # A busy close is retried, not reported. udev's probe of a mapping that was just
-    # created holds it open for a moment, and `cryptsetup close` in that moment says
-    # "still in use" and exits 5 -- after which casper would find the read-only mapping
-    # the hook had just said it was closing, and panic mounting it rw. A cryptsetup
-    # that is busy once and then free, and a udevadm that records being asked, stand in
-    # for that moment; prompt.sh is sourced on its own, since the close is its function
-    # and the hooks around it are measured above.
-    mkdir -p /tmp/busybin
-    cat > /tmp/busybin/cryptsetup << 'FAKE'
+    rm -rf /sys/block/dm-9
+    rm -f /run/oubliette/asked
+fi
+
+# A busy close is retried, not reported. udev's probe of a mapping that was just
+# created holds it open for a moment, and `cryptsetup close` in that moment says
+# "still in use" and exits 5 -- after which casper would find the read-only mapping
+# the hook had just said it was closing, and panic mounting it rw. A cryptsetup
+# that is busy once and then free, and a udevadm that records being asked, stand in
+# for that moment; prompt.sh is sourced on its own, since the close is its function
+# and the hooks around it are measured above.
+#
+# Outside both tiers' blocks, because it needs no stick and no device-mapper: it used to
+# sit in the no-stick tier, which runs only where device-mapper is missing, so GitHub's
+# runner and the device-mapper machine -- both of which run the real tier -- never ran
+# it. It closes a name that nothing maps, because the helper detaches the loop devices
+# it finds under the name it is given, and in the real tier the shared name can be a
+# live mapping.
+mkdir -p /tmp/busybin
+cat > /tmp/busybin/cryptsetup << 'FAKE'
 #!/bin/sh
 printf '%s\n' "$*" >> /tmp/busy-argv
 if [ "$1" = close ] && [ "$(grep -c '^close ' /tmp/busy-argv)" -lt 2 ]; then
@@ -889,49 +900,45 @@ if [ "$1" = close ] && [ "$(grep -c '^close ' /tmp/busy-argv)" -lt 2 ]; then
 fi
 exit 0
 FAKE
-    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> /tmp/busy-argv\n' > /tmp/busybin/udevadm
-    chmod 0755 /tmp/busybin/cryptsetup /tmp/busybin/udevadm
-    # Run in a subshell each time, so the fakes on PATH and the sourced functions
-    # reach nothing else here.
-    close_with_fakes() {
-        PATH="/tmp/busybin:$PATH"
-        export PATH
-        # shellcheck disable=SC1091  # prompt.sh exists only inside the sandbox.
-        . /usr/lib/oubliette/prompt.sh
-        oubliette_close_mapping "$MAPPER"
-    }
-    : > /tmp/busy-argv
-    if ! (close_with_fakes); then
-        fail "a close that was busy once was reported as a failure rather than retried:
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> /tmp/busy-argv\n' > /tmp/busybin/udevadm
+chmod 0755 /tmp/busybin/cryptsetup /tmp/busybin/udevadm
+# Run in a subshell each time, so the fakes on PATH and the sourced functions
+# reach nothing else here.
+close_with_fakes() {
+    PATH="/tmp/busybin:$PATH"
+    export PATH
+    # shellcheck disable=SC1091  # prompt.sh exists only inside the sandbox.
+    . /usr/lib/oubliette/prompt.sh
+    oubliette_close_mapping oubliette-busy-close-check
+}
+: > /tmp/busy-argv
+if ! (close_with_fakes); then
+    fail "a close that was busy once was reported as a failure rather than retried:
 $(cat /tmp/busy-argv)"
-    fi
-    [ "$(grep -c '^close ' /tmp/busy-argv)" = "2" ] ||
-        fail "the busy close should have been tried twice; the calls were:
+fi
+[ "$(grep -c '^close ' /tmp/busy-argv)" = "2" ] ||
+    fail "the busy close should have been tried twice; the calls were:
 $(cat /tmp/busy-argv)"
-    grep -q '^settle' /tmp/busy-argv ||
-        fail "udev was not waited for before the close; the calls were:
+grep -q '^settle' /tmp/busy-argv ||
+    fail "udev was not waited for before the close; the calls were:
 $(cat /tmp/busy-argv)"
-    # And a close that fails for another reason is not retried: nothing about a
-    # mapping that is not there changes in ten seconds.
-    cat > /tmp/busybin/cryptsetup << 'FAKE'
+# And a close that fails for another reason is not retried: nothing about a
+# mapping that is not there changes in ten seconds.
+cat > /tmp/busybin/cryptsetup << 'FAKE'
 #!/bin/sh
 printf '%s\n' "$*" >> /tmp/busy-argv
 echo "Device $2 is not active." >&2
 exit 4
 FAKE
-    : > /tmp/busy-argv
-    if (close_with_fakes) 2> /dev/null; then
-        fail "closing a mapping that is not active was reported as success"
-    fi
-    [ "$(grep -c '^close ' /tmp/busy-argv)" = "1" ] ||
-        fail "a close that failed for a reason other than busy was retried; the calls were:
-$(cat /tmp/busy-argv)"
-    ok "a busy close is retried after waiting for udev, and any other failure is not"
-    rm -rf /tmp/busybin /tmp/busy-argv
-
-    rm -rf /sys/block/dm-9
-    rm -f /run/oubliette/asked
+: > /tmp/busy-argv
+if (close_with_fakes) 2> /dev/null; then
+    fail "closing a mapping that is not active was reported as success"
 fi
+[ "$(grep -c '^close ' /tmp/busy-argv)" = "1" ] ||
+    fail "a close that failed for a reason other than busy was retried; the calls were:
+$(cat /tmp/busy-argv)"
+ok "a busy close is retried after waiting for udev, and any other failure is not"
+rm -rf /tmp/busybin /tmp/busy-argv
 
 # And a helper that is missing entirely must not take the boot down either.
 mv "$HELPER" /tmp/stub-helper
