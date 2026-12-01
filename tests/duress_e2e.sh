@@ -228,11 +228,15 @@ expect_no_role() {
 $(helper_said)"
 }
 
-# THE regression check: three distinct passphrases must give three distinct roles.
+# THE regression check: each passphrase opens, with the role it was sealed with. The
+# decoy reports `normal`: it is sealed as an ordinary volume, because its passphrase is
+# the one a person is told to hand over and whoever holds it reads this byte. That the
+# work and cover passphrases open different volumes is checked below, by writing
+# through one and reading through the other.
 expect_role work-passphrase normal
-expect_role cover-passphrase decoy
+expect_role cover-passphrase normal "the decoy reported something other than an ordinary volume"
 expect_role panic-passphrase duress
-ok "each passphrase opens its own container with its own role"
+ok "each passphrase opens with the role it was sealed with"
 
 expect_no_role definitely-not-a-passphrase "a wrong passphrase reported a role"
 ok "a wrong passphrase reports nothing"
@@ -274,7 +278,7 @@ ok "wrote a marker into the decoy through the decoy passphrase"
 
 # A duress passphrase that is not duress must do nothing.
 printf 'work-passphrase' | "$UNLOCK" --config "$WORK/boot.conf" --execute-duress >/dev/null 2>&1
-expect_role cover-passphrase decoy "--execute-duress acted on a non-duress passphrase"
+expect_role cover-passphrase normal "--execute-duress acted on a non-duress passphrase"
 ok "--execute-duress does nothing for a non-duress passphrase"
 
 # Now the real thing.
@@ -290,9 +294,12 @@ expect_no_role work-passphrase "the real passphrase still opens a slot after dur
 expect_no_role cover-passphrase "the decoy passphrase still opens a slot after duress"
 ok "the other passphrases open nothing after the duress wipe"
 
-expect_role panic-passphrase duress \
-    "the duress passphrase stopped working, so repeating it would look abnormal"
-ok "the duress passphrase still works, so repeating it looks unremarkable"
+# Still opens, and as an ordinary passphrase. It stopping would look abnormal when
+# repeated; it still reporting `duress` would be proof, for whoever is given it
+# afterwards, that a wipe was triggered. The scrub re-seals the slot it keeps.
+expect_role panic-passphrase normal \
+    "after the wipe the duress passphrase must still open, as an ordinary passphrase"
+ok "the duress passphrase still works, as an ordinary one, so repeating it looks unremarkable"
 
 # And it still opens the decoy, with the decoy's content. This is the whole sentence
 # DURESS.md makes: "after a duress unlock, the decoy opens with the duress passphrase

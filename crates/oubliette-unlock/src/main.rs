@@ -28,7 +28,8 @@
 //! through `/proc`.
 //!
 //! ```text
-//!   oubliette-unlock --config <path> --print-role        # print normal|decoy|duress|read-only
+//!   oubliette-unlock --config <path> --print-role        # print normal|duress|read-only
+//!                                                        # (or decoy, on an older stick)
 //!   oubliette-unlock --config <path> --execute-duress    # scrub the other slots, if duress
 //!   oubliette-unlock --config <path> --open [--mapper N] # map the container
 //! ```
@@ -216,7 +217,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Action::ExecuteDuress => {
-            execute_duress(&mut vault, &persistence, &found)?;
+            execute_duress(&mut vault, &persistence, &found, &unlocker)?;
             Ok(ExitCode::SUCCESS)
         }
         Action::Open => {
@@ -236,7 +237,7 @@ fn run(args: &Args) -> Result<ExitCode, String> {
             // Scrub before opening rather than after. An interruption between the two
             // -- a yanked stick, a reset -- must leave the revocation done rather than
             // leave it undone with the container open.
-            execute_duress(&mut vault, &persistence, &found)?;
+            execute_duress(&mut vault, &persistence, &found, &unlocker)?;
 
             let mapper = args.mapper.clone().unwrap_or_else(|| cfg.mapper.clone());
             let read_only = args.read_only || found.role == Role::ReadOnly;
@@ -255,7 +256,8 @@ fn run(args: &Args) -> Result<ExitCode, String> {
     }
 }
 
-/// Scrub every vault slot but the one that opened, if this was a duress passphrase.
+/// Scrub every vault slot but the one that opened, if this was a duress passphrase,
+/// and re-seal that one as an ordinary volume.
 ///
 /// A no-op for any other role, silently: "nothing happened" and "something happened"
 /// must be indistinguishable to anyone watching the screen.
@@ -263,6 +265,7 @@ fn execute_duress(
     vault: &mut [u8],
     persistence: &std::path::Path,
     found: &oubliette_vault::Unsealed,
+    unlocker: &Unlocker,
 ) -> Result<(), String> {
     if found.role != Role::Duress {
         return Ok(());
@@ -276,6 +279,25 @@ fn execute_duress(
         }
         oubliette_vault::scrub_slot(vault, i).map_err(|e| e.to_string())?;
     }
+    // And the slot that survives stops saying what it was. It kept its `Duress` byte,
+    // so anyone later given this passphrase -- the person it was typed in front of,
+    // say -- could read it back with `--print-role` or the vault crate and hold proof
+    // that a wipe was triggered, which is the exposure DURESS.md describes. Re-sealed
+    // with the same passphrase, header and extent, it is an ordinary passphrase for
+    // the decoy's volume, and typing it again opens that and scrubs nothing. In the
+    // same write as the scrub, so there is no moment at which one has landed and the
+    // other has not. Not propagated: the slot was unsealed a moment ago, so sealing it
+    // again cannot fail for any reason but a bug, and a duress unlock that failed
+    // where a normal one succeeds would announce itself; the slot would keep its old
+    // byte, which is how every stick behaved before this.
+    let _ = oubliette_vault::seal_slot(
+        vault,
+        found.slot,
+        unlocker,
+        Role::Normal,
+        &found.header,
+        found.extent,
+    );
     // Written and fsync'd. Whether that succeeded is the most a host can know about an
     // erase; on flash the old blocks may survive regardless. It is deliberately not
     // reported, because a duress unlock must look exactly like a normal one.
@@ -474,6 +496,86 @@ mod tests {
         assert_eq!(role_name(Role::Normal), "normal");
         assert_eq!(role_name(Role::Decoy), "decoy");
         assert_eq!(role_name(Role::ReadOnly), "read-only");
+    }
+
+    #[test]
+    fn a_duress_unlock_leaves_its_slot_sealed_as_an_ordinary_volume() {
+        /* The scrub kept the slot that opened, and that slot kept its `Duress` byte: so
+         * anyone later given the duress passphrase could read it back and hold proof
+         * that a wipe had been triggered. After `execute_duress` the vault on disk must
+         * hold that passphrase as a normal one for the same volume, and nothing else.
+         *
+         * Against the function the boot path calls, writing to a file standing in for
+         * the persistence partition, which is all `device::write_at` needs.
+         *
+         * Mutation: without the re-seal, the passphrase still unseals as `Duress`. */
+        let kdf = oubliette_vault::KdfParams {
+            m_cost_kib: 32,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        let salt = oubliette_vault::generate_vault_salt();
+        let keying = Keying::new(&salt, kdf).unwrap();
+        let unlocker = |p: &[u8]| Unlocker::derive(p, keying).unwrap();
+        let header = vec![0x5au8; 4096];
+        let real = oubliette_vault::DataExtent::new(16 << 20, 1 << 20).unwrap();
+        let decoy = oubliette_vault::DataExtent::new(32 << 20, 1 << 20).unwrap();
+        let mut vault = oubliette_vault::create_vault(8).unwrap();
+        oubliette_vault::seal_slot(
+            &mut vault,
+            2,
+            &unlocker(b"real"),
+            Role::Normal,
+            &header,
+            real,
+        )
+        .unwrap();
+        oubliette_vault::seal_slot(
+            &mut vault,
+            6,
+            &unlocker(b"panic"),
+            Role::Duress,
+            &header,
+            decoy,
+        )
+        .unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("oubliette-unlock-duress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let persistence = dir.join("persistence");
+        std::fs::write(&persistence, &vault).unwrap();
+
+        let duress = unlocker(b"panic");
+        let found = oubliette_vault::probe_all(&vault, &duress)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.role, Role::Duress);
+        execute_duress(&mut vault, &persistence, &found, &duress).unwrap();
+
+        let on_disk = std::fs::read(&persistence).unwrap();
+        let after = oubliette_vault::probe_all(&on_disk, &duress)
+            .unwrap()
+            .expect("the duress passphrase must still open after the scrub");
+        assert_eq!(
+            after.role,
+            Role::Normal,
+            "the surviving slot still says it was a duress passphrase"
+        );
+        assert_eq!(after.slot, 6, "it must stay in the slot it was in");
+        assert_eq!(after.extent, decoy, "it must still open the decoy's volume");
+        assert_eq!(
+            &after.header[..],
+            &header[..],
+            "it must still carry the same header"
+        );
+        assert!(
+            oubliette_vault::probe_all(&on_disk, &unlocker(b"real"))
+                .unwrap()
+                .is_none(),
+            "the real passphrase survived the scrub"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

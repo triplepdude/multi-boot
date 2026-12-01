@@ -43,6 +43,20 @@ So the role is one byte in the sealed slot preamble, inside the encrypted vault 
 adversary cannot read it without the passphrase; the person who typed the passphrase
 gets it the moment the slot is recovered, before any mount.
 
+Which means whoever *holds* a passphrase can read its byte too, with
+`oubliette-unlock --print-role` or the vault crate, and two of the four roles must not
+say what they are to that reader:
+
+- **A decoy is sealed as `normal`.** Its passphrase is the one you hand over, and a slot
+  that said `decoy` would tell its new holder that a real volume exists, which is the
+  one thing a decoy is for hiding. Nothing at unlock time treats a decoy differently
+  from a normal volume, so nothing is lost. Sticks provisioned before this change carry
+  a `decoy` byte until they are provisioned again.
+- **A duress unlock re-seals the slot it keeps as `normal`**, in the same write as the
+  scrub. Before the duress passphrase is used its slot says `duress` -- the helper has
+  to know -- but afterwards it is an ordinary passphrase for the decoy's volume, so
+  whoever is given it later cannot read back that a wipe was triggered.
+
 ### What a duress unlock does, in order
 
 1. Derive the master key (one Argon2id evaluation) and probe every slot with
@@ -190,6 +204,9 @@ after a duress unlock, the decoy opens with the duress passphrase and nothing el
 is deliberate: scrubbing everything but the slot that opened is the most conservative
 rule, revokes the most, and avoids a subtle extent-comparison rule that could get the
 decoy wrong. A test asserts it, so it cannot drift silently.
+
+The slot that survives is re-sealed as `normal` (see "The role is sealed with the key"
+above), so typing the duress passphrase again opens the decoy and scrubs nothing.
 
 ## What it does not do
 

@@ -581,7 +581,8 @@ fn provisions_a_stick_and_unlocks_every_role() {
 
     for (pass, want_role, want_container) in [
         ("work-passphrase", Role::Normal, "work"),
-        ("cover-passphrase", Role::Decoy, "cover"),
+        // Sealed as an ordinary volume: see RoleSpec::sealed_as.
+        ("cover-passphrase", Role::Normal, "cover"),
         // The role this test's name has always claimed to cover and did not. A
         // `read-only` entry used to be an ordinary container with an extent of its own,
         // so this row would have recovered an empty volume rather than `work`.
@@ -934,9 +935,8 @@ fn a_duress_unlock_revokes_the_other_passphrases_on_the_device() {
     );
 
     let mut scrubbed = vault.clone();
-    for &i in &action.scrub {
-        oubliette_vault::scrub_slot(&mut scrubbed, i).expect("scrub");
-    }
+    let duress = oubliette_vault::Unlocker::derive(b"panic-passphrase", keying).expect("derive");
+    unlock::revoke(&mut scrubbed, &duress, &found, &action.scrub).expect("revoke");
     device::write_at(&persistence_dev, 0, &scrubbed).expect("write the scrubbed vault");
 
     // After: re-read from the device, not from memory.
@@ -980,6 +980,14 @@ fn a_duress_unlock_revokes_the_other_passphrases_on_the_device() {
     .expect("probe")
     .expect("the duress passphrase must still open its own volume");
     assert_eq!(still.slot, found.slot);
+    // As an ordinary passphrase for the same volume: a slot that still said `Duress`
+    // would be proof, for whoever is given this passphrase afterwards, that a wipe ran.
+    assert_eq!(
+        still.role,
+        Role::Normal,
+        "the surviving slot still says it was duress"
+    );
+    assert_eq!(still.extent, found.extent);
     assert!(
         oubliette_vault::find_luks_magic(&after).is_empty(),
         "scrubbing left magic behind"

@@ -396,10 +396,16 @@ pub enum Role {
     Normal = 0,
     /// A decoy volume, holding plausible but unimportant content. Opens normally so
     /// that compliance under coercion is indistinguishable from honest use.
+    ///
+    /// Decoded, and no longer sealed: provisioning seals a decoy as [`Role::Normal`],
+    /// because whoever is handed the decoy's passphrase can read this byte, and a slot
+    /// that said `Decoy` told them a real volume existed. Sticks provisioned before
+    /// that carry it, and must still open.
     Decoy = 1,
     /// A duress passphrase. Opens the associated (decoy) volume while executing the
     /// configured duress action. See `docs/DURESS.md` for what that can and cannot
-    /// achieve.
+    /// achieve. The action re-seals the slot it keeps as [`Role::Normal`], so the byte
+    /// does not outlive the wipe as proof of it.
     Duress = 2,
     /// A read-only unlock of the real volume, for untrusted machines where you want
     /// your data but will not let the host write to it.

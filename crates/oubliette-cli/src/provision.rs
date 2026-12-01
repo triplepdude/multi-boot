@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use oubliette_layout::{Filesystem, Layout};
 use oubliette_manifest::{ContainerSpec, Recipe, RoleSpec};
 use oubliette_sys::{Runner, Sys};
-use oubliette_vault::{DataExtent, Keying, Role, Unlocker};
+use oubliette_vault::{DataExtent, Keying, Unlocker};
 use zeroize::Zeroizing;
 
 /// Why provisioning stopped.
@@ -1143,7 +1143,8 @@ pub fn run<R: Runner>(
             None => (header.as_slice(), None),
         };
 
-        let role: Role = spec.role.into();
+        // A decoy is sealed as `Normal`: see `RoleSpec::sealed_as`.
+        let role = spec.role.sealed_as();
         // One Argon2id evaluation per container, not per slot.
         let unlocker = Unlocker::derive(&secret.passphrase, keying)?;
         oubliette_vault::seal_slot(&mut vault, spec.slot, &unlocker, role, own_header, extent)?;
@@ -1181,7 +1182,7 @@ pub fn run<R: Runner>(
                 &mut vault,
                 d.slot,
                 &d_unlocker,
-                d.role.into(),
+                d.role.sealed_as(),
                 header_for_second,
                 extent,
             )?;
@@ -1712,6 +1713,7 @@ mod tests {
     use super::*;
     use oubliette_manifest::ContainerSpec;
     use oubliette_sys::DryRun;
+    use oubliette_vault::Role;
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const SALT: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -2982,7 +2984,12 @@ mod tests {
         // And the decoy's own passphrase opens the same bytes, as a second passphrase
         // for one volume rather than two volumes.
         let decoy = opened(b"cover-pass").expect("the decoy passphrase must still open");
-        assert_eq!(decoy.role, Role::Decoy);
+        assert_eq!(
+            decoy.role,
+            Role::Normal,
+            "a decoy must be sealed as an ordinary volume, or its passphrase tells whoever \
+             it is handed to that there is a real one"
+        );
         assert_eq!(
             (decoy.extent.offset, decoy.extent.length),
             (duress.extent.offset, duress.extent.length),
@@ -3160,7 +3167,10 @@ mod tests {
         .expect("probe")
         .expect("cover passphrase should open a slot");
         assert_eq!(cover.slot, 1);
-        assert_eq!(cover.role, Role::Decoy);
+        // Sealed as an ordinary volume: the role byte is read by whoever holds the
+        // passphrase, and this is the passphrase a person is told to hand over. See
+        // `RoleSpec::sealed_as`. Mutation: sealing `spec.role` as given fails this.
+        assert_eq!(cover.role, Role::Normal);
         assert_eq!(
             cover.extent,
             out.layout.container("cover").expect("cover").extent

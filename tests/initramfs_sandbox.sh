@@ -972,8 +972,11 @@ fi
 
 [ "$(role_of "$WORK_PASS")" = "normal" ] ||
     fail "the work passphrase does not report 'normal' through the unpacked helper"
-[ "$(role_of "$COVER_PASS")" = "decoy" ] ||
-    fail "the cover passphrase does not report 'decoy' through the unpacked helper"
+# A decoy is sealed as an ordinary volume: its passphrase is the one a person is told
+# to hand over, and whoever holds it reads this byte. See RoleSpec::sealed_as.
+[ "$(role_of "$COVER_PASS")" = "normal" ] ||
+    fail "the cover passphrase does not report 'normal' through the unpacked helper. \
+A decoy that reports 'decoy' tells whoever it is handed to that a real volume exists."
 [ "$(role_of "$PANIC_PASS")" = "duress" ] ||
     fail "the panic passphrase does not report 'duress' through the unpacked helper"
 [ "$(role_of "$GLANCE_PASS")" = "read-only" ] ||
@@ -1217,9 +1220,16 @@ ok "the duress passphrase unlocks like any other, at the boot prompt"
     fail "the read-only passphrase still opens a slot after a duress unlock at the prompt"
 ok "the other passphrases open nothing afterwards"
 
-[ "$(role_of "$PANIC_PASS")" = "duress" ] ||
+# Still opens, and as an ordinary passphrase: a duress unlock re-seals the slot it
+# keeps, so whoever is given this passphrase afterwards cannot read back that a wipe
+# was triggered.
+panic_after=$(role_of "$PANIC_PASS")
+[ -n "$panic_after" ] ||
     fail "the duress passphrase stopped working, so repeating it would look abnormal"
-ok "the duress passphrase still works, so repeating it looks unremarkable"
+[ "$panic_after" = "normal" ] ||
+    fail "after the duress unlock its passphrase still reports '$panic_after', which is \
+proof that a wipe was triggered"
+ok "the duress passphrase still works, as an ordinary one, so repeating it looks unremarkable"
 
 cryptsetup close "$MAPPER" 2> /dev/null || true
 

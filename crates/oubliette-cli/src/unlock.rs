@@ -37,9 +37,13 @@
 //!   `docs/THREAT-MODEL.md` does not bury it.
 //!
 //! If what you want is deniability without destruction, do not use a duress
-//! passphrase: give the coercer the decoy's own passphrase ([`Role::Decoy`]). It opens
-//! the same volume and destroys nothing. Both are provided because they answer
-//! different questions.
+//! passphrase: give the coercer the decoy's own passphrase. It opens the same volume
+//! and destroys nothing. Both are provided because they answer different questions.
+//!
+//! Neither passphrase says what it is to whoever holds it afterwards. A decoy is
+//! sealed as an ordinary volume (see `RoleSpec::sealed_as`), and a duress unlock
+//! re-seals the slot it keeps as one (see [`revoke`]); [`Role::Decoy`] is only ever
+//! read from a stick provisioned before the first of those.
 
 use std::path::{Path, PathBuf};
 
@@ -173,6 +177,43 @@ pub fn plan_action(found: &Unsealed, slot_count: usize, force_read_only: bool) -
     }
 }
 
+/// A duress unlock's revocation, on the vault in memory: scrub the slots
+/// [`plan_action`] named, and re-seal the slot that opened as an ordinary volume.
+///
+/// Returns the slots scrubbed. Writing the vault back is the caller's, because only a
+/// live run writes anything.
+///
+/// The re-seal is the second half. The slot that opened kept its `Duress` byte, so
+/// anyone later given this passphrase could read it back -- with this crate, or with
+/// `oubliette-unlock --print-role` -- and hold proof that a wipe was triggered, the
+/// exposure DURESS.md describes. Re-sealed with the same passphrase, header and
+/// extent, it is an ordinary passphrase for the decoy's volume, and typing it again
+/// opens that and scrubs nothing. Its failure is not propagated, for the reason the
+/// write-back's is not: the slot was unsealed a moment ago, so sealing it again cannot
+/// fail for any reason but a bug, and an unlock that then failed would differ from a
+/// normal one. The slot would keep its old byte, as every slot did before this.
+pub fn revoke(
+    vault: &mut [u8],
+    unlocker: &Unlocker,
+    found: &Unsealed,
+    scrub: &[usize],
+) -> Result<Vec<usize>, UnlockError> {
+    let mut scrubbed = Vec::new();
+    for &i in scrub {
+        oubliette_vault::scrub_slot(vault, i)?;
+        scrubbed.push(i);
+    }
+    let _ = oubliette_vault::seal_slot(
+        vault,
+        found.slot,
+        unlocker,
+        Role::Normal,
+        &found.header,
+        found.extent,
+    );
+    Ok(scrubbed)
+}
+
 /// What an unlock will do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Action {
@@ -211,10 +252,7 @@ pub fn unlock<R: Runner>(
     let mut scrubbed = Vec::new();
     let mut scrub_durable = None;
     if !action.scrub.is_empty() {
-        for &i in &action.scrub {
-            oubliette_vault::scrub_slot(&mut vault, i)?;
-            scrubbed.push(i);
-        }
+        scrubbed = revoke(&mut vault, &unlocker, &found, &action.scrub)?;
         if sys.runner().is_live() {
             // write_at fsyncs. A failure is recorded rather than propagated: returning
             // an error here would both abandon the unlock and reveal, by behaving
@@ -660,9 +698,11 @@ mod tests {
             .expect("probe")
             .expect("duress should match");
         let action = plan_action(&found, 8, false);
-        for &i in &action.scrub {
-            oubliette_vault::scrub_slot(&mut vault, i).expect("scrub");
-        }
+        // The function `unlock` calls, rather than a loop of this test's own: this
+        // used to scrub here by hand, so it proved the policy and nothing about the
+        // code that carries it out.
+        let scrubbed = revoke(&mut vault, &u(b"duress"), &found, &action.scrub).expect("revoke");
+        assert_eq!(scrubbed, action.scrub);
 
         // The real passphrase is now dead.
         assert!(
@@ -671,10 +711,19 @@ mod tests {
                 .is_none(),
             "the real passphrase still opens a slot after a duress unlock"
         );
-        // The duress passphrase still opens, so repeating it looks normal.
-        assert!(oubliette_vault::probe_all(&vault, &u(b"duress"))
+        // The duress passphrase still opens, so repeating it looks normal -- and it now
+        // says it is an ordinary passphrase for the decoy's volume, so whoever is given
+        // it afterwards cannot read back that a wipe was triggered. Mutation: without
+        // the re-seal in `revoke`, it still unseals as `Duress`.
+        let after = oubliette_vault::probe_all(&vault, &u(b"duress"))
             .expect("probe")
-            .is_some());
+            .expect("the duress passphrase must still open");
+        assert_eq!(
+            after.role,
+            Role::Normal,
+            "the slot still says it was duress"
+        );
+        assert_eq!((after.slot, after.extent), (7, decoy_extent));
         // The decoy's own passphrase was in a scrubbed slot, which is correct: duress
         // keeps only the slot it opened.
         assert!(oubliette_vault::probe_all(&vault, &u(b"decoy"))

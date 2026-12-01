@@ -86,11 +86,24 @@ impl RoleSpec {
     }
 }
 
-impl From<RoleSpec> for Role {
-    fn from(r: RoleSpec) -> Self {
-        match r {
-            RoleSpec::Normal => Role::Normal,
-            RoleSpec::Decoy => Role::Decoy,
+impl RoleSpec {
+    /// The role byte a slot for this entry is sealed with.
+    ///
+    /// The entry's own role for every role but one: a decoy is sealed as `Normal`. The
+    /// byte is inside the encrypted slot, but it is read by whoever holds the
+    /// passphrase, and the decoy's passphrase is the one this project tells a person
+    /// to hand over. Sealed as `Decoy`, it told the examiner it was given to -- through
+    /// `oubliette-unlock --print-role`, or the vault crate's own `probe_all` -- that it
+    /// was a decoy, and so that a real volume existed: the one thing a decoy is for
+    /// hiding. Nothing at unlock time treats a decoy differently from a normal volume,
+    /// so nothing is lost by sealing it as one. [`Role::Decoy`] still decodes, because
+    /// sticks provisioned before this carry it.
+    ///
+    /// A method rather than the `From` conversion this used to be, because a
+    /// conversion that turns `Decoy` into `Normal` is not one a reader would guess.
+    pub fn sealed_as(self) -> Role {
+        match self {
+            RoleSpec::Normal | RoleSpec::Decoy => Role::Normal,
             RoleSpec::Duress => Role::Duress,
             RoleSpec::ReadOnly => Role::ReadOnly,
         }
@@ -2124,11 +2137,14 @@ mod tests {
     }
 
     #[test]
-    fn roles_map_to_the_vault_enum() {
-        assert_eq!(Role::from(RoleSpec::Normal), Role::Normal);
-        assert_eq!(Role::from(RoleSpec::Decoy), Role::Decoy);
-        assert_eq!(Role::from(RoleSpec::Duress), Role::Duress);
-        assert_eq!(Role::from(RoleSpec::ReadOnly), Role::ReadOnly);
+    fn a_decoy_is_sealed_as_a_normal_volume_and_every_other_role_as_itself() {
+        // A decoy's passphrase is the one a person is told to hand over, and whoever
+        // holds it reads the sealed role byte. `Decoy` there told an examiner that a
+        // real volume existed. Mutation: mapping Decoy to Role::Decoy fails this.
+        assert_eq!(RoleSpec::Normal.sealed_as(), Role::Normal);
+        assert_eq!(RoleSpec::Decoy.sealed_as(), Role::Normal);
+        assert_eq!(RoleSpec::Duress.sealed_as(), Role::Duress);
+        assert_eq!(RoleSpec::ReadOnly.sealed_as(), Role::ReadOnly);
     }
 
     #[test]
