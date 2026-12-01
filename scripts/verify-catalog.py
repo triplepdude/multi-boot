@@ -99,6 +99,13 @@ BSD_LINE = re.compile(r"^SHA256 \((?P<name>.+?)\) = (?P<hash>[0-9a-fA-F]{64})\s*
 # `hash  name` or `hash *name`, which is how coreutils writes it.
 GNU_LINE = re.compile(r"^(?P<hash>[0-9a-fA-F]{64})\s+\*?(?P<name>.+?)\s*$")
 
+# A line that opens a section of a file holding several algorithms' digests, and names
+# the algorithm: Clonezilla's `### SHA256SUMS:` and `### B3SUMS:`, Parrot's bare
+# `sha256` and `md5`. Matched after `section_algorithm` has taken off the decoration
+# and the `sums` suffix, so a line of prose -- Parrot's file opens with "Parrot OS 7.4",
+# and a signed one with "Hash: SHA512" -- is never taken for a heading.
+SECTION_HEADING = re.compile(r"^(md5|sha1|sha224|sha256|sha384|sha512|sha3-?\d+|b2|b3|blake2[bs]?|blake3)$")
+
 
 # The options every request shares. HTTPS only, following redirects only to HTTPS, and
 # --fail, which turns a 4xx or 5xx into exit 22 instead of an error page that looks like
@@ -506,16 +513,45 @@ def json_digests(body: str) -> dict[str, str]:
     return found
 
 
+def section_algorithm(line: str) -> str | None:
+    """The algorithm a section heading names, or None for any other line."""
+    word = line.strip().lower().strip("#").strip().rstrip(":").strip()
+    for suffix in ("sums", "sum"):
+        if word.endswith(suffix):
+            word = word[: -len(suffix)]
+            break
+    return word if SECTION_HEADING.match(word) else None
+
+
 def digests(body: str) -> dict[str, str]:
     """Filename to lowercase digest, from any checksum-file dialect we read.
 
     A leading `./` is stripped, because `sha256sum ./*` writes one and PureOS ships
     exactly that. Only that prefix: dropping a real directory component would let a
     digest for `old/x.iso` answer for `x.iso`.
+
+    A coreutils line says nothing about its algorithm, and a SHA-256 is not the only
+    digest written as 64 hex characters: BLAKE3, BLAKE2s-256 and SHA3-256 are too. So in
+    a file that is split into sections by algorithm, a coreutils line counts only inside
+    a SHA-256 section; before any heading it counts as it always has, which is every
+    single-algorithm SHA256SUMS. This read every 64-character line wherever it sat, a
+    later one replacing an earlier one, and Clonezilla's CHECKSUMS.TXT ends with a
+    `### B3SUMS:` section: the BLAKE3 digest was reported as the SHA-256 the publisher
+    publishes, the correct entry was failed, and the run's advice -- the publisher
+    disagrees, look before changing anything -- pointed at writing a BLAKE3 digest into
+    the catalog, after which every download of that image would be rejected. A BSD
+    line names its algorithm itself, so a `SHA256 (name) = hash` line counts anywhere.
     """
     found: dict[str, str] = {}
+    section: str | None = None
     for line in body.splitlines():
-        hit = BSD_LINE.match(line) or GNU_LINE.match(line)
+        heading = section_algorithm(line)
+        if heading is not None:
+            section = heading
+            continue
+        hit = BSD_LINE.match(line)
+        if not hit and section in (None, "sha256"):
+            hit = GNU_LINE.match(line)
         if hit:
             name = hit.group("name").strip()
             if name.startswith("./"):
@@ -910,6 +946,39 @@ EXAMPLES: list[tuple[str, dict[str, tuple], dict, str | None, str | None]] = [
         {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}SHA256SUMS": ("body", EXAMPLE_SUMS.replace(b"a", b"b"), {})},
         example_entry(digest_note="only MD5", digest_strength="weaker"),
         f"records {EXAMPLE_SUM}, {EXAMPLE_BASE}SHA256SUMS publishes {'b' * 64}",
+        None,
+    ),
+    (
+        "a file of sections by algorithm whose last section is BLAKE3, 64 characters like SHA-256",
+        {
+            EXAMPLE_IMAGE: image_of(),
+            f"{EXAMPLE_BASE}CHECKSUMS.TXT": (
+                "body",
+                (
+                    f"### MD5SUMS:\n{'c' * 32}  x-1.0.iso\n\n### SHA256SUMS:\n{EXAMPLE_SUM}  x-1.0.iso\n\n"
+                    f"### SHA512SUMS:\n{'d' * 128}  x-1.0.iso\n\n### B3SUMS:\n{'e' * 64}  x-1.0.iso\n"
+                ).encode(),
+                {},
+            ),
+        },
+        example_entry(checksum_url=f"{EXAMPLE_BASE}CHECKSUMS.TXT"),
+        None,
+        None,
+    ),
+    (
+        "a file of sections whose SHA-256 section disagrees: that section is the one reported",
+        {
+            EXAMPLE_IMAGE: image_of(),
+            f"{EXAMPLE_BASE}CHECKSUMS.TXT": (
+                "body",
+                (
+                    f"### SHA256SUMS:\n{'b' * 64}  x-1.0.iso\n\n### B3SUMS:\n{EXAMPLE_SUM}  x-1.0.iso\n"
+                ).encode(),
+                {},
+            ),
+        },
+        example_entry(checksum_url=f"{EXAMPLE_BASE}CHECKSUMS.TXT"),
+        f"records {EXAMPLE_SUM}, {EXAMPLE_BASE}CHECKSUMS.TXT publishes {'b' * 64}",
         None,
     ),
     (
