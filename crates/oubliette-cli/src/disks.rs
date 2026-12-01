@@ -821,6 +821,17 @@ fn collect_backing(sys: &Path, dev: &str, out: &mut Vec<String>, depth: usize) {
     if descend_into_slaves(sys, &kernel_name, out, depth) {
         return;
     }
+    // A loop device names what it is built on in `loop/backing_file` and nowhere else:
+    // its `slaves/` is empty and its backing device gets no `holders/` entry. Every
+    // container this tool opens is one -- dm-crypt on a loop device bounded to the
+    // container's extent of the persistence partition -- so a mount from an unlocked
+    // container traced to `loopN`, a name nothing here ever offers, and stopped. The
+    // stick under it stayed offered, and `provision` would have rewritten its table
+    // and formatted over the open container.
+    if let Some(backing) = loop_backing_device(sys, &kernel_name) {
+        collect_backing(sys, &backing, out, depth + 1);
+        return;
+    }
     if let Some(disk) = parent_disk(sys, &kernel_name) {
         // A partition of a virtual device resolves to that device, not to anything
         // physical: `md0p1` -> `md0`, and `md0` is never offered as a target, so
@@ -884,6 +895,31 @@ fn held_by(sys: &Path, disk: &str) -> Option<String> {
             reasons.push(describe_holder(sys, &e.file_name().to_string_lossy()));
         }
     }
+    // And loop devices, which register no holder on what they are built on: an
+    // unlocked oubliette container is dm-crypt on a loop device over the persistence
+    // partition, open and unmounted, and nothing above saw it. Described by what sits
+    // on the loop device when something does, because that is what its owner opened.
+    for (loop_dev, backing) in loop_devices(sys) {
+        if parent_disk(sys, &backing).as_deref() != Some(disk) {
+            continue;
+        }
+        let above: Vec<String> =
+            std::fs::read_dir(sys.join("block").join(&loop_dev).join("holders"))
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|e| describe_holder(sys, &e.file_name().to_string_lossy()))
+                        .collect()
+                })
+                .unwrap_or_default();
+        if above.is_empty() {
+            reasons.push(format!("{loop_dev} is attached to {backing}"));
+        } else {
+            for what in above {
+                reasons.push(format!("{what}, through {loop_dev} on {backing}"));
+            }
+        }
+    }
     reasons.sort();
     reasons.dedup();
     (!reasons.is_empty()).then(|| format!("in use: {}", reasons.join("; ")))
@@ -900,6 +936,43 @@ fn describe_holder(sys: &Path, kernel: &str) -> String {
         return format!("it is a member of the assembled array {kernel}");
     }
     format!("{kernel} is built on it")
+}
+
+/// The block device a loop device is built on, by its kernel name, if it is built on
+/// one.
+///
+/// Read from `loop/backing_file`, which holds the path given to `losetup`: `/dev/sdb3`,
+/// a `/dev/disk/by-id/...` link, or a regular file. A link is resolved to the node it
+/// names; a regular file is `None`, because the filesystem holding it is mounted, and
+/// the mount table already names that disk. A path under /dev that cannot be resolved
+/// here -- a fixture's -- is taken by its last component, and only a name sysfs knows
+/// as a block device counts either way.
+fn loop_backing_device(sys: &Path, kernel: &str) -> Option<String> {
+    let raw =
+        std::fs::read_to_string(sys.join("block").join(kernel).join("loop/backing_file")).ok()?;
+    let path = PathBuf::from(raw.trim());
+    let resolved = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if !resolved.starts_with("/dev") && !path.starts_with("/dev") {
+        return None;
+    }
+    let name = resolved.file_name()?.to_string_lossy().into_owned();
+    sys.join("class/block").join(&name).exists().then_some(name)
+}
+
+/// Every attached loop device built on a block device, with that device's kernel name.
+fn loop_devices(sys: &Path) -> Vec<(String, String)> {
+    let Ok(entries) = std::fs::read_dir(sys.join("block")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, String)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            loop_backing_device(sys, &name).map(|backing| (name, backing))
+        })
+        .collect();
+    found.sort();
+    found
 }
 
 /// Turn a `/dev/mapper/<name>`-style source into the `dm-N` sysfs knows it by.
@@ -1626,6 +1699,18 @@ mod tests {
             self
         }
 
+        /// A loop device built on `backing`, as the kernel shows one: `loop/backing_file`
+        /// holds the path given to losetup, `slaves/` is empty, and the device it is
+        /// built on gets no `holders/` entry.
+        fn loop_on(&self, kernel: &str, backing: &str) -> &Self {
+            let d = self.root.join("block").join(kernel);
+            std::fs::create_dir_all(d.join("loop")).unwrap();
+            std::fs::create_dir_all(d.join("slaves")).unwrap();
+            std::fs::write(d.join("loop/backing_file"), format!("{backing}\n")).unwrap();
+            let _ = std::os::unix::fs::symlink(&d, self.root.join("class/block").join(kernel));
+            self
+        }
+
         /// A software RAID device, which populates `slaves/` the same way.
         fn md(&self, name: &str, slaves: &[&str]) -> &Self {
             let d = self.root.join("block").join(name);
@@ -2077,6 +2162,91 @@ mod tests {
         assert_eq!(
             disks[0].blocked.as_deref(),
             Some("in use: the volume vault is open on it")
+        );
+    }
+
+    #[test]
+    fn an_unlocked_oubliette_container_blocks_its_own_stick_mounted_or_not() {
+        /* Every container this tool opens -- `oubliette unlock`, and the initramfs helper
+         * at boot -- is dm-crypt on a loop device bounded to the container's extent of
+         * the persistence partition. A loop device's `slaves/` is empty and its backing
+         * partition gets no `holders/` entry; only `loop/backing_file` links them,
+         * measured with losetup --offset over a partition. So a mount from the open
+         * container traced to `loop5`, which nothing offers, and stopped there; and with
+         * nothing mounted, the holder check found nothing at all. Either way the stick
+         * under an open container was offered, and `provision --yes` went ahead.
+         *
+         * Mutation: without the loop scan in held_by, the unmounted case comes back
+         * usable. Without the backing-file step in collect_backing, the scan still
+         * blocks the mounted case, but it loses the mount: the stick reads as holding
+         * an open volume, and the person is told about the container rather than the
+         * mount point they have to leave first. */
+        let build = |tag: &str| {
+            let f = Fixture::new(tag);
+            f.disk("sdb", 1 << 21, true, "Stick")
+                .partition("sdb", "sdb1")
+                .partition("sdb", "sdb3")
+                .loop_on("loop5", "/dev/sdb3")
+                .dm("dm-0", "oubliette", &["loop5"])
+                .holder("loop5", "dm-0")
+                .devno("dm-0", "253:0")
+                .disk("sdc", 1 << 21, true, "Other stick");
+            f
+        };
+
+        let f = build("held-loop-mounted");
+        let table = "36 1 253:0 / /mnt/secret rw,relatime - ext4 /dev/mapper/oubliette rw\n";
+        let disks = enumerate(&f.root, InUse::mounted(table));
+        let sdb = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert_eq!(
+            sdb.blocked.as_deref(),
+            Some("in use: something is mounted from it at /mnt/secret"),
+            "a stick whose unlocked container is mounted was offered"
+        );
+        let sdc = disks.iter().find(|d| d.name == "sdc").unwrap();
+        assert!(
+            sdc.usable(),
+            "the other stick was blocked too: {:?}",
+            sdc.blocked
+        );
+
+        let f = build("held-loop-open");
+        let disks = enumerate(&f.root, InUse::default());
+        let sdb = disks.iter().find(|d| d.name == "sdb").unwrap();
+        assert_eq!(
+            sdb.blocked.as_deref(),
+            Some("in use: the volume oubliette is open on it, through loop5 on sdb3"),
+            "a stick whose container is unlocked and unmounted was offered"
+        );
+        assert!(
+            disks.iter().find(|d| d.name == "sdc").unwrap().usable(),
+            "an unrelated stick was blocked by someone else's loop device"
+        );
+    }
+
+    #[test]
+    fn a_loop_device_over_an_image_file_blocks_no_disk() {
+        // losetup of a regular file is the other common shape, and the file's own
+        // filesystem is mounted -- the mount table already names that disk. The loop
+        // device must not be taken for a holder of anything else, and a bare loop
+        // device with nothing above it names itself.
+        let f = Fixture::new("held-loop-file");
+        f.disk("sdb", 1 << 21, true, "Stick")
+            .partition("sdb", "sdb1")
+            .loop_on("loop0", "/home/someone/disk.img")
+            .disk("sdc", 1 << 21, true, "Other stick")
+            .partition("sdc", "sdc2")
+            .loop_on("loop1", "/dev/sdc2");
+        let disks = enumerate(&f.root, InUse::default());
+        assert!(disks.iter().find(|d| d.name == "sdb").unwrap().usable());
+        assert_eq!(
+            disks
+                .iter()
+                .find(|d| d.name == "sdc")
+                .unwrap()
+                .blocked
+                .as_deref(),
+            Some("in use: loop1 is attached to sdc2")
         );
     }
 
