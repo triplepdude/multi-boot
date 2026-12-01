@@ -419,6 +419,17 @@ pub fn copy_images(
     Ok(copied)
 }
 
+/// Whether two paths name one file: the same inode on the same filesystem, however it
+/// was reached -- the same path, a hard link, or a second mount of one filesystem,
+/// which shares the first one's device number.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 /// [`copy_images`] without the mount and the flush, so the naming can be tested on a
 /// directory. Creates `dir` if it is not there.
 pub fn copy_images_into(
@@ -482,8 +493,22 @@ pub fn copy_images_into(
                 }
             }
         };
-        progress(&format!("copying {name} ({} bytes)", meta.len()));
         let dest = dir.join(&name);
+        // An image that is already the file it would be copied to. `std::fs::copy`
+        // opens the destination with O_TRUNC before it reads a byte of the source, so
+        // copying a file onto itself empties it and then copies the nothing that is
+        // left -- and returns success. The way to get here is ordinary: a desktop
+        // automounts OUBL-DATA, and the images given are the ones in its `isos/`,
+        // which is the same filesystem this command has just mounted a second time.
+        // Each one was truncated to zero bytes and reported copied at its old size.
+        if same_file(source, &dest) {
+            progress(&format!(
+                "{name} is already on the stick: {} is that file, so it is left as it is",
+                source.display()
+            ));
+            continue;
+        }
+        progress(&format!("copying {name} ({} bytes)", meta.len()));
         std::fs::copy(source, &dest).map_err(|source_err| PayloadError::Io {
             what: format!("copying {own} to {}", dest.display()),
             source: source_err,
@@ -783,6 +808,59 @@ mod tests {
             copy_images_into(&plain, &[src.join("beta.iso")], None, &mut |_| {}).expect("copy");
         assert!(plain.join("beta.iso").is_file());
         assert_eq!(copied[0].0, "beta.iso");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_image_that_is_already_the_file_on_the_stick_is_left_whole() {
+        /* `std::fs::copy` truncates its destination before it reads the source, so an
+         * image copied onto itself came out empty and was reported copied at its old
+         * size. That happens to anyone whose desktop has automounted OUBL-DATA and who
+         * hands this its `isos/`: the command mounts the same filesystem again, and
+         * every source is its own destination. Reached here by the same path and by a
+         * hard link from another directory, which is what a second mount of one
+         * filesystem looks like to `stat`: one device number, one inode.
+         *
+         * Mutation: without the `same_file` check, both files are empty afterwards. */
+        let root =
+            std::env::temp_dir().join(format!("oubliette-copy-onto-itself-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("isos");
+        let elsewhere = root.join("automounted");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(dir.join("delta.iso"), b"delta bytes").unwrap();
+        std::fs::write(dir.join("echo.iso"), b"echo bytes").unwrap();
+        std::fs::hard_link(dir.join("echo.iso"), elsewhere.join("echo.iso")).unwrap();
+
+        let mut said = Vec::new();
+        let copied = copy_images_into(
+            &dir,
+            &[dir.join("delta.iso"), elsewhere.join("echo.iso")],
+            None,
+            &mut |s| said.push(s.to_string()),
+        )
+        .expect("copy");
+
+        assert_eq!(
+            std::fs::read(dir.join("delta.iso")).unwrap(),
+            b"delta bytes",
+            "an image given by its own path on the stick was emptied: {said:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("echo.iso")).unwrap(),
+            b"echo bytes",
+            "an image reached through another path to the same file was emptied: {said:?}"
+        );
+        assert!(
+            copied.is_empty(),
+            "nothing was copied, and nothing should be reported copied: {copied:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|l| l.starts_with("echo.iso is already on the stick")),
+            "the reader was not told why nothing was copied: {said:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
