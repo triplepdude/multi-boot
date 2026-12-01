@@ -46,13 +46,14 @@ pub enum PayloadError {
     Sys(#[from] oubliette_sys::SysError),
     /// The disk could not be claimed, which includes another run of this tool holding
     /// it, and a device that is not there. Its message says what holds it and what to
-    /// do; the line after it names the `--manifest` escape, as every variant here does.
-    /// It was `transparent` once, and `status` on a missing device stopped offering the
-    /// route that needs no device at all.
-    #[error(
-        "{0}\n  \
-         To read a stick's manifest without mounting it, pass --manifest <path>."
-    )]
+    /// do.
+    ///
+    /// No variant here names `status --manifest`, the route that needs no mount: three
+    /// commands mount the payload, and `unlock` and `copy-images` have no such flag, so
+    /// a line offering it told two readers out of three to pass an argument their
+    /// command rejects. `status` adds it to whatever it gets from here; see
+    /// `CliError::StatusPayload` in main.rs.
+    #[error(transparent)]
     Device(#[from] crate::device::DeviceError),
     /// Reading or writing failed.
     #[error("{what}: {source}")]
@@ -63,19 +64,12 @@ pub enum PayloadError {
         source: std::io::Error,
     },
     /// No exFAT partition was found on the device.
-    #[error(
-        "no exFAT partition found on {device}. Is this an oubliette stick? \
-         `oubliette status --device {device} --manifest <path>` works without mounting."
-    )]
+    #[error("no exFAT partition found on {device}. Is this an oubliette stick?")]
     NoPayload {
         /// The device inspected.
         device: String,
     },
     /// The kernel cannot mount exFAT.
-    ///
-    /// Every variant here names the `--manifest` escape, because each of them is a
-    /// precondition of mounting rather than a problem with the stick, and the reader
-    /// can get the same information without mounting at all.
     #[error(
         "nothing on this machine can mount exFAT, so the payload partition cannot be \
          read.\n  \
@@ -83,15 +77,11 @@ pub enum PayloadError {
          Debian and Ubuntu enable; `modprobe exfat` is tried automatically.\n  \
          Failing that, install `exfat-fuse`, which mounts it from user space and works \
          on a kernel built without the driver.\n  \
-         The graphical installer runs from an image whose kernel has it.\n  \
-         To read a stick's manifest without mounting it, pass --manifest <path>."
+         The graphical installer runs from an image whose kernel has it."
     )]
     NoExfatSupport,
     /// Only root can mount.
-    #[error(
-        "mounting the payload partition needs root; re-run with sudo.\n  \
-         To read a stick's manifest without mounting it, pass --manifest <path>."
-    )]
+    #[error("mounting the payload partition needs root; re-run with sudo.")]
     NeedsRoot,
     /// A source image could not be hashed to find which recipe entry it is.
     #[error("hashing {path} to find its entry in the recipe: {source}")]
@@ -529,15 +519,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_no_payload_message_tells_the_reader_what_still_works() {
-        // Someone pointing this at the wrong disk should be told how to get the same
-        // information without a mount, not just that it failed.
+    fn the_no_payload_message_names_the_disk() {
         let e = PayloadError::NoPayload {
             device: "/dev/sdx".into(),
         };
         let text = e.to_string();
         assert!(text.contains("/dev/sdx"), "{text}");
-        assert!(text.contains("--manifest"), "{text}");
     }
 
     #[test]
@@ -574,18 +561,27 @@ mod tests {
     }
 
     #[test]
-    fn every_failure_offers_the_route_that_needs_no_mount() {
-        // All three are preconditions of mounting, not faults in the stick, so each
-        // one should point at --manifest rather than leaving the reader stuck.
+    fn no_failure_here_offers_a_flag_two_of_its_three_callers_lack() {
+        /* Three commands mount the payload -- `status`, `unlock` and `copy-images` --
+         * and only `status` takes --manifest. Every one of these used to end by offering
+         * it, so `unlock` and `copy-images` told their readers to pass an argument they
+         * then rejected. `status` adds the line itself, and main.rs tests that it does;
+         * this pins that nothing here says it on everyone's behalf.
+         *
+         * Mutation: putting the line back on any one of them fails this. */
         for e in [
             PayloadError::NeedsRoot,
             PayloadError::NoExfatSupport,
             PayloadError::NoPayload {
                 device: "/dev/sdx".into(),
             },
+            PayloadError::Device(crate::device::DeviceError::Open {
+                path: "/dev/sdx".into(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound),
+            }),
         ] {
             let text = e.to_string();
-            assert!(text.contains("--manifest"), "{text}");
+            assert!(!text.contains("--manifest"), "{text}");
         }
     }
 

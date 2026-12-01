@@ -290,6 +290,17 @@ enum CliError {
     Catalog(#[from] catalog::CatalogError),
     #[error(transparent)]
     Payload(#[from] payload::PayloadError),
+    /// `status` could not mount the payload to read the manifest off it.
+    ///
+    /// Its own variant because the way round it belongs to `status` alone: it takes
+    /// --manifest, and the other two commands that mount the payload do not. The line
+    /// used to be in every payload error, where `unlock` and `copy-images` printed it
+    /// too, offering their readers an argument both reject.
+    #[error(
+        "{0}\n  \
+         To read the manifest without mounting the stick, pass --manifest <path>."
+    )]
+    StatusPayload(payload::PayloadError),
     #[error("could not write {path}: {source}")]
     Write {
         path: String,
@@ -1702,7 +1713,10 @@ fn verify_images(
 }
 
 fn cmd_status(device: PathBuf, manifest: Option<PathBuf>) -> Result<(), CliError> {
-    let m = load_stick_manifest(&device, manifest)?;
+    let m = load_stick_manifest(&device, manifest).map_err(|e| match e {
+        CliError::Payload(e) => CliError::StatusPayload(e),
+        other => other,
+    })?;
     println!("stick:       {}", m.name);
     println!("format:      {}", m.format_version);
     println!("device:      {}", human(m.layout.device_bytes));
@@ -2620,7 +2634,8 @@ alignment = {align}
         // `status` now reads the manifest off the stick, which needs root, a kernel
         // with exFAT, and an actual oubliette payload. On a machine or a device where
         // any of those is missing, the message has to offer the route that needs
-        // none of them -- which is why every payload::PayloadError names --manifest.
+        // none of them -- which is why `cmd_status` adds --manifest to every payload
+        // error it gets.
         //
         // Deliberately not asserting *which* precondition failed: that depends on the
         // machine running the test, and a test that only passes as non-root (or only
@@ -2632,5 +2647,39 @@ alignment = {align}
             msg.contains("--manifest"),
             "the error must offer the no-mount route: {msg}"
         );
+    }
+
+    #[test]
+    fn only_status_offers_the_manifest_flag_when_the_payload_cannot_be_mounted() {
+        /* `unlock` and `copy-images` mount the payload through the same code, and take
+         * no --manifest. They printed the line all the same, because it lived in the
+         * payload errors themselves, and a reader who followed it got clap's
+         * "unexpected argument '--manifest'". The same missing device as the test
+         * above, so the three commands are compared on one failure, whichever
+         * precondition it turns out to be on the machine running this.
+         *
+         * Mutation: dropping the `map_err` in `cmd_status` fails the test above;
+         * giving `CliError::Payload` the line instead fails this one. */
+        let unlock = cmd_unlock(
+            PathBuf::from("/dev/sdx"),
+            "oubliette".into(),
+            false,
+            None,
+            false,
+        )
+        .expect_err("/dev/sdx does not exist, so this cannot succeed");
+        let copy = cmd_copy_images(
+            Path::new("/dev/sdx"),
+            &[PathBuf::from("/nonexistent/x.iso")],
+            None,
+        )
+        .expect_err("/dev/sdx does not exist, so this cannot succeed");
+        for (command, err) in [("unlock", unlock), ("copy-images", copy)] {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("--manifest"),
+                "{command} offered a flag it does not take: {msg}"
+            );
+        }
     }
 }
