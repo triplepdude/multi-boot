@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use oubliette_cli::{device, disks, provision, scratch, unlock};
+use oubliette_cli::{device, disks, payload, provision, scratch, unlock};
 use oubliette_manifest::{ContainerSpec, Recipe, RoleSpec};
 use oubliette_sys::{Live, Sys};
 use oubliette_vault::Role;
@@ -708,6 +708,44 @@ fn provisions_a_stick_and_unlocks_every_role() {
     // And the claim goes with the result, so the device is usable again.
     drop(provisioned);
     device::claim(loop_dev.path()).expect("the device is claimable once the result is dropped");
+
+    // Reading the payload leaves the table alone. `status` and `unlock` read the
+    // stick's manifest through the payload mount, which claims the disk; `unlock` then
+    // opens the persistence partition at once to read the vault. The mount's claim was
+    // the read-write one for a while, and its release is the close-after-write udevd
+    // answers by re-reading the table -- deleting and re-creating the very partition
+    // `unlock` was about to open. So: a payload mount and its release, a pause far
+    // longer than udevd takes to react, and the first partition must be the same
+    // device it was. The read-write claim just taken and dropped above starts a
+    // re-read of its own, so that one is let finish before the baseline is read.
+    //
+    // Mutation: `PayloadMount::open` taking `device::claim` again re-creates the
+    // partitions here, where udevd runs (the device-mapper machine), and fails this.
+    // Where nothing can mount exFAT the check is skipped, unless
+    // OUBLIETTE_REQUIRE_EXFAT=1 says it must not be.
+    if payload::exfat_mount_method().is_none() {
+        if std::env::var("OUBLIETTE_REQUIRE_EXFAT").as_deref() == Ok("1") {
+            panic!("OUBLIETTE_REQUIRE_EXFAT=1 but nothing here can mount exFAT");
+        }
+        eprintln!("skipping the payload-mount check: nothing here can mount exFAT");
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    settle();
+    let first_partition = provision::partition_path(loop_dev.path(), 1);
+    let before = inode_of(&first_partition);
+    let mount_scratch = scratch::Scratch::namespaced("e2e-roles-payload").expect("scratch");
+    let mount = payload::PayloadMount::open(loop_dev.path(), mount_scratch.dir())
+        .expect("mount the payload the way status and unlock do");
+    mount.release().expect("unmount the payload");
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    settle();
+    assert_eq!(
+        inode_of(&first_partition),
+        before,
+        "reading the payload made udev re-read the partition table: the payload mount's \
+         claim was released as a close-after-write"
+    );
 }
 
 /// The boot chain really lands on the ESP: a GRUB binary built from source at the
