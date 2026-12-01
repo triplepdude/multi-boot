@@ -450,6 +450,35 @@ fn same_disk(was: &crate::disks::Disk, now: &crate::disks::Disk) -> Result<(), S
     ))
 }
 
+/// Whether the disk now at the chosen path is the size the page showed for it.
+///
+/// What a person confirms is what the page was showing: a path, and beside it the size
+/// and model from the last disk list it read. The page reads that list only while the
+/// disk step is on screen, and the passphrases and the review come after it, so the
+/// size it sends with the install can be minutes old -- and in those minutes the disk
+/// it describes can have been unplugged and its kernel name handed to whatever was
+/// plugged in next. `start` used to replace the page's figure with the size of the
+/// disk now at the path, which planned the install against the newcomer, and then
+/// handed the newcomer to `run` as the confirmed disk, so the identity check before
+/// the wipe compared it with itself. A different size is a different disk.
+///
+/// Zero means no size was sent -- the field exists for planning without a disk, and
+/// the image's self-test posts its install without one -- so there is nothing to
+/// compare, and the disk's own size is used as before.
+fn as_shown(shown_bytes: u64, now: &crate::disks::Disk) -> Result<(), String> {
+    if shown_bytes == 0 || shown_bytes == now.bytes {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is not the disk that was chosen any more: the page showed {} there, and it \
+         is now {} of {}. Nothing was written. Start again.",
+        now.path,
+        human(shown_bytes),
+        human(now.bytes),
+        now.model,
+    ))
+}
+
 /// Start an install, if one is not already running.
 pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
     // Every passphrase has to be one the boot prompt can deliver, and the rule for that
@@ -487,13 +516,15 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
     // minutes of choosing passphrases may have passed and the user may have unplugged
     // something. Checked again in `run`, immediately before the wipe.
     let target = check_target(&req.plan.device, None, req.overwrite_installer)?;
+    as_shown(req.plan.device_bytes, &target)?;
 
     // The size the partition table is laid out against comes from the real disk, not
     // from the request. `PlanRequest::device_bytes` is used as-is when it is non-zero,
     // which for a preview is harmless, but for an install it means the layout is
     // computed against whatever the client claimed the disk was -- a page holding a
     // stale figure, or a crafted body. The answer is on hand: the disk this install
-    // was just allowed to write.
+    // was just allowed to write, and `as_shown` above has made sure it is the one the
+    // page showed.
     req.plan.device_bytes = target.bytes;
 
     // Plan again, for the same reason, and because the containers it produces are what
@@ -1607,6 +1638,39 @@ mod tests {
         assert_eq!(literal, "a literal");
         assert_eq!(formatted, "a format");
         assert_eq!(other, "an unknown failure");
+    }
+
+    #[test]
+    fn an_install_is_refused_for_a_disk_of_another_size_than_the_page_showed() {
+        /* The page reads the disk list only on its first step and sends the size it
+         * showed with the install. A stick unplugged during the passphrases frees its
+         * name for the next one plugged in, and `start` used to overwrite the page's
+         * figure with the newcomer's size and plan against it -- and the identity
+         * check before the wipe then compared the newcomer with itself.
+         *
+         * Mutation: `as_shown` returning Ok(()) for every size fails the first
+         * assertion; requiring a size fails the one for a request that sent none. */
+        let now = disk("/dev/sdb", 64 * 1024 * 1024 * 1024, "OTHER Backup Drive");
+        let Err(why) = as_shown(32 * 1024 * 1024 * 1024, &now) else {
+            panic!("a 64 GiB disk passed for the 32 GiB stick the page showed");
+        };
+        assert_eq!(
+            why,
+            "/dev/sdb is not the disk that was chosen any more: the page showed 32.0 GiB \
+             there, and it is now 64.0 GiB of OTHER Backup Drive. Nothing was written. \
+             Start again."
+        );
+        assert_eq!(
+            as_shown(now.bytes, &now),
+            Ok(()),
+            "the disk the page showed"
+        );
+        assert_eq!(
+            as_shown(0, &now),
+            Ok(()),
+            "a request that sent no size -- the image's self-test sends none -- has \
+             nothing to compare"
+        );
     }
 
     #[test]

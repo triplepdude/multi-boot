@@ -168,10 +168,18 @@ async function loadDisks() {
 
   state.disks = disks;
   state.disksRead = true;
-  // A disk that went away cannot stay selected. Only ever decided from a list that
-  // was actually read.
-  if (state.disk && !state.disks.some((d) => d.path === state.disk.path)) {
-    state.disk = null;
+  /* A disk that went away cannot stay selected, and nor can one whose name now belongs
+   * to another disk: pull a stick and plug in another, and the newcomer can be given
+   * the name the first one gave up. The row showed the newcomer, marked as chosen,
+   * while the selection -- and the review, and the size sent with the install --
+   * still described the stick that left. Nor a disk that has since been blocked,
+   * which could not have been picked had it been blocked when it was clicked. Only
+   * ever decided from a list that was actually read. */
+  if (state.disk) {
+    const now = state.disks.find((d) => d.path === state.disk.path);
+    if (!now || now.bytes !== state.disk.bytes || now.model !== state.disk.model || now.blocked) {
+      state.disk = null;
+    }
   }
   /* Said out loud on success too, so the button is visibly doing something. With
    * nothing to show, a refresh that worked and found no change was indistinguishable

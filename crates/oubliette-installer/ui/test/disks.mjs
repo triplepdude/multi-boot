@@ -90,6 +90,40 @@ test("refreshing drops a stick that was pulled out", async () => {
     assert.equal(page.canContinue(), false, "the disk that went away stayed selected");
 });
 
+test("refreshing drops a stick whose name now belongs to another disk", async () => {
+    /* Pull a stick and plug in another, and the newcomer can be handed the kernel name
+     * the first one gave up. The selection is held by path, so it used to survive the
+     * swap: the row showed the newcomer, marked chosen, while the review and the size
+     * sent with the install still described the stick that left. Each way a disk at
+     * the same path can stop being the one that was picked is tried on its own. */
+    const swaps = [
+        ["another size", { bytes: 2 * 1024 ** 4 }],
+        ["another model", { model: "Kingston DT" }],
+        ["blocked since", { blocked: "in use: something is mounted from it at /media/x" }],
+    ];
+    for (const [what, change] of swaps) {
+        const attached = [STICK, INTERNAL];
+        const page = await open(server(attached));
+        page.rows()[0].node.fire("click");
+        assert.equal(page.canContinue(), true, `${what}: the stick could not be picked`);
+
+        attached[0] = disk({ ...STICK, ...change });
+        await page.click("#refresh-disks");
+        assert.equal(page.canContinue(), false, `${what}: the selection outlived the swap`);
+        assert.equal(
+            page.rows().some((r) => r.chosen),
+            false,
+            `${what}: the newcomer's row is shown as chosen`,
+        );
+    }
+
+    // And a refresh that finds the same disk keeps it.
+    const page = await open(server([STICK, INTERNAL]));
+    page.rows()[0].node.fire("click");
+    await page.click("#refresh-disks");
+    assert.equal(page.canContinue(), true, "an unchanged disk was dropped by a refresh");
+});
+
 test("a refresh that worked says so, so the button is visibly doing something", async () => {
     // With nothing to show, a refresh that succeeded and found no change looked
     // exactly like a button that was never wired up -- which is how this was
