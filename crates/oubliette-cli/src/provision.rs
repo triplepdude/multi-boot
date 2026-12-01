@@ -289,6 +289,21 @@ pub struct Options<'a> {
     /// to arrive at by accident. [`crate::disks::medium_released`] decides whether it is
     /// even allowed to be considered; this decides whether the caller meant to.
     pub overwrite_installer: bool,
+    /// Called once, immediately before the first write to the device.
+    ///
+    /// Everything [`run`] does before it is pre-flight -- the disk-in-use and
+    /// partition refusals, the device claim, the size, device-mapper, the tools, the
+    /// boot menu, the unlock helper, GRUB's modules -- and an error from any of that
+    /// leaves the device exactly as it was. An error after it may leave the device
+    /// partly written. A caller that has to tell the two apart cannot do it from the
+    /// error: an I/O failure can come from either side.
+    ///
+    /// The installer is that caller. It used to mark its job as having written just
+    /// before calling `run`, so every refusal from this pre-flight -- each of which
+    /// ends "Nothing was written." -- reached the page as a partly provisioned disk,
+    /// and the one-install latch stayed set with nothing written, which on the kiosk
+    /// image costs a reboot.
+    pub on_first_write: Option<&'a mut dyn FnMut()>,
 }
 
 /// Marks a progress line as machine-readable. See [`parse_progress`].
@@ -829,6 +844,11 @@ pub fn run<R: Runner>(
     // that is not attached.
     let sector_size = crate::device::logical_sector_size(&opts.device);
 
+    // The point of no return: nothing above this line has written to the device, and
+    // the line after it erases its partition table. See `Options::on_first_write`.
+    if let Some(first_write) = opts.on_first_write.take() {
+        first_write();
+    }
     (opts.progress)("writing a fresh GPT");
     sys.wipe_partition_table(&opts.device)?;
     for part in &layout.partitions {
@@ -1762,6 +1782,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: fill,
+            on_first_write: None,
             unlock_helper: Some(helper.path().to_path_buf()),
         };
         let mut sys = Sys::new(DryRun::default());
@@ -2468,6 +2489,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: false,
+            on_first_write: None,
             unlock_helper: Some(helper.path().to_path_buf()),
         };
         let mut sys = Sys::new(DryRun::default());
@@ -2476,6 +2498,104 @@ mod tests {
         drop(helper);
         std::fs::remove_dir_all(scratch.dir()).ok();
         (lines, err)
+    }
+
+    #[test]
+    fn the_first_write_is_announced_before_it_happens_and_a_refused_run_announces_none() {
+        /* The installer counts its job as having written from `on_first_write`, and
+         * that decides whether a failure reaches the page as "Nothing was written",
+         * with the latch given back so the person can start again, or as a partly
+         * provisioned disk with no way back. So it has to come before every command
+         * that touches the device, and not at all from a run its pre-flight refused.
+         *
+         * A runner that writes into the same log as the callback, so the order between
+         * them can be read: the dry runner keeps a list of its own, which cannot say
+         * what happened before what.
+         *
+         * Mutation: announcing after the partition-table wipe fails the first
+         * assertion; announcing at the top of `run`, ahead of the pre-flight, fails
+         * the last. */
+        type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+        struct Logged(Log);
+        impl Runner for Logged {
+            fn run(
+                &mut self,
+                inv: oubliette_sys::Invocation,
+            ) -> Result<oubliette_sys::Output, oubliette_sys::SysError> {
+                self.0.borrow_mut().push(inv.redacted());
+                Ok(oubliette_sys::Output {
+                    code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            fn is_live(&self) -> bool {
+                false
+            }
+        }
+        let attempt = |secrets: Vec<ContainerSecret>| {
+            let log: Log = Log::default();
+            let scratch =
+                crate::scratch::Scratch::unique_for_test("provision-first-write").expect("scratch");
+            let helper = scratch
+                .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+                .expect("fake helper");
+            let mut noise = |_: &str| {};
+            let marks = std::rc::Rc::clone(&log);
+            let mut first_write = move || marks.borrow_mut().push("<first write>".into());
+            let mut opts = Options {
+                overwrite_installer: false,
+                device: PathBuf::from("/dev/sdx"),
+                secrets,
+                keyslot_cost: KeyslotCost {
+                    memory_kib: 32768,
+                    iterations: 4,
+                    parallel: 1,
+                },
+                scratch: &scratch,
+                progress: &mut noise,
+                fill_persistence: false,
+                unlock_helper: Some(helper.path().to_path_buf()),
+                on_first_write: Some(&mut first_write),
+            };
+            let mut sys = Sys::new(Logged(std::rc::Rc::clone(&log)));
+            let outcome = run(&mut sys, &recipe(), &mut opts).map(|_| ());
+            drop(helper);
+            std::fs::remove_dir_all(scratch.dir()).ok();
+            let lines = log.borrow().clone();
+            (outcome, lines)
+        };
+
+        let (outcome, lines) = attempt(secrets());
+        assert!(outcome.is_ok(), "the dry run failed: {outcome:?}");
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("<first write>"),
+            "a command was run before the first write was announced: {lines:?}"
+        );
+        assert!(
+            lines
+                .get(1)
+                .is_some_and(|l| l.starts_with("sgdisk --zap-all")),
+            "the first command after the announcement should be the wipe: {lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| *l == "<first write>").count(),
+            1,
+            "announced more than once: {lines:?}"
+        );
+
+        // A run the pre-flight refuses -- here for a container with no passphrase --
+        // runs nothing and announces nothing.
+        let (outcome, lines) = attempt(Vec::new());
+        assert!(
+            matches!(outcome, Err(ProvisionError::MissingPassphrase(_))),
+            "{outcome:?}"
+        );
+        assert!(
+            lines.is_empty(),
+            "a refused run announced or ran something: {lines:?}"
+        );
     }
 
     #[test]
@@ -2554,6 +2674,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: false,
+            on_first_write: None,
             // Explicitly a path that is not there, rather than None: None would fall
             // back to searching the usual places, and on a machine that happens to have
             // the helper installed this test would quietly stop testing anything.
@@ -2594,6 +2715,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: false,
+            on_first_write: None,
             unlock_helper: Some(bogus.path().to_path_buf()),
         };
         let mut sys = Sys::new(DryRun::default());
@@ -2758,6 +2880,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: false,
+            on_first_write: None,
             unlock_helper: Some(helper.path().to_path_buf()),
         };
         let mut sys = Sys::new(DryRun::default());
@@ -2829,6 +2952,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: false,
+            on_first_write: None,
             unlock_helper: Some(helper.path().to_path_buf()),
         };
         let mut sys = Sys::new(DryRun::default());
@@ -2917,6 +3041,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: false,
+            on_first_write: None,
             unlock_helper: Some(helper.path().to_path_buf()),
         };
         let mut sys = Sys::new(DryRun::default());
@@ -3148,6 +3273,7 @@ mod tests {
                 scratch: &scratch,
                 progress: &mut capture,
                 fill_persistence: false,
+                on_first_write: None,
                 unlock_helper: Some(helper.path().to_path_buf()),
             };
             let mut sys = Sys::new(DryRun::default());
@@ -3179,6 +3305,7 @@ mod tests {
             scratch: &scratch,
             progress: &mut noise,
             fill_persistence: true,
+            on_first_write: None,
             unlock_helper: None,
         };
         let mut sys = Sys::new(DryRun::default());

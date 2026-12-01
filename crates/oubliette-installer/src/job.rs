@@ -813,14 +813,20 @@ fn run(
         ));
     }
 
-    // The last moment at which nothing has been written. Everything above this line
-    // can be thrown away; nothing below it can.
+    // The disk checked one last time, just before `provision::run`, which has a
+    // pre-flight of its own -- the disk in use, the device claim, the size, the tools,
+    // GRUB's modules -- and says when it is about to write through `on_first_write`.
+    // That is where this job starts counting as having written. It was marked here,
+    // before the call, and every refusal from that pre-flight then reached the page as
+    // a partly provisioned disk, against the "Nothing was written." in its own text,
+    // with the latch left set and nothing written.
     check_target(&req.plan.device, Some(confirmed), req.overwrite_installer)?;
-    job.wrote_to_disk();
 
     let provisioned = {
-        let job = Arc::clone(job);
-        let mut say = move |s: &str| job.say(s);
+        let progress = Arc::clone(job);
+        let mut say = move |s: &str| progress.say(s);
+        let writing = Arc::clone(job);
+        let mut first_write = move || writing.wrote_to_disk();
         let mut opts = oubliette_cli::provision::Options {
             overwrite_installer: req.overwrite_installer,
             device: device.clone(),
@@ -830,6 +836,7 @@ fn run(
             progress: &mut say,
             fill_persistence: true,
             unlock_helper: Some(unlock_helper),
+            on_first_write: Some(&mut first_write),
         };
         oubliette_cli::provision::run(&mut sys, &recipe, &mut opts)
             .map_err(|e| format!("provisioning failed: {e}"))?
@@ -1208,26 +1215,33 @@ mod tests {
             "a panic inside the install thread no longer gives the latch back"
         );
 
-        /* And the flag both arms read is set where the comment says the boundary is.
-         * Nothing else can check that: a test that reached the real `run` would need a
-         * disk to write. */
+        /* And the flag both arms read is set where the disk is first written: inside
+         * `provision::run`, through `on_first_write`, immediately before it erases the
+         * partition table. This test used to pin it just before the call, which is
+         * where it was -- and that made every refusal from provisioning's own
+         * pre-flight a "partly provisioned" disk with the latch left set. Nothing else
+         * can check where it is set, since a test that reached the real `run` would
+         * need a disk to write; what `on_first_write` itself promises, before every
+         * command that touches the device and never from a refused run, is tested in
+         * provision.rs. */
         let body = code
             .split_once("fn run(")
             .map(|(_, rest)| rest)
             .expect("run is in this file");
-        let boundary = body
-            .find("The last moment at which nothing has been written")
-            .expect("run still marks the point of no return");
-        let marked = body
-            .find("wrote_to_disk()")
-            .expect("run must record crossing the boundary, or nothing knows it did");
-        let provisioning = body
-            .find("let provisioned")
-            .expect("run still provisions something");
+        let marks: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("wrote_to_disk()") && !l.starts_with("//"))
+            .collect();
+        assert_eq!(
+            marks,
+            ["let mut first_write = move || writing.wrote_to_disk();"],
+            "the job must count as having written from provisioning's first write, and \
+             from nowhere else"
+        );
         assert!(
-            boundary < marked && marked < provisioning,
-            "wrote_to_disk() must sit between the boundary comment and the first write: \
-             {boundary} / {marked} / {provisioning}"
+            body.contains("on_first_write: Some(&mut first_write)"),
+            "the closure that marks the job is not the one provisioning is given"
         );
     }
 

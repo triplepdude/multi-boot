@@ -1391,6 +1391,7 @@ fn cmd_provision(
         scratch: &scratch,
         progress: &mut say,
         fill_persistence: fill,
+        on_first_write: None,
         unlock_helper,
     };
 

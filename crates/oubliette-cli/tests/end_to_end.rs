@@ -361,6 +361,7 @@ fn provision_stick(loop_dev: &LoopDevice, r: &Recipe, tag: &str) -> provision::P
             scratch: &scratch,
             progress: &mut say,
             fill_persistence: true,
+            on_first_write: None,
             unlock_helper: Some(helper.path().to_path_buf()),
         };
         let mut sys = Sys::new(Live);
@@ -445,6 +446,7 @@ fn a_run_refuses_a_device_another_run_already_holds() {
         scratch: &scratch,
         progress: &mut say,
         fill_persistence: false,
+        on_first_write: None,
         unlock_helper: Some(helper.path().to_path_buf()),
     };
     let mut sys = Sys::new(Live);
