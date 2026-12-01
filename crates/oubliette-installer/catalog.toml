@@ -408,123 +408,123 @@ tags = ["forensics", "security", "desktop"]
 checksum_url = "https://www.caine-live.net/page5/caine14.0.iso.sha256.txt"
 
 [[os]]
-id = "debian-13.7-gnome"
-name = "Debian 13.7 GNOME"
+id = "debian-13.8-gnome"
+name = "Debian 13.8 GNOME"
 description = "The stable release, with a full desktop."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-gnome.iso"
-bytes = 3804708864
-sha256 = "e94859a83b305cae5125dc9c6080ced040c59d099ea7381e7f300fd1dba87a17"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-gnome.iso"
+bytes = 3821469696
+sha256 = "2135003cc5d324312720ab26161c1546b5e0a1a382d5e1a18bf0092bdeb7ff9c"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["desktop"]
 
 [[os]]
-id = "debian-13.7-kde"
-name = "Debian 13.7 KDE"
+id = "debian-13.8-kde"
+name = "Debian 13.8 KDE"
 description = "Stable Debian with KDE Plasma."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-kde.iso"
-bytes = 4186112000
-sha256 = "37dedc921f50325665c75829597126b3eeb70ff5cd8c511a7230ace09ae939be"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-kde.iso"
+bytes = 4206968832
+sha256 = "6ef2eef1c21766fb9be53c668e4420719e4f0c07c836d9eaad8dcc74ad4dfc91"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["desktop"]
 
 [[os]]
-id = "debian-13.7-xfce"
-name = "Debian 13.7 Xfce"
+id = "debian-13.8-xfce"
+name = "Debian 13.8 Xfce"
 description = "Stable Debian with Xfce."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-xfce.iso"
-bytes = 3826974720
-sha256 = "379fcf159fa72a2ed8e3b74f4047df6061bc65adf5217e3d194e41a26fdb85e4"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso"
+bytes = 3847454720
+sha256 = "99e40aa5a1602454f28042a1199852e90c283182f29ba3736cb4f3f0fe174dae"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["desktop", "lightweight"]
 
 [[os]]
-id = "debian-13.7-cinnamon"
-name = "Debian 13.7 Cinnamon"
+id = "debian-13.8-cinnamon"
+name = "Debian 13.8 Cinnamon"
 description = "Stable Debian with Cinnamon."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-cinnamon.iso"
-bytes = 4115103744
-sha256 = "678b7c67ca3ab507a457fe1a0495e4030564177ea17387af1c743c969cdc8e6c"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-cinnamon.iso"
+bytes = 4135878656
+sha256 = "eea22158e45dd7e0fba13bca5ebbcedd0014086464c1e3ae602ec73ae2932be7"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["desktop"]
 
 [[os]]
-id = "debian-13.7-mate"
-name = "Debian 13.7 MATE"
+id = "debian-13.8-mate"
+name = "Debian 13.8 MATE"
 description = "Stable Debian with MATE."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-mate.iso"
-bytes = 3964551168
-sha256 = "504f8a6e6eede8450c90a848bca52a04b2bf9e8859be6fc533435c33ce114bb9"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-mate.iso"
+bytes = 3981279232
+sha256 = "f2e3d41920f0e4020c120b85cfb15c452e2481dfa397aa1487daa42e2e208c76"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["desktop", "lightweight"]
 
 [[os]]
-id = "debian-13.7-lxqt"
-name = "Debian 13.7 LXQt"
+id = "debian-13.8-lxqt"
+name = "Debian 13.8 LXQt"
 description = "Stable Debian with LXQt."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-lxqt.iso"
-bytes = 3994091520
-sha256 = "40413e0d337dd104a85441c657d13485e481dcc54227bd56696e6e33457219fb"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-lxqt.iso"
+bytes = 4014735360
+sha256 = "eb904ae3b9a823e2d21a89a92989096bcb0e7803bb0218690d823a695595fe44"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["desktop", "lightweight"]
 
 [[os]]
-id = "debian-13.7-lxde"
-name = "Debian 13.7 LXDE"
+id = "debian-13.8-lxde"
+name = "Debian 13.8 LXDE"
 description = "Stable Debian with LXDE."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-lxde.iso"
-bytes = 3800989696
-sha256 = "45c48b8782c958125728663b41b17fa7b9300eafd802c2f5f761c831d0b4d48b"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-lxde.iso"
+bytes = 3821469696
+sha256 = "5a46469506fcda6e992585fccf40383f25719f6a9d89264338d5e48f80bdf1b5"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["desktop", "lightweight"]
 
 [[os]]
-id = "debian-13.7-junior"
-name = "Debian 13.7 Junior"
+id = "debian-13.8-junior"
+name = "Debian 13.8 Junior"
 description = "Stable Debian with the Debian Junior selection of software for children."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-debian-junior.iso"
-bytes = 4470165504
-sha256 = "5ff7acd3348e719982cc2faed941dd524ec4e05e0de0b1275e89f4975c6cf33c"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-debian-junior.iso"
+bytes = 4478939136
+sha256 = "adefd946e8300bc99453a4d6e627f7fa0ecec9f4a143587f60a0d2c494dd79ec"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["desktop", "education"]
 
 [[os]]
-id = "debian-13.7-standard"
-name = "Debian 13.7 (no desktop)"
+id = "debian-13.8-standard"
+name = "Debian 13.8 (no desktop)"
 description = "A console-only rescue and recovery system. 2 GB rather than 4."
 recipe = "live-boot"
-url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.7.0-amd64-standard.iso"
-bytes = 2020130816
-sha256 = "040a44f35186321eb6cdaab52a8a2d06224fe6b77f6fbb9f1861ad89c14e17ec"
+url = "https://cdimage.debian.org/debian-cd/current-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-standard.iso"
+bytes = 2024095744
+sha256 = "fc9822eea307a45ad3ff0ab4649c977658710c681cadbf2ae5efef4347c67394"
 website = "https://www.debian.org/CD/live/"
-released = "2026-09"
+released = "2026-11"
 tags = ["rescue", "lightweight"]
 
 [[os]]
-id = "clonezilla-3.3.3-37"
-name = "Clonezilla Live 3.3.3-37"
-description = "Disk and partition imaging and cloning. Console only, 505 MB."
+id = "clonezilla-3.3.5-3"
+name = "Clonezilla Live 3.3.5-3"
+description = "Disk and partition imaging and cloning. Console only, 523 MB."
 recipe = "live-boot"
-url = "https://downloads.sourceforge.net/project/clonezilla/clonezilla_live_stable/3.3.3-37/clonezilla-live-3.3.3-37-amd64.iso"
-bytes = 505413632
-sha256 = "5145ce8577485958201e67027a6b1a73e875a7933bf1ea42d8931416526a354f"
+url = "https://downloads.sourceforge.net/project/clonezilla/clonezilla_live_stable/3.3.5-3/clonezilla-live-3.3.5-3-amd64.iso"
+bytes = 523239424
+sha256 = "92724d46b5b53b921665fdccaa2fdf5275c7b4f98cb4543331c3c851cbbb1885"
 website = "https://clonezilla.org/"
-released = "2026-09"
+released = "2026-11"
 tags = ["rescue", "lightweight"]
 checksum_url = "https://clonezilla.org/downloads/stable/data/CHECKSUMS.TXT"
 
@@ -580,18 +580,18 @@ released = "2025-09"
 tags = ["security", "forensics"]
 
 [[os]]
-id = "tails-7.15"
-name = "Tails 7.15"
+id = "tails-7.18"
+name = "Tails 7.18"
 description = "Amnesic and Tor-only: all traffic goes through Tor and nothing is written to disk. Boots with Tails' own kernel hardening parameters, copied from its own boot configuration. Tails discourages sharing a stick with other live systems, and its Persistent Storage cannot exist on this layout, so there is no persistence at all."
 recipe = "live-boot"
-url = "https://download.tails.net/tails/stable/tails-amd64-7.15/tails-amd64-7.15.iso"
-bytes = 1879158784
-sha256 = "48fc76cd04b92b0c7b91ff29d1cfd11569b7cd464ae0063b3eae4e5f96139825"
+url = "https://download.tails.net/tails/stable/tails-amd64-7.18/tails-amd64-7.18.iso"
+bytes = 1894356992
+sha256 = "b356e8c630a01e14b58b018cda46c01f5c8e55cb8786830090826be94ee6ae96"
 website = "https://tails.net/install/"
-released = "2026-10"
+released = "2026-11"
 tags = ["privacy", "security", "desktop"]
 checksum_url = "https://tails.net/install/v2/Tails/amd64/stable/latest.json"
-openpgp = { signature = "https://tails.net/torrents/files/tails-amd64-7.15.iso.sig", key = "https://tails.net/tails-signing.key", fingerprint = "A490D0F4D311A4153E2BB7CADBB802B258ACD84F" }
+openpgp = { signature = "https://tails.net/torrents/files/tails-amd64-7.18.iso.sig", key = "https://tails.net/tails-signing.key", fingerprint = "A490D0F4D311A4153E2BB7CADBB802B258ACD84F" }
 extra_cmdline = "config nopersistence noprompt timezone=Etc/UTC splash noautologin module=Tails slab_nomerge slub_debug=FZ mce=0 vsyscall=none init_on_free=1 mds=full,nosmt page_alloc.shuffle=1 randomize_kstack_offset=on efi_pstore.pstore_disable=1 erst_disable spec_store_bypass_disable=on systemd.condition_needs_update=no proc_mem.force_override=ptrace"
 
 [[os]]
@@ -864,43 +864,43 @@ tags = ["desktop", "lightweight"]
 checksum_url = "https://repo.almalinux.org/almalinux/9.8/live/x86_64/CHECKSUM"
 
 [[os]]
-id = "rocky-10.2-workstation"
-name = "Rocky Linux 10.2 Workstation"
+id = "rocky-10.3-workstation"
+name = "Rocky Linux 10.3 Workstation"
 description = "The other RHEL-compatible rebuild, as a live desktop."
 recipe = "dracut"
-url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/Rocky-10.2-Workstation-x86_64-20260525.0.iso"
-bytes = 1815683072
-sha256 = "9a8241ce991398841ab15a1af2e7d66d51a7c675cab639d9b4463e94ec8aa11a"
+url = "https://download.rockylinux.org/pub/rocky/10.3/live/x86_64/Rocky-10.3-Workstation-x86_64-20261112.0.iso"
+bytes = 1724100608
+sha256 = "6dc830628ebad69db65aa67b3eb3c3e249656186281933bed6936ae7c3b5a589"
 website = "https://rockylinux.org/"
-released = "2026-05"
+released = "2026-11"
 tags = ["desktop"]
-checksum_url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/CHECKSUM"
+checksum_url = "https://download.rockylinux.org/pub/rocky/10.3/live/x86_64/CHECKSUM"
 
 [[os]]
-id = "rocky-10.2-workstation-lite"
-name = "Rocky Linux 10.2 Workstation Lite"
+id = "rocky-10.3-workstation-lite"
+name = "Rocky Linux 10.3 Workstation Lite"
 description = "The same with fewer applications. 1.7 GB."
 recipe = "dracut"
-url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/Rocky-10.2-Workstation-Lite-x86_64-20260525.0.iso"
-bytes = 1758703616
-sha256 = "1ce4e942695ca93e8c96ddd878305474f41cf229a5ee86fbc4a5f39091ac95e8"
+url = "https://download.rockylinux.org/pub/rocky/10.3/live/x86_64/Rocky-10.3-Workstation-Lite-x86_64-20261112.0.iso"
+bytes = 1667581952
+sha256 = "0efcfe4efd378a5f30ca0a0b60e195e38c54391862e6a772b72adc49170713d6"
 website = "https://rockylinux.org/"
-released = "2026-05"
+released = "2026-11"
 tags = ["desktop", "lightweight"]
-checksum_url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/CHECKSUM"
+checksum_url = "https://download.rockylinux.org/pub/rocky/10.3/live/x86_64/CHECKSUM"
 
 [[os]]
-id = "rocky-10.2-kde"
-name = "Rocky Linux 10.2 KDE"
+id = "rocky-10.3-kde"
+name = "Rocky Linux 10.3 KDE"
 description = "Rocky with KDE Plasma."
 recipe = "dracut"
-url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/Rocky-10.2-KDE-x86_64-20260525.0.iso"
-bytes = 3470096384
-sha256 = "78f1208c4c836e51570fc0daccbebf8fa51bb7782de36cf64fb1f760fae16eea"
+url = "https://download.rockylinux.org/pub/rocky/10.3/live/x86_64/Rocky-10.3-KDE-x86_64-20261112.0.iso"
+bytes = 3454578688
+sha256 = "692321c2b26d0d62c5e6c7e01f23212561ac19a0ca8708f6a26dfd5bbabeef79"
 website = "https://rockylinux.org/"
-released = "2026-05"
+released = "2026-11"
 tags = ["desktop"]
-checksum_url = "https://download.rockylinux.org/pub/rocky/10.2/live/x86_64/CHECKSUM"
+checksum_url = "https://download.rockylinux.org/pub/rocky/10.3/live/x86_64/CHECKSUM"
 
 [[os]]
 id = "nobara-44-official"
