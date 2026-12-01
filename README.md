@@ -213,7 +213,7 @@ which `scripts/screenshots.sh` regenerates byte for byte.
 The dependency graph is deliberately small enough to read — 78 third-party crates,
 with the cryptography from RustCrypto and no C dependencies at all. The installer's
 interface is HTML and CSS rendered by the image's own browser, and its HTTP server is
-about 750 lines written here rather than taken from a crate, which is what keeps a
+about 900 lines written here rather than taken from a crate, which is what keeps a
 graphical installer from multiplying that graph several times over.
 
 [docs/OPENNESS.md](docs/OPENNESS.md) records what is enforced mechanically and what is

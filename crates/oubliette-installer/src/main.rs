@@ -96,10 +96,27 @@ fn run() -> Result<(), String> {
     }
 
     let routed = Arc::clone(&app);
+    // Who may connect at all: see "Why the user at the other end is checked" in
+    // src/http.rs. Said at startup, so a person whose browser is refused can see why
+    // from the terminal they started this in.
+    let peers = http::Peers::from_environment();
+    println!(
+        "answering only these users: {}",
+        peers
+            .users()
+            .iter()
+            .map(|uid| match uid {
+                0 => "root".to_string(),
+                uid => format!("uid {uid}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     http::serve(
         &listener,
         &token,
         Arc::new(move |req| api::route(&routed, req)),
+        &peers,
     );
     Ok(())
 }

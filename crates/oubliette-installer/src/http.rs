@@ -36,9 +36,25 @@
 //! What distinguishes the page we served from a name merely pointed here is the `Host`
 //! header, so it is checked against the address actually bound, on every request --
 //! assets and `/` included.
+//!
+//! # Why the user at the other end is checked, before anything else
+//!
+//! The token keeps out web pages. It does not keep out the machine's other users: the
+//! page at `/` has to hand the token to the browser, so any local process that asked
+//! for `/` with the right `Host` got it, whatever user it ran as -- and with it full
+//! authority over a process running as root: wiping any disk, reading the install
+//! log, holding the one-install latch. On the live image that is no boundary, since
+//! everything there runs as root. On a desktop where someone ran
+//! `sudo oubliette-installer`, it made every other account a disk-wiping one.
+//!
+//! Loopback TCP carries no credentials, but the kernel records which user created
+//! each socket, and `/proc/net/tcp` shows it. So every connection is matched to its
+//! client socket there, and answered only for root, the user this process runs as,
+//! and the user who started it through sudo or pkexec -- see [`Peers`]. A connection
+//! whose owner cannot be found is refused: this fails closed.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 
 use zeroize::Zeroizing;
@@ -645,11 +661,113 @@ fn write_response(stream: &mut TcpStream, res: Response) -> std::io::Result<()> 
 /// A routed handler: takes a request, returns a response.
 pub type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
+/// The local users this server will answer.
+///
+/// Root; the user this process runs as, which is root for an install and someone's
+/// own account for a preview; and whoever started it through `sudo` or `pkexec`, who
+/// is the person at the browser on a desktop. Read from `SUDO_UID` and `PKEXEC_UID`,
+/// which only the program that elevated this process could have set, it running as
+/// root by then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peers {
+    allowed: Vec<u32>,
+}
+
+/// What a connection from anyone else is told.
+pub const NOT_A_PEER: &str = "this installer answers only root and the user who started it \
+     (through sudo or pkexec), because it runs as root and can erase any disk";
+
+impl Peers {
+    /// Root, this process's own user, and `SUDO_UID` or `PKEXEC_UID` if either is set.
+    pub fn from_environment() -> Self {
+        let elevated_by = ["SUDO_UID", "PKEXEC_UID"]
+            .iter()
+            .filter_map(|var| std::env::var(var).ok()?.trim().parse().ok());
+        Self::only(own_uid().into_iter().chain(elevated_by))
+    }
+
+    /// Root and the users given.
+    pub fn only(users: impl IntoIterator<Item = u32>) -> Self {
+        let mut allowed: Vec<u32> = std::iter::once(0).chain(users).collect();
+        allowed.sort_unstable();
+        allowed.dedup();
+        Self { allowed }
+    }
+
+    /// Whether a connection from this user is answered. `None` -- an owner that could
+    /// not be found -- is not.
+    pub fn admits(&self, uid: Option<u32>) -> bool {
+        uid.is_some_and(|uid| self.allowed.contains(&uid))
+    }
+
+    /// The users answered, for the startup line.
+    pub fn users(&self) -> &[u32] {
+        &self.allowed
+    }
+}
+
+/// This process's effective user, from `/proc/self/status`.
+fn own_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+    // Real, effective, saved, filesystem.
+    line.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// The user that created the client end of a loopback TCP connection.
+fn peer_uid(stream: &TcpStream) -> Option<u32> {
+    let client = stream.peer_addr().ok()?;
+    let server = stream.local_addr().ok()?;
+    let table = match client {
+        SocketAddr::V4(_) => "/proc/net/tcp",
+        SocketAddr::V6(_) => "/proc/net/tcp6",
+    };
+    socket_owner(&std::fs::read_to_string(table).ok()?, client, server)
+}
+
+/// The `uid` column of the row in a `/proc/net/tcp` table whose local address is
+/// `client` and whose remote address is `server`: the client's own socket, as the
+/// kernel lists it. The server's socket for the same connection is the row the other
+/// way round, and owned by this process, so matching it would admit everyone.
+fn socket_owner(table: &str, client: SocketAddr, server: SocketAddr) -> Option<u32> {
+    let local = proc_net_address(client);
+    let remote = proc_net_address(server);
+    table.lines().skip(1).find_map(|row| {
+        let mut fields = row.split_whitespace().skip(1);
+        let (l, r) = (fields.next()?, fields.next()?);
+        if l != local || r != remote {
+            return None;
+        }
+        // st, tx_queue:rx_queue, tr:tm->when, retrnsmt, then uid.
+        fields.nth(4)?.parse().ok()
+    })
+}
+
+/// An address as `/proc/net/tcp` and `tcp6` print one: each 32-bit word of the address
+/// as the kernel holds it, which is network order read as a native integer, in `%08X`,
+/// then the port in `%04X`. Measured on a loopback connection: 127.0.0.1 port 7865 is
+/// `0100007F:1EB9` on x86-64.
+fn proc_net_address(addr: SocketAddr) -> String {
+    let words: String = match addr {
+        SocketAddr::V4(a) => format!("{:08X}", u32::from_ne_bytes(a.ip().octets())),
+        SocketAddr::V6(a) => {
+            let octets = a.ip().octets();
+            let (words, _) = octets.as_chunks::<4>();
+            words
+                .iter()
+                .map(|w| format!("{:08X}", u32::from_ne_bytes(*w)))
+                .collect()
+        }
+    };
+    format!("{words}:{:04X}", addr.port())
+}
+
 /// Serve connections until the listener fails.
 ///
 /// One thread per connection, which for a single-page UI on loopback means at most a
-/// handful at a time. `token` guards every path starting `/api/`.
-pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
+/// handful at a time. Only `peers` are answered at all; `token` guards every path
+/// starting `/api/`.
+pub fn serve(listener: &TcpListener, token: &str, handler: Handler, peers: &Peers) {
     let (own_origins, own_hosts) = match listener.local_addr() {
         Ok(addr) => (own_origins(&addr), own_hosts(&addr)),
         // Fails closed: with no address to compare against, nothing matches and every
@@ -684,6 +802,7 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
 
         let handler = Arc::clone(&handler);
         let token = token.to_string();
+        let peers = peers.clone();
         let own_origins = own_origins.clone();
         let own_hosts = own_hosts.clone();
         let counted = Counted::new(Arc::clone(&live));
@@ -714,7 +833,15 @@ pub fn serve(listener: &TcpListener, token: &str, handler: Handler) {
                     // its own copy of the body. See `Request::body`. The request, and
                     // with it the only copy of the body, is dropped at the end of this
                     // block, which is what wipes it.
+                    // Looked up in this thread rather than on the accept loop, which
+                    // does no work for a connection beyond handing it on; answered
+                    // once the request has been read, so the refusal is not lost to
+                    // the reset that closing on unread bytes sends.
+                    let admitted = peers.admits(peer_uid(&stream));
                     match read_request(&stream) {
+                        // Before anything else, because the page at `/` carries the
+                        // token. See "Why the user at the other end is checked".
+                        Ok(_) if !admitted => Response::error(403, NOT_A_PEER),
                         // Checked before the path is looked at, because the page at
                         // `/` carries the token and so needs this as much as `/api/`
                         // does.
@@ -1603,5 +1730,94 @@ mod tests {
         let err = read_request(&stream).unwrap_err();
         t.join().unwrap();
         assert!(matches!(err, ReadError::BodyTooBig), "{err}");
+    }
+
+    /// Two rows of `/proc/net/tcp` for one loopback connection, as the kernel printed
+    /// them on this project's build host: the server's socket (127.0.0.1:50369, owned
+    /// by root) and the client's (127.0.0.1:48018, owned here by uid 1000 -- edited from
+    /// the 0 it was measured at, so the two rows differ), with the header and an
+    /// unrelated listener around them.
+    const TABLE: &str = concat!(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+        "   0: 0100007F:1EB9 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 81000 1 0000000000000000 100 0 0 10 0\n",
+        "  24: 0100007F:C4C1 0100007F:BB92 01 00000000:00000000 00:00000000 00000000     0        0 82071 1 0000000098887be2 20 0 0 10 -1\n",
+        "  27: 0100007F:BB92 0100007F:C4C1 01 00000000:00000000 00:00000000 00000000  1000        0 82070 2 00000000db6b20e9 20 0 0 10 -1\n",
+    );
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn the_client_end_of_a_connection_is_found_by_its_own_address() {
+        // The client's socket is the row whose local address is the client's, and its
+        // owner is what is checked. The server's row for the same connection is the
+        // mirror image and belongs to this process, so matching that one instead would
+        // admit everyone. Mutation: swapping `local` and `remote` in `socket_owner`
+        // answers 0, the server's owner, and fails this.
+        let client: SocketAddr = "127.0.0.1:48018".parse().unwrap();
+        let server: SocketAddr = "127.0.0.1:50369".parse().unwrap();
+        assert_eq!(proc_net_address(client), "0100007F:BB92");
+        assert_eq!(socket_owner(TABLE, client, server), Some(1000));
+        // A connection the table does not list has no owner, and is refused.
+        let gone: SocketAddr = "127.0.0.1:48019".parse().unwrap();
+        assert_eq!(socket_owner(TABLE, gone, server), None);
+        assert!(!Peers::only([1000]).admits(None));
+        // And the IPv6 form, four words: ::1 is three zero words and then 1 in network
+        // order.
+        let v6: SocketAddr = "[::1]:7865".parse().unwrap();
+        assert_eq!(
+            proc_net_address(v6),
+            "00000000000000000000000001000000:1EB9"
+        );
+    }
+
+    #[test]
+    fn a_user_it_does_not_answer_gets_a_refusal_and_not_the_page() {
+        /* The page at `/` carries the token, and the token is full authority over a
+         * process running as root. A local process under any other user used to get it
+         * by asking for `/`. Against the real `serve`, on a real loopback connection, so
+         * what is pinned is that the check runs before the page is served -- for the
+         * user this test runs as, refused by a server that answers nobody, and then
+         * answered by one that answers it.
+         *
+         * Mutation: dropping the `!admitted` arm in `serve` serves the page to the
+         * first request. */
+        let start = |peers: Peers| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let page: Handler =
+                Arc::new(|_| Response::asset("text/html", "<html data-token=\"secret\">"));
+            // Left running: `serve` returns only when the listener fails, and the test
+            // process's exit is what ends it.
+            std::thread::spawn(move || serve(&listener, TOKEN, page, &peers));
+            addr
+        };
+        let get = |addr: SocketAddr| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+            let mut got = String::new();
+            s.read_to_string(&mut got).unwrap();
+            got
+        };
+
+        let refused = get(start(Peers {
+            allowed: Vec::new(),
+        }));
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        assert!(refused.contains("answers only root"), "{refused}");
+        assert!(
+            !refused.contains("secret"),
+            "the page was served: {refused}"
+        );
+
+        let me = own_uid().expect("this process has a uid");
+        let served = get(start(Peers::only([me])));
+        assert!(served.starts_with("HTTP/1.1 200"), "{served}");
+        assert!(served.contains("secret"), "{served}");
+    }
+
+    #[test]
+    fn root_is_always_answered_and_the_list_is_tidy() {
+        assert_eq!(Peers::only([1000, 0, 1000]).users(), &[0, 1000]);
+        assert!(Peers::only([]).admits(Some(0)));
+        assert!(!Peers::only([]).admits(Some(1000)));
     }
 }
