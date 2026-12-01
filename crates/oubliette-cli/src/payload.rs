@@ -45,8 +45,14 @@ pub enum PayloadError {
     #[error(transparent)]
     Sys(#[from] oubliette_sys::SysError),
     /// The disk could not be claimed, which includes another run of this tool holding
-    /// it. Its message says what holds it and what to do.
-    #[error(transparent)]
+    /// it, and a device that is not there. Its message says what holds it and what to
+    /// do; the line after it names the `--manifest` escape, as every variant here does.
+    /// It was `transparent` once, and `status` on a missing device stopped offering the
+    /// route that needs no device at all.
+    #[error(
+        "{0}\n  \
+         To read a stick's manifest without mounting it, pass --manifest <path>."
+    )]
     Device(#[from] crate::device::DeviceError),
     /// Reading or writing failed.
     #[error("{what}: {source}")]
@@ -128,7 +134,10 @@ impl PayloadMount {
         // `device::resolve` gives: `/dev/disk/by-id/...` is a link, and a partition path
         // built by appending to the link's name does not exist.
         let disk = crate::device::resolve(device);
-        let claim = crate::device::claim(&disk)?;
+        // Read-only: `status` and `unlock` come through here and write nothing, and a
+        // read-write claim's release makes udev re-read the table under the next
+        // partition they open. See `device::claim_read_only`.
+        let claim = crate::device::claim_read_only(&disk)?;
         let partition = find_exfat_partition(&disk)?;
         let mountpoint = scratch.join("payload");
         std::fs::create_dir_all(&mountpoint).map_err(|source| PayloadError::Io {

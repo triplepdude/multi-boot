@@ -121,14 +121,17 @@ pub enum DeviceError {
 /// dropped and also by the process ending however it ends. A killed run leaves nothing
 /// behind to clean up, which a lock file would not have managed.
 ///
-/// Releasing it has a consequence worth knowing before choosing where to drop it. The
-/// descriptor was opened for writing, systemd's block rules watch whole disks for a
-/// close after writing, and udevd answers that close by taking this same lock
-/// non-blocking and, when it gets it, having the kernel re-read the partition table --
-/// which deletes and re-creates every partition device. So the claim must outlive
-/// every use of a partition node that follows provisioning, the installer's mount of
-/// the payload included; `provision::run` hands it back in `Provisioned::claim` for
-/// that reason, and that field tells the story of the install that was lost to it.
+/// Releasing it has a consequence worth knowing before choosing where to drop it, when
+/// it was taken with [`claim`]. That descriptor was opened for writing, systemd's block
+/// rules watch whole disks for a close after writing, and udevd answers that close by
+/// taking this same lock non-blocking and, when it gets it, having the kernel re-read
+/// the partition table -- which deletes and re-creates every partition device. So such
+/// a claim must outlive every use of a partition node that follows provisioning, the
+/// installer's mount of the payload included; `provision::run` hands it back in
+/// `Provisioned::claim` for that reason, and that field tells the story of the install
+/// that was lost to it. A claim taken with [`claim_read_only`] was never opened for
+/// writing, and releasing it gives udev nothing to answer: that is the one to take
+/// anywhere that only reads, for the reasons written on it.
 ///
 /// And one rule for everything that runs while it is held: do not wait on `udevadm
 /// settle`. udevd takes this same lock, shared, before it handles an event for the
@@ -212,7 +215,43 @@ const CLAIM_POLL: Duration = Duration::from_millis(50);
 /// a disk while it processes an event, and a shared lock is enough to refuse this one.
 /// See `CLAIM_WAIT`, which is where that is written up.
 pub fn claim(path: &Path) -> Result<DeviceClaim, DeviceError> {
-    claim_within(path, CLAIM_WAIT)
+    claim_within(path, CLAIM_WAIT, Access::ReadWrite)
+}
+
+/// [`claim`], for a caller that only reads the disk: the same lock, on a descriptor
+/// opened read-only.
+///
+/// Two things go wrong when a reader takes the read-write claim, and both did. The
+/// payload mount took it, so that `copy-images` run straight after `provision` waits
+/// out udev's re-read of the new table instead of mounting into it; `status` and
+/// `unlock` read the stick's manifest through that same mount.
+///
+/// * Releasing it re-read the table. A descriptor opened for writing and closed is the
+///   event systemd's block rules watch whole disks for, and udevd answers it by
+///   re-reading the partition table, which deletes every partition device and creates
+///   it again. `unlock` reads the manifest, releases the mount, and opens the
+///   persistence partition the next moment to read the vault -- inside that window,
+///   where the node can be missing. Nothing was written, so nothing needed re-reading.
+/// * It refused a write-protected stick. A read-write open of a device whose `ro` flag
+///   is set fails with `EROFS`, so `status` and `unlock`, which write nothing, failed
+///   on a locked card or a stick with its switch set, at the claim and for no reason
+///   of their own.
+///
+/// The lock itself needs neither kind of access: `flock` takes an exclusive lock on a
+/// read-only descriptor as readily, and udevd's attempt on the disk fails against it
+/// just the same. `copy-images` writes, but through the mounted filesystem, which is
+/// the kernel's descriptor and not this one.
+pub fn claim_read_only(path: &Path) -> Result<DeviceClaim, DeviceError> {
+    claim_within(path, CLAIM_WAIT, Access::ReadOnly)
+}
+
+/// How a claim opens the device. The lock is the same either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// For provisioning, which is about to write and should find out now if it cannot.
+    ReadWrite,
+    /// For everything that only reads. See [`claim_read_only`].
+    ReadOnly,
 }
 
 /// [`claim`], with the waiting window as an argument.
@@ -220,10 +259,10 @@ pub fn claim(path: &Path) -> Result<DeviceClaim, DeviceError> {
 /// Separate only so the tests can use a window measured in milliseconds: a test that
 /// proves the refusal still happens should not spend [`CLAIM_WAIT`] proving it.
 /// Everything else goes through `claim`.
-fn claim_within(path: &Path, wait: Duration) -> Result<DeviceClaim, DeviceError> {
+fn claim_within(path: &Path, wait: Duration, access: Access) -> Result<DeviceClaim, DeviceError> {
     let file = OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(access == Access::ReadWrite)
         .open(path)
         .map_err(|source| DeviceError::Open {
             path: path.display().to_string(),
@@ -699,6 +738,79 @@ pub fn random_fill(
 mod tests {
     use super::*;
 
+    /// The access mode a descriptor was opened with, as the kernel records it: the low
+    /// two bits of the `flags:` line in `/proc/self/fdinfo/<fd>`, which it prints in
+    /// octal. 0 is `O_RDONLY`, 2 is `O_RDWR`.
+    fn access_mode(file: &File) -> u32 {
+        use std::os::fd::AsRawFd;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+            .expect("read fdinfo");
+        let flags = info
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .expect("fdinfo has a flags line")
+            .trim();
+        u32::from_str_radix(flags, 8).expect("flags are octal") & 0o3
+    }
+
+    #[test]
+    fn a_read_only_claim_opens_the_device_read_only_and_the_other_read_write() {
+        /* The read-write claim's release is a close-after-write, which is what makes
+         * udev re-read a partition table, and its open is refused outright on a
+         * write-protected stick. `status` and `unlock` only read, and took it through
+         * the payload mount: `unlock` then opened the persistence partition inside the
+         * re-read its own release had started. What separates the two claims is the
+         * access mode the kernel holds for the descriptor, so that is what is read
+         * back, from the kernel and not from the code that asked for it. Mutation:
+         * `claim_read_only` opening read-write fails the first assertion. */
+        let dir = std::env::temp_dir().join("oubliette-device-claim-access");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("stick.img");
+        std::fs::write(&target, vec![0u8; 4096]).unwrap();
+
+        let reading = claim_read_only(&target).expect("claim to read");
+        assert_eq!(
+            access_mode(&reading._file),
+            0,
+            "a read-only claim holds a descriptor open for writing"
+        );
+        drop(reading);
+        let writing = claim(&target).expect("claim to write");
+        assert_eq!(
+            access_mode(&writing._file),
+            2,
+            "the provisioning claim no longer checks it can write before the table goes"
+        );
+        drop(writing);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_read_only_claim_excludes_and_is_excluded_like_the_other() {
+        // The lock is the point of both, and `flock` does not care how the descriptor
+        // was opened. Pinned in both directions, so a read-only claim cannot quietly
+        // become one that two runs can hold at once.
+        let dir = std::env::temp_dir().join("oubliette-device-claim-exclusive");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("stick.img");
+        std::fs::write(&target, vec![0u8; 4096]).unwrap();
+
+        let reading = claim_read_only(&target).expect("claim to read");
+        let why = claim_within(&target, Duration::from_millis(50), Access::ReadWrite)
+            .expect_err("a read-only claim must still exclude a provisioning run");
+        assert!(matches!(why, DeviceError::Busy { .. }), "{why:?}");
+        drop(reading);
+
+        let writing = claim(&target).expect("claim to write");
+        let why = claim_within(&target, Duration::from_millis(50), Access::ReadOnly)
+            .expect_err("a provisioning run's claim must exclude a reader");
+        assert!(matches!(why, DeviceError::Busy { .. }), "{why:?}");
+        drop(writing);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_second_run_cannot_claim_a_device_the_first_holds() {
         /* Nothing in this workspace took a lock of any kind, so two runs against one
@@ -717,7 +829,7 @@ mod tests {
         // five seconds into the suite for nothing. That the window `claim` itself uses
         // is long enough to outlast a uevent is what
         // `a_claim_waits_out_a_holder_that_is_about_to_let_go` covers.
-        let why = claim_within(&target, Duration::from_millis(50))
+        let why = claim_within(&target, Duration::from_millis(50), Access::ReadWrite)
             .expect_err("the second run must be refused");
         assert!(matches!(why, DeviceError::Busy { .. }), "{why:?}");
         // The message has to be actionable: someone looking at it needs to know how to
@@ -808,7 +920,8 @@ mod tests {
 
         let window = Duration::from_millis(200);
         let start = Instant::now();
-        let why = claim_within(&target, window).expect_err("a lock that is held must refuse");
+        let why = claim_within(&target, window, Access::ReadWrite)
+            .expect_err("a lock that is held must refuse");
         let waited = start.elapsed();
         assert!(matches!(why, DeviceError::Busy { .. }), "{why:?}");
         assert!(
@@ -858,7 +971,7 @@ mod tests {
         // another process's would -- which is also why this works in one process.
         let shared = File::open(&target).expect("open");
         shared.lock_shared().expect("take a shared lock");
-        let said = claim_within(&target, Duration::from_millis(50))
+        let said = claim_within(&target, Duration::from_millis(50), Access::ReadWrite)
             .expect_err("a held lock must refuse")
             .to_string();
         let me = std::process::id();
@@ -894,7 +1007,7 @@ mod tests {
          * at different things to go and do. */
         let exclusive = File::open(&target).expect("open");
         exclusive.lock().expect("take an exclusive lock");
-        let said = claim_within(&target, Duration::from_millis(50))
+        let said = claim_within(&target, Duration::from_millis(50), Access::ReadWrite)
             .expect_err("a held lock must refuse")
             .to_string();
         assert!(
