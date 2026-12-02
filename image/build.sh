@@ -1140,7 +1140,18 @@ terminal_output console
 insmod all_video
 insmod gzio
 insmod part_gpt
+insmod part_msdos
 insmod iso9660
+
+# The image's own ISO9660 filesystem, found by its volume id, so that the paths below
+# do not depend on where GRUB was started from. Through El Torito -- a disc, or
+# firmware that reads El Torito on a USB disk, as OVMF does -- GRUB's root is that
+# filesystem already. Started from the appended ESP instead -- firmware that boots the
+# stick as a hard disk only, a boot entry that names the partition, a boot picker --
+# it is the ESP, which holds this file and BOOTX64.EFI and nothing else, and every
+# entry stopped at "file /live/vmlinuz not found". Measured under OVMF with El Torito
+# switched off on a copy of the image.
+search --no-floppy --set=root --label $OUBLIETTE_VOLID
 
 menuentry "Install with oubliette" {
     linux /live/vmlinuz $CMDLINE
@@ -1160,10 +1171,13 @@ menuentry "Install with oubliette (no graphics)" {
     initrd /live/initrd.img
 }
 
-menuentry "Boot from the first hard disk" {
-    insmod chain
-    set root=(hd0)
-    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+menuentry "Leave the installer: boot the next device" {
+    # Hand back to the firmware, which goes on to the next entry in its boot order --
+    # usually the internal disk. This used to set root to (hd0) and chainload Windows'
+    # boot manager from it, which could not work: (hd0) is a whole disk, where GRUB
+    # finds no filesystem on a GPT disk, and under OVMF it was this stick anyway. On a
+    # machine without Windows the path named nothing at all.
+    exit
 }
 EOF
 
@@ -1195,8 +1209,13 @@ say "normalizing staging timestamps"
 find "$STAGE" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +
 
 # The EFI system partition, as a FAT image appended to the ISO. This is what makes
-# the result bootable both as a CD and as a USB stick written with dd: the firmware
-# finds a real ESP in the GPT rather than having to understand El Torito.
+# the result bootable both as a CD and as a USB stick written with dd: firmware that
+# boots the stick as a disk finds it as an MBR partition of the EFI type, and firmware
+# that reads El Torito boots the same BOOTX64.EFI from the ISO9660 tree. It is an MBR
+# entry and not a GPT one, deliberately: the installer tells its own medium from a
+# stick that has since been provisioned by the GPT header the provisioned one has and
+# the medium does not. The grub.cfg above finds the ISO9660 filesystem by its volume
+# id, so either way in reaches the kernel.
 say "building the EFI system partition"
 ESP="$OUBLIETTE_WORK/esp.img"
 # FAT32, and at least 48 MiB.

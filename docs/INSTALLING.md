@@ -79,8 +79,9 @@ why there is any, and how to leave it out.
 
 ### 2. Write it to a stick
 
-The image is a hybrid ISO with a real EFI system partition in its GPT, so it boots
-whether it is written as a disk image or burned to a disc. Writing it to a USB stick
+The image is a hybrid ISO: an ISO9660 filesystem with El Torito for discs, and an EFI
+system partition in its partition table for firmware that boots it as a disk, so it
+boots whether it is written as a disk image or burned to a disc. Writing it to a USB stick
 is the normal case, and every tool below does the same thing: copy the bytes to the
 raw device.
 
@@ -197,7 +198,7 @@ The menu offers four entries:
 | **Install with oubliette** | normally |
 | **copy to RAM first** | to free the USB port; needs as much RAM as the image is large |
 | **no graphics** | the screen stayed black, or the machine's GPU has no driver |
-| **Boot from the first hard disk** | you got here by accident |
+| **Leave the installer: boot the next device** | you got here by accident: the firmware goes on to the next device in its boot order |
 
 ### 4. Use it
 
