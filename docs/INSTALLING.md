@@ -403,6 +403,12 @@ before the rule existed.
 # name, which is the one the menu asks for; the copy finds its entry by digest and says
 # so. An image the recipe does not list is copied under its own name, and the output
 # says the menu will not list it.
+#
+# Use --recipe: the manifest it writes is what `status`, `unlock` and the boot menu's
+# check entry read, and nothing else on the command-line path writes it -- provisioning
+# only prints it. Images already copied without --recipe need not be copied again:
+# `copy-images --device /dev/sdX --recipe mine.toml`, naming no images, writes the
+# manifest and the checksum list and checks the images that are there.
 sudo $O copy-images --device /dev/sdX --recipe mine.toml ~/Downloads/isos/
 
 # After adding an image to the recipe, rebuild the boot chain so the menu lists it.

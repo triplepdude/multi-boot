@@ -1019,13 +1019,28 @@ fn verification_entry(manifest: &PublicManifest, opts: &MenuOptions) -> String {
     // closes is a truncated write -- a `copy-images` that was interrupted by power
     // loss, ENOSPC or an I/O error -- rather than an attacker, who can write a correct
     // digest for a substituted image anyway and is not what this entry can detect.
+    //
+    // And a missing list is not an empty one. `-s` is false for both, and this said
+    // "the list is empty" and "re-copy the images" about a stick that never had one:
+    // the command-line path writes it only in `copy-images --recipe`, and re-copying
+    // without --recipe writes it no more than the first copy did. `-e` tells the two
+    // apart, and the missing case names the command that writes it.
     out.push_str(&format!(
-        "    if [ ! -s ($payload){dir}/{SHA256SUMS_NAME} ]; then\n"
+        "    if [ ! -e ($payload){dir}/{SHA256SUMS_NAME} ]; then\n"
+    ));
+    out.push_str("        echo ''\n");
+    out.push_str("        echo 'THERE IS NO CHECKSUM LIST ON THIS STICK.'\n");
+    out.push_str("        echo 'Nothing could be verified. With the recipe the stick was'\n");
+    out.push_str("        echo 'made from, write the list from another machine with:'\n");
+    out.push_str("        echo 'oubliette copy-images --device <dev> --recipe <recipe>'\n");
+    out.push_str(&format!(
+        "    elif [ ! -s ($payload){dir}/{SHA256SUMS_NAME} ]; then\n"
     ));
     out.push_str("        echo ''\n");
     out.push_str("        echo 'THERE IS NO CHECKSUM LIST TO CHECK AGAINST.'\n");
-    out.push_str("        echo 'The list is empty, so nothing could be verified.'\n");
-    out.push_str("        echo 'Re-copy the images to write it again.'\n");
+    out.push_str("        echo 'The list is empty, so nothing could be verified. Write it'\n");
+    out.push_str("        echo 'again from another machine with:'\n");
+    out.push_str("        echo 'oubliette copy-images --device <dev> --recipe <recipe>'\n");
     out.push_str(&format!(
         "    elif hashsum --hash sha256 --prefix ($payload){dir} \\\n         \x20           --check ($payload){dir}/{SHA256SUMS_NAME} ; then\n"
     ));
@@ -2203,6 +2218,38 @@ mod verification_tests {
             "the empty-list branch does not say that nothing was verified: \
              {empty_branch}"
         );
+    }
+
+    #[test]
+    fn a_missing_checksum_list_is_told_apart_from_an_empty_one() {
+        /* The command-line path writes the list only in `copy-images --recipe`, so a
+         * stick provisioned and filled without it has none -- and the entry, testing
+         * only `-s`, said the list was empty and to re-copy the images, which without
+         * --recipe writes nothing either. Missing is asked first, with `-e`, and both
+         * branches name the command that writes the list. That GRUB's `-e` answers
+         * this way on a real payload is checked in tests/qemu_boot.sh. */
+        let cfg = generate(&manifest(1), &opts(true)).unwrap();
+        let block = verification_block(&cfg);
+        let first = block.split("elif").next().expect("a first branch");
+        assert!(
+            first.contains("[ ! -e ") && first.contains(SHA256SUMS_NAME),
+            "the first branch does not ask whether the list exists: {first}"
+        );
+        assert!(
+            first
+                .to_lowercase()
+                .contains("no checksum list on this stick"),
+            "{first}"
+        );
+        let empty = block.split("elif").nth(1).expect("a second branch");
+        assert!(empty.contains("[ ! -s "), "{empty}");
+        assert!(empty.to_lowercase().contains("empty"), "{empty}");
+        for branch in [first, empty] {
+            assert!(
+                branch.contains("copy-images") && branch.contains("--recipe"),
+                "a branch that finds no list does not say what writes one: {branch}"
+            );
+        }
     }
 
     #[test]

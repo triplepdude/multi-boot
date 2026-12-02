@@ -147,10 +147,16 @@ enum Command {
         /// The provisioned device, e.g. /dev/sdb.
         #[arg(long)]
         device: PathBuf,
-        /// Images to copy. A directory copies every .iso in it.
-        #[arg(required = true)]
+        /// Images to copy. A directory copies every .iso in it. With --recipe they
+        /// may be left out, to write the manifest and the checksum list and check the
+        /// images already on the stick.
+        #[arg(required_unless_present = "recipe")]
         images: Vec<PathBuf>,
-        /// Check each image against a recipe's recorded SHA-256 after copying.
+        /// The recipe the stick was provisioned from. With it, images go on under the
+        /// names it gives them, the stick gets the public manifest that `status`,
+        /// `unlock` and the boot menu read and the checksum list the menu checks
+        /// against, and every image is checked after copying -- read back from the
+        /// stick. Without it the images are only copied.
         #[arg(long)]
         recipe: Option<PathBuf>,
     },
@@ -267,6 +273,38 @@ enum CliError {
     },
     #[error("recipe: {0}")]
     Manifest(#[from] oubliette_manifest::ManifestError),
+    /// A stick's public manifest, or the copy given with `--manifest`, did not parse.
+    ///
+    /// Not [`CliError::Manifest`], whose "recipe:" sent the reader to a recipe that
+    /// `status` and `unlock` never read, and which named no file at all.
+    #[error("{what} could not be read: {source}")]
+    StickManifest {
+        /// Which file, in words: the path given, or the file on which partition.
+        what: String,
+        source: oubliette_manifest::ManifestError,
+    },
+    /// The payload mounted and has no public manifest on it.
+    ///
+    /// Which is what a stick looks like between `provision` and `copy-images
+    /// --recipe`, or after `copy-images` without it: neither of those writes one. It
+    /// was reported as "probably not an oubliette stick", about a stick that is one,
+    /// with nothing said about the command that would fix it.
+    #[error(
+        "{partition} has no {name} on it, and nothing can read this stick without that \
+         file: it says how the stick is laid out.\n  \
+         `provision` does not write it, and neither does copy-images without --recipe. \
+         With the recipe this stick was provisioned from,\n    \
+         sudo oubliette copy-images --device {disk} --recipe <recipe>\n  \
+         writes it, and the checksum list beside the images, and checks the images \
+         already there; it copies nothing unless you also name images.{extra}"
+    )]
+    NoManifestOnStick {
+        partition: String,
+        disk: String,
+        name: &'static str,
+        /// A last line for the one command that has another way round it.
+        extra: &'static str,
+    },
     #[error("layout: {0}")]
     Layout(#[from] oubliette_layout::LayoutError),
     #[error(transparent)]
@@ -1443,9 +1481,20 @@ fn cmd_provision(
         println!("  {hex}");
         println!();
     }
+    // What comes next, rather than "write this to oubliette.toml", which is what this
+    // used to say: there is no way to write a file onto the exFAT payload without
+    // mounting it, and the command that does it -- and the checksum list beside the
+    // images -- is `copy-images --recipe`. Until it has run, `status` and `unlock`
+    // cannot read the stick.
+    println!("Next, copy the images on with the same recipe, which also writes this");
     println!(
-        "Write this to {} on the payload partition:",
+        "manifest onto the stick as {}, for `status`, `unlock` and the boot menu:",
         oubliette_manifest::PUBLIC_MANIFEST_NAME
+    );
+    println!(
+        "  sudo oubliette copy-images --device {} --recipe {} <images>",
+        device.display(),
+        recipe_path.display()
     );
     println!();
     print!("{}", result.public_manifest);
@@ -1539,26 +1588,64 @@ fn load_stick_manifest(
     override_path: Option<PathBuf>,
 ) -> Result<PublicManifest, CliError> {
     if let Some(p) = override_path {
-        return Ok(PublicManifest::from_toml(&read_to_string(&p)?)?);
+        return PublicManifest::from_toml(&read_to_string(&p)?).map_err(|source| {
+            CliError::StickManifest {
+                what: format!("the manifest {}", p.display()),
+                source,
+            }
+        });
     }
     // Read it off the stick. This mounts the exFAT payload, which needs root and a
     // kernel with exFAT support; --manifest stays available for the cases where
     // neither is true, and payload::PayloadError says which one is missing.
     let scratch = scratch::Scratch::namespaced("status").map_err(CliError::Scratch)?;
     let mount = payload::PayloadMount::open(device, scratch.dir())?;
-    let path = mount.path().join(oubliette_manifest::PUBLIC_MANIFEST_NAME);
-    let text = std::fs::read_to_string(&path).map_err(|source| CliError::Read {
-        path: format!(
-            "{} ({} is mounted, but the manifest is not on it, so this is probably \
-             not an oubliette stick)",
-            path.display(),
-            mount.device().display()
-        ),
+    let name = oubliette_manifest::PUBLIC_MANIFEST_NAME;
+    let path = mount.path().join(name);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::NoManifestOnStick {
+                partition: mount.device().display().to_string(),
+                disk: device.display().to_string(),
+                name,
+                extra: "",
+            });
+        }
+        Err(source) => {
+            return Err(CliError::Read {
+                path: format!("{name} on {}", mount.device().display()),
+                source,
+            });
+        }
+    };
+    let manifest = PublicManifest::from_toml(&text).map_err(|source| CliError::StickManifest {
+        what: format!("{name} on {}", mount.device().display()),
         source,
     })?;
-    let manifest = PublicManifest::from_toml(&text)?;
     mount.release()?;
     Ok(manifest)
+}
+
+/// What `status` adds to an error from reading the stick: the way round it that only
+/// `status` has, `--manifest`.
+fn for_status(e: CliError) -> CliError {
+    match e {
+        CliError::Payload(e) => CliError::StatusPayload(e),
+        CliError::NoManifestOnStick {
+            partition,
+            disk,
+            name,
+            ..
+        } => CliError::NoManifestOnStick {
+            partition,
+            disk,
+            name,
+            extra: "\n  Or, with a copy of the manifest -- `provision` printed it -- \
+                    pass --manifest <path> to read that instead.",
+        },
+        other => other,
+    }
 }
 
 fn cmd_copy_images(
@@ -1694,11 +1781,17 @@ fn cmd_copy_images(
 
     mount.release()?;
     println!();
-    println!(
-        "copied {} image(s), {} total",
-        copied.len(),
-        human(copied.iter().map(|(_, b)| b).sum())
-    );
+    if files.is_empty() {
+        // Only with --recipe, which is what makes naming no images allowed: the
+        // manifest and the checksum list were the point of the run.
+        println!("copied no images; the manifest and the checksum list are on the stick");
+    } else {
+        println!(
+            "copied {} image(s), {} total",
+            copied.len(),
+            human(copied.iter().map(|(_, b)| b).sum())
+        );
+    }
     Ok(())
 }
 
@@ -1740,10 +1833,7 @@ fn verify_images(
 }
 
 fn cmd_status(device: PathBuf, manifest: Option<PathBuf>) -> Result<(), CliError> {
-    let m = load_stick_manifest(&device, manifest).map_err(|e| match e {
-        CliError::Payload(e) => CliError::StatusPayload(e),
-        other => other,
-    })?;
+    let m = load_stick_manifest(&device, manifest).map_err(for_status)?;
     println!("stick:       {}", m.name);
     println!("format:      {}", m.format_version);
     println!("device:      {}", human(m.layout.device_bytes));
@@ -1820,16 +1910,23 @@ mod tests {
             oubliette_boot::generate(&manifest(vec![unknown]), &opts).unwrap(),
         ];
 
+        let mut all = Vec::new();
         for menu in &menus {
             let mut checked = Vec::new();
+            let mut after_colon = false;
             for line in menu.lines() {
-                // An instruction reads "... with: oubliette ...". The name also turns
-                // up in prose -- "the oubliette payload partition" -- which no colon
-                // precedes, so the colon is what tells the two apart.
+                // An instruction reads "... with: oubliette ...", or has the command
+                // on a line of its own after one ending in "with:" -- the checksum
+                // entry's are, being too long for one line of GRUB's console. The
+                // name also turns up in prose -- "the oubliette payload partition" --
+                // which no colon precedes, so the colon is what tells the two apart.
+                let led = std::mem::replace(&mut after_colon, line.trim_end().ends_with(":'"));
                 let Some(at) = line.find("oubliette ") else {
                     continue;
                 };
-                if !line[..at].trim_end().ends_with(':') {
+                let before = line[..at].trim_end();
+                let on_its_own = led && before.ends_with("echo '");
+                if !before.ends_with(':') && !on_its_own {
                     continue;
                 }
                 let command = line[at..].trim_end_matches(['\'', ' ']);
@@ -1845,7 +1942,74 @@ mod tests {
             // Each of these menus gives instructions, so one that yielded nothing to
             // check is the search being wrong, not the menu being clean.
             assert!(!checked.is_empty(), "no instruction found in:\n{menu}");
+            all.extend(checked);
         }
+        // Including the checksum entry's, which name copy-images with --recipe and no
+        // images: the form that writes the list onto a stick already filled.
+        assert!(
+            all.iter()
+                .any(|c| c == "oubliette copy-images --device <dev> --recipe <recipe>"),
+            "the checksum entry's instruction was not among those checked: {all:?}"
+        );
+    }
+
+    #[test]
+    fn a_damaged_manifest_is_named_and_not_called_a_recipe() {
+        /* `status` and `unlock` read no recipe, and a manifest that did not parse was
+         * reported as "recipe: could not parse TOML ...", naming no file: the reader
+         * was sent to edit a recipe that was fine. The --manifest branch returns
+         * before anything is mounted, so this needs no device. */
+        let dir = test_dir("bad-manifest");
+        let bad = dir.join("m.toml");
+        std::fs::write(
+            &bad,
+            "format_version = 1\nname = \"x\"\nvault_slots = 8\n[layout\n",
+        )
+        .unwrap();
+        let Err(err) = load_stick_manifest(Path::new("/dev/nonexistent"), Some(bad.clone())) else {
+            panic!("a damaged manifest parsed");
+        };
+        let text = err.to_string();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(!text.starts_with("recipe"), "{text}");
+        assert!(text.contains(&bad.display().to_string()), "{text}");
+    }
+
+    #[test]
+    fn a_stick_with_no_manifest_is_told_what_writes_one() {
+        /* Between `provision` and `copy-images --recipe` -- or after copy-images
+         * without it -- the payload has no manifest, and `status` and `unlock` said
+         * the stick was "probably not an oubliette stick", which it is, naming no way
+         * forward. The command the message names now is one this binary accepts as
+         * written, and `status`, which can read a copy instead, says so. */
+        let err = CliError::NoManifestOnStick {
+            partition: "/dev/sdb2".into(),
+            disk: "/dev/sdb".into(),
+            name: oubliette_manifest::PUBLIC_MANIFEST_NAME,
+            extra: "",
+        };
+        let text = err.to_string();
+        assert!(!text.contains("not an oubliette stick"), "{text}");
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("sudo oubliette "))
+            .unwrap_or_else(|| panic!("no command to run in: {text}"));
+        let words: Vec<&str> = line
+            .trim_start_matches("sudo ")
+            .split_whitespace()
+            .map(|w| if w.starts_with('<') { "x" } else { w })
+            .collect();
+        if let Err(e) = Cli::try_parse_from(&words) {
+            panic!("the message says to run {line:?}, which this binary refuses:\n{e}");
+        }
+        assert!(line.contains("--device /dev/sdb"), "{line}");
+        assert!(
+            !text.contains("--manifest"),
+            "unlock has no --manifest: {text}"
+        );
+        let status = for_status(err).to_string();
+        assert!(status.contains("--manifest <path>"), "{status}");
     }
 
     /// A directory of this test's own, removed on the way out.

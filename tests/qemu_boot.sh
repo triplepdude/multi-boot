@@ -308,6 +308,12 @@ if [ -f ($esp)/EFI/oubliette/oubliette.img ]; then
 else
     echo "OUBLIETTE-ARCHIVE-NOT-FOUND"
 fi
+if [ -e ($payload)/isos/test.iso ]; then
+    echo "OUBLIETTE-E-SEES-THE-IMAGE"
+fi
+if [ ! -e ($payload)/isos/sha256sums ]; then
+    echo "OUBLIETTE-E-MISSES-THE-LIST"
+fi
 PROBE
 MTOOLS_SKIP_CHECK=1 mcopy -o -i "${LOOP}p1" "$WORK/grub.cfg" ::/EFI/oubliette/grub.cfg \
     2>/dev/null || fail "could not write the probe back to the ESP"
@@ -362,6 +368,15 @@ grep -q "OUBLIETTE-ARCHIVE-FOUND" "$WORK/console.txt" ||
     fail "GRUB could not find the unlock archive at (\$esp)/EFI/oubliette/oubliette.img, so every encrypted-persistence entry would refuse to boot. What the firmware saw:
 $(grep -o 'OUBLIETTE-ESP-IS .\{0,40\}' "$WORK/console.txt" | head -1)"
 ok "\$esp still names the ESP after \$root is repointed, and the unlock archive is there"
+
+# The check entry asks `[ ! -e ... ]` before `[ ! -s ... ]`, to tell a stick that has
+# no checksum list from one whose list is empty: this payload has an image and no list,
+# so real GRUB has to see the one and miss the other, on the payload's own device.
+grep -q "OUBLIETTE-E-SEES-THE-IMAGE" "$WORK/console.txt" ||
+    fail "GRUB's -e did not find an image that is on the payload"
+grep -q "OUBLIETTE-E-MISSES-THE-LIST" "$WORK/console.txt" ||
+    fail "GRUB's -e found a checksum list that is not on the payload"
+ok "GRUB's -e tells a file on the payload from one that is not there"
 
 if grep -q "error:" "$WORK/console.txt"; then
     echo "note: the console contains an error line:" >&2

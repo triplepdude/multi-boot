@@ -172,6 +172,23 @@ ok "the payload is exFAT, on partition $PAYLOAD_NUM"
 # filesystem type instead of counting.
 grep -q 'payload' "$WORK/provision.log" || fail "provisioning never mentioned the payload"
 
+# ---------------------------------------------------------------- before the manifest
+
+# Provisioning writes no public manifest -- only `copy-images --recipe` puts one on the
+# payload -- so at this point `status` has nothing to read. It used to say the stick
+# was "probably not an oubliette stick", about one it had just watched being made,
+# and named nothing to run. It must fail, and say what writes the file.
+if "$OUBLIETTE" status --device "$LOOP" > "$WORK/status0.log" 2>&1; then
+    fail "status read a stick that has no manifest on it yet: $(cat "$WORK/status0.log")"
+fi
+for said in 'copy-images --device' '--recipe'; do
+    grep -q -- "$said" "$WORK/status0.log" ||
+        fail "status did not say what writes the missing manifest: $(cat "$WORK/status0.log")"
+done
+grep -q 'not an oubliette stick' "$WORK/status0.log" &&
+    fail "status still calls a freshly provisioned stick not an oubliette stick"
+ok "before copy-images --recipe, status says the manifest is missing and what writes it"
+
 # ---------------------------------------------------------------- copy-images
 
 # --force because these are valid ISO9660 but match no known boot recipe, which
@@ -232,6 +249,19 @@ read_bytes=$(((read_after - read_before) * 512))
     fail "copy-images verified the images without reading them back from the stick: \
 $read_bytes bytes were read from $LOOP while it ran, against $image_bytes bytes of images"
 ok "the verification read the images back from the stick, not from memory"
+
+# With the recipe and no images, copy-images writes the manifest and the checksum
+# list and checks what is already there -- the way to finish a stick whose images were
+# copied without --recipe, which before needed every image named and copied again.
+"$OUBLIETTE" copy-images --device "$LOOP" --recipe "$WORK/recipe.toml" \
+    > "$WORK/copy-none.log" 2>&1 ||
+    { cat "$WORK/copy-none.log" >&2; fail "copy-images --recipe with no images failed"; }
+for image in alpha.iso beta-renamed.iso; do
+    grep -q "ok *$image" "$WORK/copy-none.log" ||
+        fail "copy-images --recipe with no images did not check $image, already there: \
+$(cat "$WORK/copy-none.log")"
+done
+ok "copy-images --recipe with no images checks the images already on the stick"
 
 # ---------------------------------------------------------------- read it back
 
