@@ -1534,8 +1534,13 @@ struct ScanState {
     /// Whether the disks attached at the first look have been sent for reading.
     started: bool,
     /// Each identity seen at the first look, and whether it carries the image: `None`
-    /// while its read is still out.
+    /// until a read of it has come back.
     disks: HashMap<Identity, Option<bool>>,
+    /// How many reads of each identity are still out. Two disks can share one: two
+    /// sticks of a make and size that report no serial, or the same one. Each is read,
+    /// and until both have answered a "no" from one of them is not the identity's
+    /// answer -- the other may be the medium.
+    pending: HashMap<Identity, usize>,
 }
 
 /// What the scan knows now, under the names the kernel gives the disks now.
@@ -1598,10 +1603,12 @@ impl MediumScan {
                 for (name, id) in &present {
                     // Two disks with one identity are one entry, read twice; either
                     // read saying "the image" makes the identity one that carries it.
-                    if st.disks.contains_key(id) {
-                        continue;
-                    }
-                    st.disks.insert(id.clone(), None);
+                    // Both are read. This used to skip the second, so the answer was
+                    // whichever twin /sys/block listed first: the blank one first, and
+                    // the medium itself went unidentified -- under `toram`, without the
+                    // caution that writing it costs the installer.
+                    st.disks.entry(id.clone()).or_insert(None);
+                    *st.pending.entry(id.clone()).or_insert(0) += 1;
                     to_read.push((name.clone(), id.clone()));
                 }
             }
@@ -1618,7 +1625,7 @@ impl MediumScan {
         loop {
             let still_out = present
                 .iter()
-                .any(|(_, id)| matches!(st.disks.get(id), Some(None)));
+                .any(|(_, id)| st.pending.get(id).is_some_and(|n| *n > 0));
             if !still_out {
                 break;
             }
@@ -1636,9 +1643,13 @@ impl MediumScan {
 
         let mut media = Media::default();
         for (name, id) in present {
+            let out = st.pending.get(&id).is_some_and(|n| *n > 0);
             match st.disks.get(&id) {
                 Some(Some(true)) => media.carrying.push(name),
+                // Nothing back yet; or a "no" while a twin's read is still out, which
+                // may yet say yes.
                 Some(None) => media.unread.push(name),
+                Some(Some(false)) if out => media.unread.push(name),
                 // Not the image, or a disk that was not here at the first look.
                 Some(Some(false)) | None => {}
             }
@@ -1661,9 +1672,13 @@ impl MediumScan {
         let shared = Arc::clone(&self.shared);
         let read = move || {
             let carries = carries_image(&path, sector, &volid);
-            let mut st = lock(&shared.state);
-            let known = st.disks.entry(id).or_insert(None);
+            let mut guard = lock(&shared.state);
+            let st = &mut *guard;
+            let known = st.disks.entry(id.clone()).or_insert(None);
             *known = Some(known.unwrap_or(false) || carries);
+            if let Some(out) = st.pending.get_mut(&id) {
+                *out = out.saturating_sub(1);
+            }
             shared.done.notify_all();
         };
         if std::thread::Builder::new()
@@ -3660,6 +3675,40 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success(), "mkfifo {}", at.display());
+    }
+
+    #[test]
+    fn twin_sticks_are_both_read_and_the_medium_is_found_in_either_order() {
+        /* Two sticks of one make and size, reporting no serial, are one identity. The
+         * first look read only the first of them that /sys/block listed, so with the
+         * blank twin first the medium was never read, and the identity was recorded
+         * as not carrying the image. Directory order cannot be chosen here, so both
+         * orders are set up -- the medium as sdb, and as sdc -- and whichever one the
+         * listing puts second, both twins must come back as carrying it, since they
+         * cannot be told apart. */
+        for medium in ["sdb", "sdc"] {
+            let f = Fixture::new(&format!("scan-twins-{medium}"));
+            f.disk("sdb", 1 << 21, true, "Generic Flash");
+            f.disk("sdc", 1 << 21, true, "Generic Flash");
+            let dev = f.root.join("dev");
+            std::fs::create_dir_all(&dev).unwrap();
+            for name in ["sdb", "sdc"] {
+                if name == medium {
+                    iso_with_volid(&dev.join(name), "OUBLIETTE");
+                } else {
+                    std::fs::write(dev.join(name), vec![0u8; 17 * 2048]).unwrap();
+                }
+            }
+            let scan = MediumScan::new(&f.root, &dev, "OUBLIETTE");
+            assert_eq!(
+                scan.media(Duration::from_secs(5)),
+                Media {
+                    carrying: vec!["sdb".to_string(), "sdc".to_string()],
+                    unread: vec![],
+                },
+                "the medium as {medium} went unidentified beside its twin"
+            );
+        }
     }
 
     #[test]
