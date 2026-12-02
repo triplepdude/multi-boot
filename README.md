@@ -72,7 +72,7 @@ Per-OS encryption is a first-class choice — one container per operating system
 passphrase surrendered for one reveals nothing about the others — as is a single shared
 container, or none.
 
-The list is 72 systems, 505 MB to 8.7 GB, grouped by initramfs family and filterable by
+The list is 72 systems, 523 MB to 8.7 GB, grouped by initramfs family and filterable by
 what they are for. Ubuntu and its flavors, Linux Mint, Zorin, Trisquel, PureOS; Debian's
 eight desktops, Kali Linux, Parrot OS, Tails, LMDE, Devuan, Refracta; Fedora Workstation
 and eleven of its spins, AlmaLinux, Rocky and Nobara; Arch, Omarchy and CachyOS; and,

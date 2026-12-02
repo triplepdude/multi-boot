@@ -199,7 +199,7 @@ tags = ["desktop", "creative"]
 [[os]]
 id = "edubuntu-26.04.1"
 name = "Edubuntu 26.04.1 LTS"
-description = "Ubuntu with educational software preinstalled. 8 GB, the largest image here."
+description = "Ubuntu with educational software preinstalled. 7.9 GB, among the largest images here."
 recipe = "casper"
 url = "https://cdimage.ubuntu.com/edubuntu/releases/26.04.1/release/edubuntu-26.04.1-desktop-amd64.iso"
 bytes = 7943991296
@@ -557,7 +557,7 @@ extra_cmdline = "apm=power-off live-media-path=/live/grml-full-amd64/ bootid=grm
 [[os]]
 id = "grml-small-2026.09"
 name = "grml 2026.09 (small)"
-description = "The same rescue system with the large tools left out. 674 MB, which makes it the smallest image here."
+description = "The same rescue system with the large tools left out. 674 MB, among the smallest images here."
 recipe = "live-boot"
 url = "https://download.grml.org/grml-small-2026.09-amd64.iso"
 bytes = 674566144
@@ -659,7 +659,7 @@ tags = ["rescue", "lightweight", "no-systemd"]
 [[os]]
 id = "refracta-13.3-xfce"
 name = "Refracta 13.3 Xfce"
-description = "The same with Xfce. 1.6 GB, and no systemd."
+description = "Refracta, a Devuan-based live system, with Xfce. 1.6 GB, and no systemd."
 recipe = "live-boot"
 url = "https://get.refracta.org/files/stable/refracta_13.3_xfce_amd64-20260501_1208.iso"
 bytes = 1607467008
@@ -689,7 +689,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Workstati
 bytes = 2851612672
 sha256 = "1620295f6a00c27c3208f0c00b8ece4eab1ec69b9002152d97488bf26a426ddf"
 website = "https://fedoraproject.org/workstation/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop"]
 
 [[os]]
@@ -701,7 +701,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/KDE/x86_6
 bytes = 3368683520
 sha256 = "c8295961d4c41adbf785a31a17c21a971d3b7415fda72dcad0c11c49577bf03a"
 website = "https://fedoraproject.org/kde/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop"]
 
 [[os]]
@@ -713,7 +713,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86
 bytes = 2928986112
 sha256 = "55ea8cb52ac16e62f436e37f9fdb4e978d7b9f75814a9d42e8b69d05e3b496ad"
 website = "https://fedoraproject.org/spins/xfce/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop", "lightweight"]
 
 [[os]]
@@ -725,7 +725,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86
 bytes = 3263983616
 sha256 = "fa2dc8d20357d0bd4443b724617498802d3ed772e2f154d3d3690e711595a74b"
 website = "https://fedoraproject.org/spins/cinnamon/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop"]
 
 [[os]]
@@ -737,19 +737,19 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86
 bytes = 3252639744
 sha256 = "fe868ae4e85494c9d6c1be0dca69fb4d8b8b4fce657563731ecea21c6ff909bf"
 website = "https://fedoraproject.org/spins/mate/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop", "lightweight"]
 
 [[os]]
 id = "fedora-44-lxqt"
 name = "Fedora LXQt 44"
-description = "Fedora with LXQt. 2.4 GB, the smallest Fedora image here."
+description = "Fedora with LXQt. 2.4 GB, among the smaller Fedora images here."
 recipe = "dracut"
 url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86_64/iso/Fedora-LXQt-Live-44-1.7.x86_64.iso"
 bytes = 2443081728
 sha256 = "019c11c72df9f4fb47b1524c9d55541c09f7658d54507bc30197729bcd5f7245"
 website = "https://fedoraproject.org/spins/lxqt/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop", "lightweight"]
 
 [[os]]
@@ -761,7 +761,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86
 bytes = 2574581760
 sha256 = "b30d73a6f687790cd4b43c8910db99d5c93f557d45b91306b356d633f77a1c4a"
 website = "https://fedoraproject.org/spins/lxde/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop", "lightweight"]
 
 [[os]]
@@ -773,7 +773,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86
 bytes = 3084500992
 sha256 = "b6298c8a99530b8a923f43b2bf6fa89065465dee9a00cb6952b10eea45f43592"
 website = "https://fedoraproject.org/spins/budgie/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop"]
 
 [[os]]
@@ -785,7 +785,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86
 bytes = 3166636032
 sha256 = "86ed49a1f0c32ab3e19846b692b0a1b35fa827154069f32b1ec0e08d42bb20e6"
 website = "https://fedoraproject.org/spins/cosmic/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop"]
 
 [[os]]
@@ -797,7 +797,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86
 bytes = 2397937664
 sha256 = "d18c6e88661ebf86f99cf939b804c7ad51fdcb4f591f6c732e027d2a418b1f05"
 website = "https://fedoraproject.org/spins/sway/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop", "lightweight"]
 
 [[os]]
@@ -809,7 +809,7 @@ url = "https://download.fedoraproject.org/pub/fedora/linux/releases/44/Spins/x86
 bytes = 2450966528
 sha256 = "f2647f8604e0be0cacc70a2725a99764bd4af4f22fabe4304f6817e246e80964"
 website = "https://fedoraproject.org/spins/i3/"
-released = "2026-10"
+released = "2026-04"
 tags = ["desktop", "lightweight"]
 
 [[os]]

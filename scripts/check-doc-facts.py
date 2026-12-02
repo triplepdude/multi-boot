@@ -69,6 +69,38 @@ def catalog_count() -> int:
     return len(re.findall(r"^\[\[os\]\]$", text, re.M))
 
 
+def catalog_size_range() -> tuple[str, str]:
+    """The smallest and the largest image in the shipped catalog, as the prose says them:
+    whole megabytes and gigabytes to one decimal, in the decimal units a stick's box
+    uses."""
+    sizes = [
+        int(n)
+        for n in re.findall(r"^bytes = (\d+)$", (REPO / CATALOG).read_text(encoding="utf-8"), re.M)
+    ]
+    return f"{round(min(sizes) / 1e6)} MB", f"{max(sizes) / 1e9:.1f} GB"
+
+
+def size_range_is_current() -> list[str]:
+    """README and INSTALLING say what the images range from and to, and the catalog
+    moved under them: re-pinning Clonezilla to 3.3.5-3 made the smallest 523 MB, and
+    both still said 505. Every "<n> MB to <n> GB" in them is checked against the
+    catalog, so a sentence that is reworded around it fails rather than passing."""
+    low, high = catalog_size_range()
+    want = f"{low} to {high}"
+    problems = []
+    for name in ("README.md", "docs/INSTALLING.md"):
+        text = (REPO / name).read_text(encoding="utf-8")
+        found = re.findall(r"\b\d+ MB to \d+(?:\.\d)? GB\b", text)
+        if not found:
+            problems.append(f"{name}: should say the images range '{want}'")
+        problems.extend(
+            f"{name}: says the images range '{f}', and the catalog's run '{want}'"
+            for f in found
+            if f != want
+        )
+    return problems
+
+
 def http_server_lines() -> int:
     """Lines of the hand-written HTTP server, with its tests excluded.
 
@@ -632,6 +664,7 @@ def main() -> int:
     problems.extend(boot_scripts_are_shipped())
     problems.extend(http_server_size_is_roughly_right())
     problems.extend(build_knobs_are_documented())
+    problems.extend(size_range_is_current())
 
     print(f"Cargo.lock: {third} third-party crates, {total} entries")
     print(f"{CATALOG}: {systems} operating systems")
@@ -654,6 +687,7 @@ def main() -> int:
     print("checked that every file under boot/initramfs reaches an initramfs, and every one the documents name exists")
     print("checked the HTTP server's quoted size against the file, in both documents")
     print("checked the image's build-options table against what build.sh defaults")
+    print("checked the images' size range, %s to %s, against the catalog" % catalog_size_range())
     print("the documentation agrees with the repository")
     return 0
 

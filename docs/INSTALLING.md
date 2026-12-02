@@ -211,7 +211,7 @@ network, then switch back with Alt+F1. A missing network is not a dead end: the
 "use an image you already have" box takes a path to an ISO on any disk the machine can
 read, which is also how you install something not in the catalog.
 
-**On the catalog.** 72 systems are on offer, 505 MB to 8.7 GB, grouped by initramfs
+**On the catalog.** 72 systems are on offer, 523 MB to 8.7 GB, grouped by initramfs
 family: 26 in the Ubuntu family, 22 in the Debian family, 20 Fedora and RHEL, and 4
 Arch. Everything that boots from an ISO file at all belongs to one of those four; see
 [the boot chain](BOOT-CHAIN.md) for why that is the division that matters.
