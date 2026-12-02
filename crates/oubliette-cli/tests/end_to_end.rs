@@ -425,8 +425,17 @@ fn a_run_refuses_a_device_another_run_already_holds() {
     // The first 4 MiB: the partition table and everything before the first partition,
     // which is what a run touches first. Reading the whole gigabyte twice to say the
     // same thing would be slower for no more certainty.
+    //
+    // Filled with something first. The image is sparse, so it reads as zeros, and the
+    // first thing a run does to a device -- `sgdisk --zap-all` -- writes zeros: a run
+    // that zapped the table before it was refused left these bytes exactly as they
+    // were, and this test passed with the claim moved below the wipe, which is the one
+    // thing it is here to catch.
     const HEAD: usize = 4 * 1024 * 1024;
+    let seed: Vec<u8> = (0..HEAD).map(|i| (i % 251) as u8 | 0x80).collect();
+    oubliette_cli::device::write_at(loop_dev.path(), 0, &seed).expect("seed the head");
     let before = oubliette_cli::device::read_at(loop_dev.path(), 0, HEAD).expect("read before");
+    assert!(before == seed, "the seed did not reach the device");
 
     let scratch = scratch::Scratch::namespaced("e2e-claimed").expect("scratch");
     let helper = scratch
@@ -557,8 +566,9 @@ fn provisions_a_stick_and_unlocks_every_role() {
     // The vault on the device matches what provisioning built, and announces nothing.
     let on_device =
         device::read_at(&persistence_dev, 0, provisioned.vault.len()).expect("read the vault back");
-    assert_eq!(
-        on_device, provisioned.vault,
+    // Not `assert_eq!`, which would print both 16 MiB vaults on failure.
+    assert!(
+        on_device == provisioned.vault,
         "the vault on the device differs from the plan"
     );
     assert!(
@@ -667,8 +677,9 @@ fn provisions_a_stick_and_unlocks_every_role() {
             rw.extent, ro.extent,
             "the two passphrases must open the same volume"
         );
-        assert_ne!(
-            rw.header, ro.header,
+        // Not `assert_ne!`, which would print both headers, megabytes each, on failure.
+        assert!(
+            rw.header != ro.header,
             "both slots sealed the same header, so each copy names both passphrases"
         );
 
@@ -931,7 +942,6 @@ fn a_duress_unlock_revokes_the_other_passphrases_on_the_device() {
         "the real passphrase should work before duress"
     );
 
-    // Apply the duress action exactly as unlock() would, writing it back to the device.
     let found = oubliette_vault::probe_all(
         &vault,
         &oubliette_vault::Unlocker::derive(b"panic-passphrase", keying).expect("derive"),
@@ -939,22 +949,57 @@ fn a_duress_unlock_revokes_the_other_passphrases_on_the_device() {
     .expect("probe")
     .expect("duress passphrase should open a slot");
     assert_eq!(found.role, Role::Duress);
-    let action = unlock::plan_action(&found, manifest.vault_slots, false);
-    assert!(action.open, "duress must still open a volume");
+
+    // The duress unlock itself: `oubliette unlock`'s own code, with a real runner, which
+    // scrubs the other slots, writes the vault back and opens the volume. This test
+    // used to apply the action by hand -- plan_action, revoke, write_at -- "exactly as
+    // unlock() would", so a change that stopped `unlock` writing the scrubbed vault
+    // back, or that called a write that never happened durable, passed every test, and
+    // the real passphrase kept working after a coerced unlock from a running system.
+    let scratch = scratch::Scratch::namespaced("e2e-duress-unlock").expect("scratch");
+    let mapper = format!("oubliette-e2e-duress-{}", std::process::id());
+    let mut said = Vec::new();
+    let mut progress = |s: &str| said.push(s.to_string());
+    let mut opts = unlock::Options {
+        mapper_name: mapper.clone(),
+        force_read_only: false,
+        scratch: &scratch,
+        progress: &mut progress,
+    };
+    let outcome = unlock::unlock(
+        &mut Sys::new(Live),
+        &manifest,
+        &Zeroizing::new(b"panic-passphrase".to_vec()),
+        &persistence_dev,
+        &mut opts,
+    );
+    // Closed before anything is asserted, so a failure below leaves no mapping behind:
+    // what is under test is what the unlock left on the device.
+    let _ = Sys::new(Live).luks_close(&mapper);
+    let outcome = outcome.expect("the duress passphrase unlocks its volume");
+    assert_eq!(outcome.slot, found.slot, "{said:?}");
+    assert!(outcome.mapper.is_some(), "duress must still open a volume");
     assert!(
-        !action.scrub.contains(&found.slot),
+        !outcome.scrubbed.is_empty(),
+        "a duress unlock scrubbed nothing"
+    );
+    assert!(
+        !outcome.scrubbed.contains(&found.slot),
         "duress scrubbed its own slot"
     );
-
-    let mut scrubbed = vault.clone();
-    let duress = oubliette_vault::Unlocker::derive(b"panic-passphrase", keying).expect("derive");
-    unlock::revoke(&mut scrubbed, &duress, &found, &action.scrub).expect("revoke");
-    device::write_at(&persistence_dev, 0, &scrubbed).expect("write the scrubbed vault");
+    assert_eq!(
+        outcome.scrub_durable,
+        Some(true),
+        "the scrubbed vault was not written back and synced"
+    );
 
     // After: re-read from the device, not from memory.
     let after = unlock::read_vault(&persistence_dev, &manifest).expect("re-read vault");
-    assert_eq!(
-        after, scrubbed,
+    // `assert!` and not `assert_ne!`, which on failure prints both 16 MiB vaults in
+    // Debug form: seventy megabytes of numbers that flooded the VM's serial console
+    // and drowned the test result the harness reads.
+    assert!(
+        after != vault,
         "the scrubbed vault did not reach the device"
     );
     assert!(
