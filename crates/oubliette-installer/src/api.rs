@@ -1305,6 +1305,44 @@ mod tests {
     }
 
     #[test]
+    fn the_disk_list_the_page_gets_carries_no_serial_numbers() {
+        /* The server keeps each disk's serial, to tell two sticks of one model apart
+         * before the wipe; the page shows size and model and has no use for it. */
+        let mut stick = crate::disks::Disk {
+            path: "/dev/oubliette-test-sdz".into(),
+            name: "oubliette-test-sdz".into(),
+            bytes: 32 * 1024 * 1024 * 1024,
+            model: "ACME Stick".into(),
+            removable: true,
+            rotational: false,
+            blocked: None,
+            caution: None,
+            serials: Vec::new(),
+        };
+        stick.serials = vec!["4C530001010101101234".into()];
+        let app = Arc::new(
+            App::new(
+                catalog(),
+                std::env::temp_dir().join("oubliette-api-serials"),
+            )
+            .with_disks(vec![stick]),
+        );
+        let req = Request {
+            method: "GET".into(),
+            path: "/api/disks".into(),
+            ..Default::default()
+        };
+        let res = route(&app, &req);
+        assert_eq!(res.status, 200);
+        let crate::http::Body::Bytes(body) = res.body else {
+            panic!("expected a fixed body")
+        };
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("ACME Stick"), "{text}");
+        assert!(!text.contains("4C530001010101101234"), "{text}");
+    }
+
+    #[test]
     fn an_unknown_endpoint_is_a_404_not_a_panic() {
         let app = app();
         let req = Request {

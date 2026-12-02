@@ -433,12 +433,27 @@ fn check_target(
 /// Whether the disk now at a path is still the one that was confirmed.
 ///
 /// A kernel name is not an identity: unplug `/dev/sdb` and plug something else in, and
-/// the newcomer can be handed the name the one that left gave up. Size and model are
-/// what sysfs offers without opening the device, and a disagreement in either means
-/// this is the confirmed disk in name only.
+/// the newcomer can be handed the name the one that left gave up. Size, model and --
+/// where sysfs has one -- the device's own serial are what can be read without opening
+/// it, and a disagreement in any of them means this is the confirmed disk in name only.
+/// Size and model alone passed a stick's twin from the same multipack; the serial tells
+/// them apart, and where either disk has none the other two still decide.
 fn same_disk(was: &crate::disks::Disk, now: &crate::disks::Disk) -> Result<(), String> {
-    if was.bytes == now.bytes && was.model == now.model {
+    let serial_differs = !was.serials.is_empty()
+        && !now.serials.is_empty()
+        && !was.serials.iter().any(|s| now.serials.contains(s));
+    if was.bytes == now.bytes && was.model == now.model && !serial_differs {
         return Ok(());
+    }
+    if serial_differs {
+        return Err(format!(
+            "{} is not the disk that was confirmed any more: it is another {} of {}, \
+             whose serial number is not the confirmed one's. Nothing was written. Start \
+             again.",
+            now.path,
+            now.model,
+            human(now.bytes),
+        ));
     }
     Err(format!(
         "{} is not the disk that was confirmed any more: it was {} of {}, and is now \
@@ -1578,6 +1593,7 @@ mod tests {
             rotational: false,
             blocked: None,
             caution: None,
+            serials: Vec::new(),
         }
     }
 
@@ -1750,6 +1766,33 @@ mod tests {
     fn the_same_disk_is_accepted() {
         let d = disk("/dev/sdb", 32 * 1024 * 1024 * 1024, "ACME Stick");
         assert_eq!(same_disk(&d, &d.clone()), Ok(()));
+    }
+
+    #[test]
+    fn a_twin_of_the_confirmed_stick_is_refused_by_its_serial() {
+        /* Two sticks from one multipack: same size, same model, and the second plugged
+         * in under the name the first gave up. Size and model passed it as the one
+         * confirmed. Where both have a serial, the serial decides; where either has
+         * none, size and model still do, as before. */
+        let mut was = disk("/dev/sdb", 32 * 1024 * 1024 * 1024, "ACME Stick");
+        was.serials = vec!["4C530001010101101234".into()];
+        let mut twin = was.clone();
+        twin.serials = vec!["4C530001010101105678".into()];
+        let Err(why) = same_disk(&was, &twin) else {
+            panic!("a stick's twin passed for it");
+        };
+        assert!(
+            why.contains("serial") && why.contains("Nothing was written"),
+            "{why}"
+        );
+        assert_eq!(same_disk(&was, &was.clone()), Ok(()));
+        let mut silent = was.clone();
+        silent.serials = Vec::new();
+        assert_eq!(
+            same_disk(&was, &silent),
+            Ok(()),
+            "no serial to compare is not a refusal"
+        );
     }
 
     #[test]

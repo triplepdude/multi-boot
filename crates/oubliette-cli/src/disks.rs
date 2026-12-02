@@ -394,6 +394,15 @@ pub struct Disk {
     /// Separate from `blocked` because the two need opposite treatment. A blocked disk
     /// is not selectable; this one is, with the cost on screen beside it.
     pub caution: Option<String>,
+    /// What sysfs says identifies the device itself -- a USB stick's serial, an NVMe or
+    /// SCSI wwid, an SD card's cid -- sorted, and empty where it says nothing.
+    ///
+    /// For telling apart two disks of one model and size, which is what a multipack of
+    /// sticks is: the installer's check before the wipe compared only those two, so a
+    /// stick pulled during the downloads and its twin plugged in under the same kernel
+    /// name passed as the one confirmed. Not sent to the page, which has no use for it.
+    #[serde(skip_serializing)]
+    pub serials: Vec<String>,
 }
 
 impl Disk {
@@ -588,6 +597,7 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
             })
         });
         disks.push(Disk {
+            serials: identity(sys, &name).serials,
             path: format!("/dev/{name}"),
             bytes: sectors * SYSFS_SECTOR,
             model: if label.is_empty() {
@@ -3376,6 +3386,20 @@ mod tests {
     #[test]
     fn a_missing_sysfs_is_an_empty_list_not_a_crash() {
         assert!(enumerate(Path::new("/nonexistent-sysfs"), InUse::mounted("")).is_empty());
+    }
+
+    #[test]
+    fn a_listed_disk_carries_its_serial() {
+        /* The installer's check before the wipe tells two sticks of one model apart by
+         * this, so it has to be filled in by the same listing the check reads -- from
+         * the USB device four levels above the SCSI unit, where a stick keeps it. That
+         * it is not sent to the page is the installer's test of /api/disks. */
+        let f = Fixture::new("serials");
+        f.disk("sdb", 1 << 21, true, "Stick")
+            .usb_serial("sdb", "1-1", "4C530001010101101234");
+        let disks = enumerate(&f.root, InUse::default());
+        let sdb = disks.iter().find(|d| d.name == "sdb").expect("listed");
+        assert_eq!(sdb.serials, vec!["4C530001010101101234".to_string()]);
     }
 
     #[test]
