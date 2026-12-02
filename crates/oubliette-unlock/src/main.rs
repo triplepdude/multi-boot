@@ -460,10 +460,14 @@ mod tests {
             "prompt.sh discards the helper's stderr again, so every boot failure looks \
              like a wrong passphrase"
         );
+        /* stderr is taken in a command substitution now, so that the loop can put it on
+         * plymouth's splash as well as the console: `2>&1` first, pointing stderr at
+         * the substitution, then `> /dev/null` for stdout. The other order would send
+         * both to /dev/null, which is the line refused above. */
         assert!(
-            runnable.contains("--mapper \"$_oubliette_mapper\" > /dev/null"),
-            "prompt.sh no longer discards the helper's stdout, which is the \
-             /dev/mapper line nothing there needs"
+            runnable.contains("--mapper \"$_oubliette_mapper\" 2>&1 > /dev/null"),
+            "prompt.sh no longer keeps the helper's stderr while discarding its stdout, \
+             the /dev/mapper line nothing there needs"
         );
 
         // 3. The document does not claim otherwise. Matched on the shape of the claim
