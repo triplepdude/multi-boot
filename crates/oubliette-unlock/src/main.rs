@@ -51,6 +51,16 @@ use oubliette_unlock::device;
 use oubliette_vault::{Keying, Role, Unlocker};
 use zeroize::Zeroizing;
 
+/// The exit status for "the passphrase was right, and this initramfs cannot map the
+/// container": no cryptsetup in it, as on Fedora's live initrd and Debian's. The
+/// hooks' prompt loop stops asking when it sees this; see prompt.sh. Wrong passphrases
+/// exit 1, as every other failure does.
+///
+/// Reached only after the vault was probed and, for a duress passphrase, scrubbed, so
+/// it says nothing about which passphrase was typed: a duress passphrase and the real
+/// one end here the same way on such a system.
+const CANNOT_MAP: u8 = 3;
+
 /// What the caller asked for.
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -264,15 +274,25 @@ fn run(args: &Args) -> Result<ExitCode, String> {
 
             let mapper = args.mapper.clone().unwrap_or_else(|| cfg.mapper.clone());
             let read_only = args.read_only || found.role == Role::ReadOnly;
-            device::open_container(
+            match device::open_container(
                 &persistence,
                 &found.extent,
                 &found.header,
                 &mapper,
                 &passphrase,
                 read_only,
-            )
-            .map_err(|e| e.to_string())?;
+            ) {
+                Ok(()) => {}
+                // Said with its own status, because asking again cannot help: the
+                // passphrase opened its slot, and this initramfs has no cryptsetup.
+                // prompt.sh stops on CANNOT_MAP instead of spending two more prompts,
+                // each an Argon2id derivation, on the same answer.
+                Err(e @ device::DeviceError::NoCryptsetup) => {
+                    eprintln!("oubliette-unlock: {e}");
+                    return Ok(ExitCode::from(CANNOT_MAP));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
             println!("/dev/mapper/{mapper}");
             Ok(ExitCode::SUCCESS)
         }
@@ -617,6 +637,26 @@ mod tests {
             "the real passphrase survived the scrub"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_prompt_loop_stops_on_the_status_this_exits_with_when_it_cannot_map() {
+        // prompt.sh stops asking when the helper exits CANNOT_MAP. The number is written
+        // out in the shell, so it is held to the constant here: a change to one alone
+        // would have the loop re-prompting at full Argon2id cost again, or giving up on
+        // a wrong passphrase. Mutation: changing either side fails this.
+        let prompt = include_str!("../../../boot/initramfs/prompt.sh");
+        assert!(
+            prompt.contains(&format!(
+                "if [ \"$_oubliette_status\" = {CANNOT_MAP} ]; then"
+            )),
+            "prompt.sh does not stop on {CANNOT_MAP}"
+        );
+        assert_ne!(
+            CANNOT_MAP, 1,
+            "1 is every other failure, a wrong passphrase among them"
+        );
+        assert_ne!(CANNOT_MAP, 2, "2 is a usage error");
     }
 
     #[test]

@@ -130,11 +130,23 @@ oubliette_unlock_loop() {
                 --mapper "$_oubliette_mapper" > /dev/null; then
             unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try
             return 0
+        else
+            _oubliette_status=$?
+        fi
+        # 3 is the helper's CANNOT_MAP: the passphrase was right and this initramfs
+        # cannot map the container -- no cryptsetup, as in Fedora's live initrd and
+        # Debian's. Asking again would spend another Argon2id derivation on the same
+        # answer, and the helper has already said why on stderr, so the loop stops.
+        if [ "$_oubliette_status" = 3 ]; then
+            unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try \
+                _oubliette_status
+            return 1
         fi
         _oubliette_try=$((_oubliette_try + 1))
     done
 
-    unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try
+    unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try \
+        _oubliette_status
     return 1
 }
 

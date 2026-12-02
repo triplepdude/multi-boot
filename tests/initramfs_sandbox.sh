@@ -603,6 +603,20 @@ session's persistence, not the session."
 [ "$(sed -n 3p /tmp/stub-stdin)" = "three" ] || fail "the third attempt sent the wrong line"
 ok "a refused passphrase is retried three times, each with the next line typed"
 
+# A passphrase that opened its slot on a system that cannot map the container -- no
+# cryptsetup in the initramfs, as on Fedora's and Debian's live initrds. The helper says
+# why and exits 3, and asking again would cost another Argon2id derivation for the same
+# answer, so the loop stops after the one prompt.
+reset_stub 3
+run_hook < /tmp/three
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status when the container could not be mapped"
+[ "$(prompts)" = "1" ] ||
+    fail "a passphrase the helper could not map drew $(prompts) prompts, expected 1: \
+each further one is another Argon2id derivation for the same answer"
+[ "$(wc -l < /tmp/stub-argv | tr -d ' ')" = "1" ] ||
+    fail "the helper was called $(wc -l < /tmp/stub-argv) times after it said it cannot map"
+ok "a passphrase this system cannot map is asked for once, not three times"
+
 # --- the casper hook waits for the stick -------------------------------------------
 #
 # ORDER puts the hook first in the premount stage, and casper runs that stage before
