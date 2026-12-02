@@ -344,6 +344,36 @@ enum CliError {
         path: String,
         source: std::io::Error,
     },
+    /// `boot-install` named a disk the running system is using.
+    ///
+    /// Not provisioning's [`provision::ProvisionError::DiskInUse`], which it used to
+    /// pass through: that one explains a partition-table rewrite boot-install never
+    /// does -- it writes four files onto partition 1 -- and the two-stick rule of an
+    /// install, and tells the reader to unmount what, for a live session running from
+    /// that very stick, cannot be unmounted.
+    #[error(
+        "{path} is in use by the running system: {why}\n  \
+         boot-install replaces the boot files on its first partition, which nothing \
+         may do to a disk that is in use. If you meant another disk, `lsblk` lists \
+         them. If something of yours is mounted from this one, unmount it and try \
+         again; if this is the stick the running system booted from, update it from \
+         another machine.\n  \
+         Nothing was written."
+    )]
+    BootInstallInUse { path: String, why: String },
+    /// `boot-install` named the installer's own disk.
+    ///
+    /// Provisioning's refusal, which this passed through, ended "Pass
+    /// --overwrite-installer to do it anyway", and boot-install has no such flag:
+    /// following the advice got clap's "unexpected argument".
+    #[error(
+        "{path} is the disk the installer booted from, not a stick of yours: {cost}\n  \
+         boot-install updates the boot chain of a provisioned stick, and has no way to \
+         write over the installer. To turn this disk into a stick, provision it: \
+         oubliette provision --recipe <recipe> --device {path} --overwrite-installer\n  \
+         Nothing was written."
+    )]
+    BootInstallOverInstaller { path: String, cost: String },
     /// A catalog signing or verification step failed.
     ///
     /// Rendered bare because the inner message already names what went wrong -- the
@@ -800,7 +830,8 @@ fn cmd_boot_install(
         oubliette_cli::disks::committed_here().in_use(),
         &device,
         false,
-    )?;
+    )
+    .map_err(for_boot_install)?;
 
     // And the helper, resolved and turned into an archive and thrown away, before the
     // disk is so much as read: the pre-flight provisioning makes before its first
@@ -1625,6 +1656,24 @@ fn load_stick_manifest(
     })?;
     mount.release()?;
     Ok(manifest)
+}
+
+/// A refusal from `provision::refuse_a_disk_in_use`, in `boot-install`'s words.
+///
+/// The decision is provisioning's -- one module says what is in use, for every path
+/// that writes a disk -- but two of its messages describe provisioning: see
+/// [`CliError::BootInstallInUse`] and [`CliError::BootInstallOverInstaller`]. The
+/// rest, a write-protected disk among them, say nothing that is not true here too.
+fn for_boot_install(e: provision::ProvisionError) -> CliError {
+    match e {
+        provision::ProvisionError::DiskInUse { path, why } => {
+            CliError::BootInstallInUse { path, why }
+        }
+        provision::ProvisionError::WouldOverwriteInstaller { path, cost } => {
+            CliError::BootInstallOverInstaller { path, cost }
+        }
+        other => CliError::Provision(other),
+    }
 }
 
 /// What `status` adds to an error from reading the stick: the way round it that only
@@ -2483,13 +2532,58 @@ mod tests {
         let err = cmd_boot_install(&path, PathBuf::from(&mounted), true, false, None)
             .expect_err("the disk the system runs from must be refused");
         assert!(
-            matches!(
-                err,
-                CliError::Provision(provision::ProvisionError::DiskInUse { .. })
-            ),
+            matches!(err, CliError::BootInstallInUse { .. }),
             "{mounted}: {err:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn boot_install_refuses_in_its_own_words() {
+        /* boot-install passed provisioning's refusals through: "Provisioning rewrites
+         * the partition table from the first sector" about a command that writes four
+         * files onto partition 1, and "Pass --overwrite-installer to do it anyway" to
+         * a command that has no such flag. Each now speaks for boot-install, names no
+         * flag it lacks, and every command it does name parses. */
+        let in_use = for_boot_install(provision::ProvisionError::DiskInUse {
+            path: "/dev/sdb".into(),
+            why: "something is mounted from it at /run/live/medium".into(),
+        });
+        let installer = for_boot_install(provision::ProvisionError::WouldOverwriteInstaller {
+            path: "/dev/sdb".into(),
+            cost: "this is the disk the installer booted from.".into(),
+        });
+        for err in [&in_use, &installer] {
+            let text = err.to_string();
+            assert!(!text.contains("Provisioning rewrites"), "{text}");
+            assert!(!text.contains("two sticks"), "{text}");
+            assert!(!text.contains("Pass --overwrite-installer"), "{text}");
+            assert!(text.contains("boot-install"), "{text}");
+            for line in text.lines() {
+                let Some(at) = line.find("oubliette ") else {
+                    continue;
+                };
+                let words: Vec<&str> = line[at..]
+                    .split_whitespace()
+                    .map(|w| if w.starts_with('<') { "x" } else { w })
+                    .collect();
+                if let Err(e) = Cli::try_parse_from(&words) {
+                    panic!("{text}\nnames a command this binary refuses:\n{e}");
+                }
+            }
+        }
+        // And a refusal that already speaks for any writer keeps its own words.
+        let locked = for_boot_install(provision::ProvisionError::NotWritable {
+            path: "/dev/sdb".into(),
+            why: "read-only".into(),
+        });
+        assert!(
+            matches!(
+                locked,
+                CliError::Provision(provision::ProvisionError::NotWritable { .. })
+            ),
+            "{locked:?}"
+        );
     }
 
     /// A disk whose first partition carries no boot.conf is refused without --yes, and
