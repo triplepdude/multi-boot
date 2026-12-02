@@ -182,6 +182,11 @@ const DRACUT: KernelCandidates = KernelCandidates {
 const LIVE_BOOT: KernelCandidates = KernelCandidates {
     pairs: &[
         ("/live/vmlinuz", "/live/initrd.img"),
+        // LMDE 7 ships an lzma initrd under that suffix and nothing else: its /live
+        // holds vmlinuz, initrd.lz and the squashfs, read out of the published image's
+        // ISO9660 directory. Without this pair its (persistent) entry tried every path
+        // above and stopped at "No kernel found at any known path for this family."
+        ("/live/vmlinuz", "/live/initrd.lz"),
         ("/live/vmlinuz-amd64", "/live/initrd.img-amd64"),
         ("/live/vmlinuz1", "/live/initrd1.img"),
         // grml keeps the squashfs under /live but the kernel under /boot, in a
@@ -1446,6 +1451,46 @@ mod tests {
             cfg.contains("echo '  (loop)/isolinux/vmlinuz0 + (loop)/isolinux/initrd0.img'"),
             "{cfg}"
         );
+    }
+
+    #[test]
+    fn the_kernel_pairs_read_out_of_catalog_images_are_tried() {
+        // What the images in the catalog actually ship, each read out of the published
+        // ISO's own directory, against the family's candidates. A pair missing here is
+        // an image whose generated entry cannot find its kernel, which nothing but a
+        // boot shows. Mutation: dropping the LMDE pair fails this.
+        for (image, recipe, kernel, initrd) in [
+            (
+                "LMDE 7",
+                BootRecipe::LiveBoot,
+                "/live/vmlinuz",
+                "/live/initrd.lz",
+            ),
+            (
+                "PureOS 11",
+                BootRecipe::Casper,
+                "/casper/vmlinuz",
+                "/casper/initrd.img",
+            ),
+            (
+                "Zorin OS 18.1",
+                BootRecipe::Casper,
+                "/casper/vmlinuz",
+                "/casper/initrd.zstd",
+            ),
+            (
+                "grml small",
+                BootRecipe::LiveBoot,
+                "/boot/grmlsmallamd64/vmlinuz",
+                "/boot/grmlsmallamd64/initrd.img",
+            ),
+        ] {
+            let cands = candidates_for(recipe).expect("a kernel-booting recipe");
+            assert!(
+                cands.pairs.contains(&(kernel, initrd)),
+                "{image} ships {kernel} with {initrd}, which no {recipe:?} pair tries"
+            );
+        }
     }
 
     #[test]
