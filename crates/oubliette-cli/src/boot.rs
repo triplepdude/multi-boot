@@ -86,13 +86,31 @@ pub enum BootInstallError {
         /// What mtools said when asked for it.
         said: String,
     },
+    /// The target's ESP carries a boot chain written for another recipe, and `--yes`
+    /// was not given. See [`recipe_mismatch`].
+    #[error(
+        "refusing to write the boot chain to {device} without --yes: the one on {esp} was \
+         not written for this recipe -- {why}. Installing this recipe's would make every \
+         passphrase for that stick fail at the boot prompt, which never says why. Check \
+         --device and --recipe; pass --yes only if this recipe is the stick's and its \
+         boot.conf is what is wrong."
+    )]
+    AnotherSticksBootChain {
+        /// The disk as named on the command line, resolved.
+        device: String,
+        /// Its first partition.
+        esp: String,
+        /// What differs.
+        why: String,
+    },
 }
 
 /// What a would-be target's ESP said about having been provisioned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EspMarker {
-    /// [`BOOT_CONF_PATH`] is there: provisioning wrote this ESP.
-    Present,
+    /// [`BOOT_CONF_PATH`] is there, provisioning wrote this ESP, and this is what the
+    /// file says -- which stick it was written for. See [`recipe_mismatch`].
+    Present(String),
     /// It is not, and this is what mtools said when asked for it.
     Absent(String),
 }
@@ -118,9 +136,57 @@ pub fn esp_marker<R: Runner>(
     esp_device: &Path,
 ) -> Result<EspMarker, BootInstallError> {
     Ok(match sys.fat_read(esp_device, BOOT_CONF_PATH)? {
-        FatRead::Found(_) => EspMarker::Present,
+        FatRead::Found(text) => EspMarker::Present(text),
         FatRead::Missing(said) => EspMarker::Absent(said),
     })
+}
+
+/// How the boot chain on a stick differs from the one `manifest` would write, if it
+/// does: its vault salt, its slot count or its KDF -- the three things in boot.conf
+/// that must be the stick's own for any passphrase to open anything.
+///
+/// The marker said only that some oubliette stick's ESP was there. Two sticks attached,
+/// a mistyped /dev/sdX or crossed recipes, and the other stick's boot.conf was rewritten
+/// with this recipe's salt: every passphrase for it then failed at the boot prompt,
+/// silently by design, while the command printed that the boot chain was installed. A
+/// slot count edited in the recipe after provisioning did worse without failing: fewer
+/// slots left the high ones unprobed and unscrubbed by a duress unlock, more had the
+/// helper read and scrub past the vault into the first container. The salt that tells
+/// two sticks apart is in the very file the marker reads.
+pub fn recipe_mismatch(boot_conf: &str, manifest: &PublicManifest) -> Option<String> {
+    let on_stick = match oubliette_unlock::config::Config::parse(boot_conf) {
+        Ok(c) => c,
+        Err(e) => return Some(format!("its boot.conf could not be read ({e})")),
+    };
+    let salt = match manifest.salt_bytes() {
+        Ok(s) => s,
+        Err(e) => return Some(format!("the recipe's vault salt could not be read ({e})")),
+    };
+    if on_stick.vault_salt != salt {
+        return Some(format!(
+            "its vault salt is {}, and the recipe's is {}",
+            hex::encode(on_stick.vault_salt),
+            hex::encode(salt)
+        ));
+    }
+    if on_stick.vault_slots != manifest.vault_slots {
+        return Some(format!(
+            "it has {} vault slots, and the recipe {}",
+            on_stick.vault_slots, manifest.vault_slots
+        ));
+    }
+    if on_stick.kdf != manifest.kdf_params() {
+        return Some(format!(
+            "its vault KDF is m={} KiB t={} p={}, and the recipe's m={} KiB t={} p={}",
+            on_stick.kdf.m_cost_kib,
+            on_stick.kdf.t_cost,
+            on_stick.kdf.p_cost,
+            manifest.kdf.m_cost_kib,
+            manifest.kdf.t_cost,
+            manifest.kdf.p_cost
+        ));
+    }
+    None
 }
 
 /// Whether the boot chain may be written onto `device`, given what its ESP carries.
@@ -136,9 +202,18 @@ pub fn confirm_target(
     yes: bool,
     device: &Path,
     esp: &Path,
+    manifest: &PublicManifest,
 ) -> Result<(), BootInstallError> {
     match marker {
-        EspMarker::Present => Ok(()),
+        EspMarker::Present(_) if yes => Ok(()),
+        EspMarker::Present(conf) => match recipe_mismatch(conf, manifest) {
+            None => Ok(()),
+            Some(why) => Err(BootInstallError::AnotherSticksBootChain {
+                device: device.display().to_string(),
+                esp: esp.display().to_string(),
+                why,
+            }),
+        },
         EspMarker::Absent(_) if yes => Ok(()),
         EspMarker::Absent(said) => Err(BootInstallError::NotAnOublietteStick {
             device: device.display().to_string(),
@@ -766,15 +841,21 @@ mod tests {
         // decision is a function of two inputs, so all four answers are pinned here.
         let device = Path::new("/dev/sdx");
         let esp = Path::new("/dev/sdx1");
-        confirm_target(&EspMarker::Present, false, device, esp)
-            .expect("a provisioned stick needs no --yes");
-        confirm_target(&EspMarker::Present, true, device, esp)
-            .expect("and --yes on one is harmless");
-        confirm_target(&EspMarker::Absent("not found".into()), true, device, esp)
-            .expect("--yes is the override for an ESP that was wiped on purpose");
+        let m = manifest();
+        let ours = EspMarker::Present(boot_conf(&m, "1A2B-3C4D", 3).expect("boot.conf"));
+        confirm_target(&ours, false, device, esp, &m).expect("a provisioned stick needs no --yes");
+        confirm_target(&ours, true, device, esp, &m).expect("and --yes on one is harmless");
+        confirm_target(
+            &EspMarker::Absent("not found".into()),
+            true,
+            device,
+            esp,
+            &m,
+        )
+        .expect("--yes is the override for an ESP that was wiped on purpose");
 
         let said = "mtype: File \"::/EFI/oubliette/boot.conf\" not found";
-        let err = confirm_target(&EspMarker::Absent(said.into()), false, device, esp)
+        let err = confirm_target(&EspMarker::Absent(said.into()), false, device, esp, &m)
             .expect_err("an ESP without boot.conf must be refused without --yes");
         assert!(
             matches!(err, BootInstallError::NotAnOublietteStick { .. }),
@@ -792,6 +873,44 @@ mod tests {
     }
 
     #[test]
+    fn another_sticks_boot_chain_is_refused_unless_yes() {
+        /* The marker only said that some oubliette stick's ESP was there, and threw
+         * away the file it had read. Pointed at the other of two attached sticks,
+         * boot-install rewrote its boot.conf with this recipe's salt, and every
+         * passphrase for that stick then failed at the boot prompt, which never says
+         * why. The salt, the slot count and the KDF are compared now. */
+        let device = Path::new("/dev/sdx");
+        let esp = Path::new("/dev/sdx1");
+        let m = manifest();
+        let mut other = manifest();
+        other.vault_salt = "cd".repeat(oubliette_vault::VAULT_SALT_LEN);
+        let mut fewer = manifest();
+        fewer.vault_slots = m.vault_slots / 2;
+        let mut cheaper = manifest();
+        cheaper.kdf.t_cost += 1;
+        for (stick, what) in [
+            (&other, "vault salt"),
+            (&fewer, "vault slots"),
+            (&cheaper, "vault KDF"),
+        ] {
+            let theirs = EspMarker::Present(boot_conf(stick, "1A2B-3C4D", 3).expect("boot.conf"));
+            let Err(err) = confirm_target(&theirs, false, device, esp, &m) else {
+                panic!("a boot chain with another {what} was overwritten without --yes");
+            };
+            assert!(
+                matches!(err, BootInstallError::AnotherSticksBootChain { .. }),
+                "{err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(what) && msg.contains("/dev/sdx1"), "{msg}");
+            confirm_target(&theirs, true, device, esp, &m).expect("--yes overrides it");
+        }
+        // A boot.conf that does not parse is not taken for a match.
+        let garbage = EspMarker::Present("not a boot.conf".into());
+        assert!(confirm_target(&garbage, false, device, esp, &m).is_err());
+    }
+
+    #[test]
     fn the_marker_is_read_off_the_esp_with_mtools_and_no_mount() {
         // The probe asks for the file provisioning writes, at the path provisioning
         // writes it to, with the tool that wrote it. A dry run cannot see the medium, so
@@ -799,7 +918,7 @@ mod tests {
         // `cmd_boot_install` does not probe on a dry run at all.
         let mut sys = Sys::new(DryRun::default());
         let marker = esp_marker(&mut sys, Path::new("/dev/sdx1")).expect("dry run");
-        assert_eq!(marker, EspMarker::Present);
+        assert!(matches!(marker, EspMarker::Present(_)), "{marker:?}");
         let lines = sys.into_runner().lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
@@ -833,7 +952,7 @@ mod tests {
         let mut present = Sys::new(Says(Some(0), "OUBLIETTE_PAYLOAD_UUID=1A2B-3C4D\n", ""));
         assert_eq!(
             esp_marker(&mut present, Path::new("/dev/sdx1")).expect("probe"),
-            EspMarker::Present
+            EspMarker::Present("OUBLIETTE_PAYLOAD_UUID=1A2B-3C4D\n".into())
         );
         let mut absent = Sys::new(Says(Some(1), "", "init :: non DOS media\n"));
         assert_eq!(

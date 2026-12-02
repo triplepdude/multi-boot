@@ -881,13 +881,22 @@ fn cmd_boot_install(
         // writes; this wrote the first partition's bootloader with no question asked.
         // Not on the dry run, which is for seeing the plan and touches nothing.
         let marker = boot::esp_marker(&mut sys, &esp)?;
-        boot::confirm_target(&marker, yes, &device, &esp)?;
-        if let boot::EspMarker::Absent(said) = &marker {
-            println!(
+        boot::confirm_target(&marker, yes, &device, &esp, &manifest)?;
+        match &marker {
+            boot::EspMarker::Absent(said) => println!(
                 "{} does not carry {} ({said}); writing the boot chain anyway, as --yes asked",
                 esp.display(),
                 boot::BOOT_CONF_PATH
-            );
+            ),
+            boot::EspMarker::Present(conf) => {
+                if let Some(why) = boot::recipe_mismatch(conf, &manifest) {
+                    println!(
+                        "the boot chain on {} was not written for this recipe ({why}); \
+                         replacing it anyway, as --yes asked",
+                        esp.display()
+                    );
+                }
+            }
         }
         let uuid = sys.fs_uuid(&payload)?;
         println!("payload filesystem UUID is {uuid}");
