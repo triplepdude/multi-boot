@@ -178,6 +178,35 @@ test("a family the menu writes no persistence entry for is picked without encryp
     }
 });
 
+test("an image that cannot keep persistence is offered no encryption to choose", async () => {
+    /* Tails' own kernel parameters switch persistence off, and archiso and chainloaded
+     * images have no persistence entry: the server refuses a container for any of them.
+     * The encryption step still offered "Its own" and "Shared" for them, and choosing
+     * one got that refusal in the plan. They are disabled now, with the reason in the
+     * row; an image that can keep persistence keeps all three. */
+    for (const [over, offered] of [
+        [{ id: "tails", name: "Tails", recipe: "live-boot", supportsPersistence: false }, ["None"]],
+        [{ id: "fedora-43", name: "Fedora 43", recipe: "dracut", supportsPersistence: true }, ["Its own", "Shared", "None"]],
+    ]) {
+        const page = await open(
+            server([STICK], { "/api/catalog": { entries: [entry(over)] }, "/api/plan": () => plan() }),
+        );
+        page.q("#disks .opt").fire("click");
+        await page.click('[data-panel="disk"] [data-next]');
+        page.q("#catalog .os").fire("click");
+        await page.click('[data-panel="systems"] [data-next]');
+        await settle();
+        const buttons = page.qa("#encryption-rows .seg button");
+        assert.equal(buttons.length, 3, `${over.name}: three encryption buttons expected`);
+        const enabled = buttons.filter((b) => !b.disabled).map((b) => b.textContent);
+        assert.deepEqual(enabled, offered, `${over.name} offered ${enabled}`);
+        if (over.supportsPersistence === false) {
+            const sub = page.q("#encryption-rows .sub").textContent;
+            assert.ok(sub.includes("cannot keep any"), `${over.name}: no reason given: ${sub}`);
+        }
+    }
+});
+
 let failed = 0;
 for (const [name, body] of cases) {
     try {

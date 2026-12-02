@@ -544,10 +544,17 @@ function renderEncryption() {
   list.replaceChildren();
 
   for (const [key, sel] of state.picked) {
+    // An image that cannot keep persistence -- its family has no persistence entry, or
+    // its own kernel parameters switch persistence off, as Tails' do -- is offered None
+    // alone. The other two were offered anyway, and choosing one got the server's
+    // refusal a moment later in the plan; disabled with the reason beside them, the
+    // choice is not there to make.
+    const keepsNothing = sel.supportsPersistence === false;
     const seg = el("div", { class: "seg", role: "group", "aria-label": `Encryption for ${sel.label}` },
       ENCRYPTION_MODES.map(([mode, label]) => el("button", {
         type: "button",
         "aria-pressed": sel.encryption === mode ? "true" : "false",
+        disabled: keepsNothing && mode !== "none",
         text: label,
         onclick: () => { sel.encryption = mode; renderEncryption(); replan(); },
       })));
@@ -555,7 +562,12 @@ function renderEncryption() {
     const row = el("div", { class: "opt", "aria-checked": "false" },
       el("div", { class: "body" },
         el("div", { class: "title", text: sel.label }),
-        el("div", { class: "sub", text: describeMode(sel.encryption) })),
+        el("div", {
+          class: "sub",
+          text: keepsNothing
+            ? "no persistence — this image cannot keep any, so it boots fresh every time"
+            : describeMode(sel.encryption),
+        })),
       seg);
     list.append(row);
 

@@ -209,6 +209,8 @@ export async function open(reply) {
                 state: p.dataset.state,
             })),
         q,
+        /** Every node matching `sel`, in document order. */
+        qa: (sel) => document.querySelectorAll(sel),
         /** Run the periodic refresh once, as the browser's timer would. */
         async poll() {
             for (const fn of polls) await fn();
