@@ -1272,7 +1272,13 @@ grep -vE '^(xorriso|libisofs|libisoburn|Drive|Media|Added|xorriso :)' "$xorriso_
 
 [ -s "$ISO" ] || die "xorriso produced no image"
 
-sha256sum "$ISO" | tee "$ISO.sha256"
+# Named as the file beside it, not by the path it was built at. `sha256sum -c` opens the
+# name the line carries, and an absolute one -- $OUBLIETTE_OUT defaults to the checkout's
+# out/ -- failed for anyone who checked a copy: every macOS check INSTALLING.md describes,
+# since the image cannot be built there, the workflow's uploaded checksum, and this one
+# once the image had moved. Relative to the directory both files are in, the check works
+# wherever the pair goes, run from that directory.
+(cd "$OUBLIETTE_OUT" && sha256sum "$OUBLIETTE_NAME.iso") | tee "$ISO.sha256"
 
 if [ "$OUBLIETTE_KEEP_WORK" != "1" ]; then
     say "cleaning up the build tree (OUBLIETTE_KEEP_WORK=1 to keep it)"

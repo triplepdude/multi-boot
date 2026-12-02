@@ -167,11 +167,13 @@ sudo dd if=out/oubliette-installer.iso of=/dev/rdiskN bs=4m
 #### Verifying what you wrote
 
 The build wrote a `.sha256` beside the image. Checking the file before writing it
-catches a truncated or corrupted build:
+catches a truncated or corrupted build. The checksum names the image as the file beside
+it, so check from the directory that holds the two, wherever you have copied them:
 
 ```sh
-sha256sum -c out/oubliette-installer.iso.sha256     # Linux
-shasum -a 256 -c out/oubliette-installer.iso.sha256 # macOS
+cd out
+sha256sum -c oubliette-installer.iso.sha256     # Linux
+shasum -a 256 -c oubliette-installer.iso.sha256 # macOS
 ```
 
 ```powershell
