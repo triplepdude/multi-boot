@@ -106,6 +106,15 @@ test("what the page posts is what the server is told to erase", async () => {
     assert.ok(posted, "nothing was posted");
     assert.equal(posted.device, "/dev/sdb");
     assert.equal(posted.confirmDevice, "/dev/sdb", "the confirmation must travel with the request");
+    // And the size the page showed for it, which src/job.rs compares with the disk
+    // now at that path: a stick unplugged during the passphrase step frees its kernel
+    // name for whatever is plugged in next, and this figure is how the server tells
+    // the newcomer apart. Zero is the server's "no size sent", which skips the check.
+    assert.equal(
+        posted.deviceBytes,
+        STICK.bytes,
+        "the page must send the size it showed for the disk, or the server cannot tell a swapped disk",
+    );
     // src/job.rs looks each passphrase up by container name, so the keys are the
     // contract: get them wrong and every install is refused for a missing passphrase.
     assert.deepEqual(Object.keys(posted.passphrases), ["work"]);

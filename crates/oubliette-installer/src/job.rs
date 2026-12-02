@@ -400,11 +400,12 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 /// one that left has given up. A check that decides whether a disk may be erased
 /// belongs next to the erasure.
 fn check_target(
+    app: &App,
     device: &str,
     confirmed: Option<&crate::disks::Disk>,
     acknowledged: bool,
 ) -> Result<crate::disks::Disk, String> {
-    let disks = crate::disks::current();
+    let disks = app.disks_now();
     let target = disks
         .iter()
         .find(|d| d.path == device)
@@ -479,8 +480,41 @@ fn as_shown(shown_bytes: u64, now: &crate::disks::Disk) -> Result<(), String> {
     ))
 }
 
+/// What [`admit`] lets through to an install: the request, its passphrases as the
+/// secrets provisioning takes, and the disk the request was checked against.
+struct Admitted {
+    req: JobRequest,
+    secrets: Vec<oubliette_cli::provision::ContainerSecret>,
+    target: crate::disks::Disk,
+}
+
 /// Start an install, if one is not already running.
-pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
+pub fn start(app: &Arc<App>, req: JobRequest) -> Result<(), String> {
+    let Admitted {
+        req,
+        secrets,
+        target,
+    } = admit(app, req)?;
+
+    if app
+        .job
+        .started
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("an install is already running".to_string());
+    }
+    spawn(app, req, secrets, target)
+}
+
+/// Everything that decides whether an install may start, and nothing that starts it.
+///
+/// Apart from [`start`] so that it can be tested: the checks here decide whether a
+/// disk may be erased, and a test that reached the thread `start` spawns would need a
+/// disk to write. The disk-swap guard rests on the `as_shown` call below, and nothing
+/// tested it there -- only `as_shown` itself, as a free function, so a change that
+/// stopped calling it passed every test.
+fn admit(app: &App, mut req: JobRequest) -> Result<Admitted, String> {
     // Every passphrase has to be one the boot prompt can deliver, and the rule for that
     // is `oubliette_cli::passphrase::check`, shared with `provision`: not empty, no
     // control character. The passphrases here come from a web page as strings rather
@@ -515,7 +549,7 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
     // Re-checked here rather than trusted from the earlier /api/disks call, because
     // minutes of choosing passphrases may have passed and the user may have unplugged
     // something. Checked again in `run`, immediately before the wipe.
-    let target = check_target(&req.plan.device, None, req.overwrite_installer)?;
+    let target = check_target(app, &req.plan.device, None, req.overwrite_installer)?;
     as_shown(req.plan.device_bytes, &target)?;
 
     // The size the partition table is laid out against comes from the real disk, not
@@ -561,15 +595,20 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
         ));
     }
 
-    if app
-        .job
-        .started
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("an install is already running".to_string());
-    }
+    Ok(Admitted {
+        req,
+        secrets,
+        target,
+    })
+}
 
+/// Run an admitted install on its own thread. The caller holds the latch.
+fn spawn(
+    app: &Arc<App>,
+    req: JobRequest,
+    secrets: Vec<oubliette_cli::provision::ContainerSecret>,
+    target: crate::disks::Disk,
+) -> Result<(), String> {
     // The latch is ours, so any error, phase and progress still on the job belong to a
     // run that has ended. See `Job::begin_run`.
     app.job.begin_run();
@@ -813,7 +852,12 @@ fn run(
     // before the call, and every refusal from that pre-flight then reached the page as
     // a partly provisioned disk, against the "Nothing was written." in its own text,
     // with the latch left set and nothing written.
-    check_target(&req.plan.device, Some(confirmed), req.overwrite_installer)?;
+    check_target(
+        app,
+        &req.plan.device,
+        Some(confirmed),
+        req.overwrite_installer,
+    )?;
 
     let provisioned = {
         let progress = Arc::clone(job);
@@ -1235,6 +1279,28 @@ mod tests {
         assert!(
             body.contains("on_first_write: Some(&mut first_write)"),
             "the closure that marks the job is not the one provisioning is given"
+        );
+
+        /* And `run` asks the last question before provisioning: `check_target`, with
+         * the disk `admit` let through as the confirmed one, its answer propagated.
+         * What `check_target` does with that disk is tested on a fixture; that `run`
+         * asks at all can only be read here. */
+        // Read without whitespace, and without the comma rustfmt puts after the last
+        // argument when it breaks a call over lines, so the layout cannot decide it.
+        let compact: String = body
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace(",)", ")");
+        let recheck = compact
+            .find("check_target(app,&req.plan.device,Some(confirmed),req.overwrite_installer)?;")
+            .expect("run checks the disk against the confirmed one, and stops on a refusal");
+        let provisioning = compact
+            .find("oubliette_cli::provision::run(")
+            .expect("run provisions");
+        assert!(
+            recheck < provisioning,
+            "run checks the disk after provisioning it, not before"
         );
     }
 
@@ -1701,6 +1767,90 @@ mod tests {
             };
             assert!(why.contains("not the disk that was confirmed"), "{why}");
             assert!(why.contains("Nothing was written"), "{why}");
+        }
+    }
+
+    /// An app that sees exactly `disks`, at a path no real machine has, so that a test
+    /// that went further than it means to could not reach a disk.
+    fn app_seeing(label: &str, disks: Vec<crate::disks::Disk>) -> crate::api::App {
+        crate::api::App::new(
+            oubliette_catalog::Catalog::from_toml(crate::BUILTIN_CATALOG)
+                .expect("the built-in catalog parses"),
+            std::env::temp_dir().join(format!("oubliette-{label}-{}", std::process::id())),
+        )
+        .with_disks(disks)
+    }
+
+    /// The test disk's path: nothing on any machine is called this.
+    const SWAPPED: &str = "/dev/oubliette-test-swapped";
+
+    /// An install request for [`SWAPPED`], as the page sends one, with the size the
+    /// page was showing for it: the first image in the catalog, with no persistence,
+    /// so that it needs no passphrase and its plan needs nothing but the catalog.
+    fn request_for(app: &crate::api::App, shown_bytes: u64) -> JobRequest {
+        let first = app
+            .catalog
+            .entries
+            .first()
+            .expect("the catalog lists something");
+        JobRequest {
+            plan: crate::api::PlanRequest {
+                device: SWAPPED.into(),
+                name: "test".into(),
+                selections: vec![crate::api::SelectionRef {
+                    source: crate::api::SourceRef::Catalog(first.id.clone()),
+                    encryption: oubliette_catalog::Encryption::None,
+                    persistence_bytes: 0,
+                }],
+                shared_persistence_bytes: 0,
+                include_duress: false,
+                decoy_bytes: 0,
+                vault_slots: 8,
+                device_bytes: shown_bytes,
+            },
+            passphrases: std::collections::HashMap::new(),
+            confirm_device: SWAPPED.into(),
+            overwrite_installer: false,
+        }
+    }
+
+    #[test]
+    fn an_install_is_refused_when_its_disk_is_not_the_size_the_page_showed() {
+        /* The disk-swap guard's first link, where it is used rather than as a free
+         * function: the page sends the size it showed, and `admit` compares the disk
+         * now at the path with it. A stick unplugged during the passphrase step frees
+         * its kernel name for whatever is plugged in next; planned against the
+         * newcomer, the install would wipe it. Changing the `as_shown(...)?` in
+         * `admit` to ignore its answer used to pass every test. */
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let app = app_seeing("swap-start", vec![disk(SWAPPED, 32 * GIB, "Newcomer")]);
+        let Err(why) = admit(&app, request_for(&app, 64 * GIB)) else {
+            panic!("an install was admitted onto a disk of another size than the page showed");
+        };
+        assert!(why.contains("not the disk that was chosen"), "{why}");
+        // The refusal is about the size: the same request, sized as the disk is, gets
+        // past it.
+        if let Err(why) = admit(&app, request_for(&app, 32 * GIB)) {
+            panic!("the disk the page showed was refused: {why}");
+        }
+    }
+
+    #[test]
+    fn the_check_before_the_wipe_refuses_a_disk_that_is_not_the_one_confirmed() {
+        /* The disk-swap guard's last link: `run` asks `check_target` once more just
+         * before provisioning, with the disk `admit` checked, and `check_target` must
+         * compare the two. Its `same_disk(...)?` could be made to ignore its answer
+         * with every test still passing. Same size, another model: a different disk. */
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let confirmed = disk(SWAPPED, 32 * GIB, "Confirmed Stick");
+        let app = app_seeing("swap-run", vec![disk(SWAPPED, 32 * GIB, "Newcomer")]);
+        let Err(why) = check_target(&app, SWAPPED, Some(&confirmed), false) else {
+            panic!("a disk that is not the confirmed one passed the check before the wipe");
+        };
+        assert!(why.contains("not the disk that was confirmed"), "{why}");
+        let app = app_seeing("swap-run-same", vec![confirmed.clone()]);
+        if let Err(why) = check_target(&app, SWAPPED, Some(&confirmed), false) {
+            panic!("the confirmed disk itself was refused: {why}");
         }
     }
 

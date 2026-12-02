@@ -110,6 +110,10 @@ pub struct App {
     /// What orders the vault's slots for every plan this run makes. See
     /// `oubliette_catalog::InstallOptions::slot_seed`.
     slot_seed: [u8; 32],
+    /// Where the list of attached disks comes from: the running system, except in the
+    /// tests of the checks that decide whether a disk may be erased, which hand in a
+    /// fixture so those checks can be driven without a disk. See [`App::disks_now`].
+    disks: Box<dyn Fn() -> Vec<crate::disks::Disk> + Send + Sync>,
 }
 
 /// How the UI names an image in a selection.
@@ -302,7 +306,22 @@ impl App {
             job: Job::new(),
             scratch,
             slot_seed,
+            disks: Box::new(crate::disks::current),
         }
+    }
+
+    /// The disks attached now: what the page lists, what a plan is sized against, and
+    /// what an install checks its disk against, before it starts and again before the
+    /// wipe. One source for all of them, so a test can stand a fixture in for it.
+    pub fn disks_now(&self) -> Vec<crate::disks::Disk> {
+        (self.disks)()
+    }
+
+    /// This app, seeing `disks` as everything attached.
+    #[cfg(test)]
+    pub(crate) fn with_disks(mut self, disks: Vec<crate::disks::Disk>) -> Self {
+        self.disks = Box::new(move || disks.clone());
+        self
     }
 
     /// Probe a local image and remember the result.
@@ -493,7 +512,7 @@ impl App {
         let device_bytes = if req.device_bytes > 0 {
             req.device_bytes
         } else {
-            crate::disks::current()
+            self.disks_now()
                 .into_iter()
                 .find(|d| d.path == req.device)
                 .map(|d| d.bytes)
@@ -614,7 +633,7 @@ pub fn route(app: &Arc<App>, req: &Request) -> Response {
                 })
                 .collect(),
         }),
-        ("GET", "/api/disks") => json_or_500(&crate::disks::current()),
+        ("GET", "/api/disks") => json_or_500(&app.disks_now()),
 
         ("POST", "/api/probe") => match parse::<ProbeRequest>(&req.body) {
             Ok(body) => match app.probe(Path::new(&body.path)) {
