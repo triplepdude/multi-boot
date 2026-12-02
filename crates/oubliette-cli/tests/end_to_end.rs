@@ -605,6 +605,18 @@ fn provisions_a_stick_and_unlocks_every_role() {
 
         // The recovered header must be one cryptsetup accepts for that extent.
         let header = scratch.put("e2e.hdr", &found.header).expect("write header");
+
+        // And one that looks like any other: a fresh header, keyslot 0, epoch 3,
+        // whether or not its volume has a second passphrase. The decoy's and the
+        // read-only passphrase's headers were copies of a two-keyslot header with the
+        // other keyslot killed, and luksDump showed epoch 5 in both and the second
+        // passphrase alone in keyslot 1 -- evidence, to whoever held either, that a
+        // second passphrase existed.
+        assert_eq!(
+            luks_shape(header.path()),
+            ("3".to_string(), vec![0]),
+            "the header {pass} recovers does not look like a lone container's"
+        );
         let mut sys = Sys::new(Live);
         let bounded = sys
             .loop_attach(
@@ -633,11 +645,11 @@ fn provisions_a_stick_and_unlocks_every_role() {
     }
 
     // The two passphrases for the real volume recover *different* headers, each
-    // carrying only its own keyslot. That is what makes a second passphrase deniable:
-    // an examiner who extracts either copy and runs `luksDump` on it sees a volume with
-    // one passphrase, not evidence that another exists. Checked by having cryptsetup
-    // reject each passphrase against the other's copy, which is the only way to tell
-    // the two copies apart from outside.
+    // formatted for its own passphrase from the volume's one key. That is what makes a
+    // second passphrase deniable: an examiner who extracts either and runs `luksDump`
+    // on it sees a volume with one passphrase, not evidence that another exists.
+    // Checked by having cryptsetup reject each passphrase against the other's header,
+    // the shape of each having been checked above.
     {
         let vault = unlock::read_vault(&persistence_dev, &manifest).expect("read vault");
         let salt = manifest.salt_bytes().expect("salt");
@@ -1128,4 +1140,27 @@ fn a_provisioned_4kn_stick_is_told_apart_from_the_medium() {
         after.is_empty(),
         "a provisioned 4Kn stick is still taken for the medium: {after:?}"
     );
+}
+
+/// What `cryptsetup luksDump` shows of a header that could tell it from another: its
+/// epoch and the numbers of the keyslots it holds.
+fn luks_shape(header: &Path) -> (String, Vec<u32>) {
+    let out = std::process::Command::new("cryptsetup")
+        .arg("luksDump")
+        .arg(header)
+        .output()
+        .expect("luksDump ran");
+    assert!(out.status.success(), "luksDump {}", header.display());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let epoch = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Epoch:"))
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let keyslots = text
+        .lines()
+        .filter_map(|l| l.trim().strip_suffix(": luks2"))
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
+    (epoch, keyslots)
 }

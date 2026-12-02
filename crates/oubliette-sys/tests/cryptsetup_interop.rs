@@ -124,6 +124,7 @@ fn a_passphrase_with_a_line_break_opens_what_it_formatted() {
         PBKDF_MEMORY_KIB,
         PBKDF_ITERATIONS,
         PBKDF_PARALLEL,
+        None,
     )
     .expect("luksFormat on a detached header over a plain file");
 
@@ -178,6 +179,7 @@ fn an_ordinary_passphrase_still_opens_what_it_formatted() {
         PBKDF_MEMORY_KIB,
         PBKDF_ITERATIONS,
         PBKDF_PARALLEL,
+        None,
     )
     .expect("luksFormat");
     assert!(sys
@@ -190,4 +192,123 @@ fn an_ordinary_passphrase_still_opens_what_it_formatted() {
     assert!(!sys
         .luks_test_passphrase(&header, &data, b"correct horse battery staple\n")
         .expect("cryptsetup ran"));
+}
+
+/// What `luksDump` shows of a header that could tell one apart from another: its
+/// epoch, and the numbers of the keyslots it holds.
+fn shape(header: &Path) -> (String, Vec<u32>) {
+    let out = Command::new("cryptsetup")
+        .args(["luksDump"])
+        .arg(header)
+        .output()
+        .expect("luksDump ran");
+    assert!(out.status.success(), "luksDump {}", header.display());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let epoch = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Epoch:"))
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let keyslots = text
+        .lines()
+        .filter_map(|l| l.trim().strip_suffix(": luks2"))
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
+    (epoch, keyslots)
+}
+
+/// The volume key a header unwraps with a passphrase.
+fn volume_key(header: &Path, data: &Path, passphrase: &[u8], out: &Path) -> Vec<u8> {
+    use std::io::Write;
+    let mut child = Command::new("cryptsetup")
+        .args(["luksDump", "--dump-volume-key", "--volume-key-file"])
+        .arg(out)
+        .arg("--header")
+        .arg(header)
+        .arg(data)
+        .args(["--key-file", "-", "--batch-mode"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("cryptsetup ran");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(passphrase)
+        .expect("passphrase written");
+    assert!(
+        child.wait().expect("waited").success(),
+        "the volume key was not dumped"
+    );
+    std::fs::read(out).expect("the dumped key")
+}
+
+/// A second passphrase gets a header of its own, formatted from the volume key the
+/// first one was, and neither header can be told from a lone container's.
+///
+/// This is how provisioning gives a container a duress or read-only passphrase. It
+/// used to add a keyslot and then kill the other one in each copy of the header, which
+/// left epoch 5 in both copies and the second passphrase alone in keyslot 1 -- so
+/// luksDump of either told its holder that a second passphrase existed, against a
+/// lone container's epoch 3 and keyslot 0. Measured with cryptsetup 2.7.0.
+///
+/// Put `luksAddKey` and the two `luksKillSlot`s back and the shape assertions fail.
+#[test]
+fn two_headers_from_one_volume_key_open_one_volume_and_look_like_any_other() {
+    if skip_unless_required() {
+        return;
+    }
+    let scratch = Scratch::new("two-headers");
+    let own = scratch.path("own.hdr");
+    let second = scratch.path("second.hdr");
+    let lone = scratch.path("lone.hdr");
+    let data = scratch.path("data.img");
+    let key = scratch.path("volume.key");
+    for h in [&own, &second, &lone] {
+        sparse_file(h, LUKS2_HEADER_SIZE as u64);
+    }
+    sparse_file(&data, 48 * 1024 * 1024);
+    std::fs::write(&key, [0x5au8; 64]).expect("volume key");
+
+    let mut sys = Sys::new(Live);
+    for (header, passphrase, from) in [
+        (&own, &b"cover"[..], Some(key.as_path())),
+        (&second, &b"panic"[..], Some(key.as_path())),
+        (&lone, &b"solo"[..], None),
+    ] {
+        sys.luks_format(
+            header,
+            &data,
+            passphrase,
+            PBKDF_MEMORY_KIB,
+            PBKDF_ITERATIONS,
+            PBKDF_PARALLEL,
+            from,
+        )
+        .expect("luksFormat");
+    }
+
+    // Each opens with its own passphrase and not the other's.
+    for (header, mine, theirs) in [(&own, b"cover", b"panic"), (&second, b"panic", b"cover")] {
+        assert!(sys.luks_test_passphrase(header, &data, mine).expect("ran"));
+        assert!(!sys
+            .luks_test_passphrase(header, &data, theirs)
+            .expect("ran"));
+    }
+    // Both unwrap the key they were given, so both open the same volume.
+    assert_eq!(
+        volume_key(&own, &data, b"cover", &scratch.path("own.key")),
+        vec![0x5au8; 64]
+    );
+    assert_eq!(
+        volume_key(&second, &data, b"panic", &scratch.path("second.key")),
+        vec![0x5au8; 64]
+    );
+    // And neither differs from a lone container's header in what luksDump shows.
+    let alone = shape(&lone);
+    assert_eq!(alone, ("3".to_string(), vec![0]), "a fresh header");
+    assert_eq!(shape(&own), alone, "the first passphrase's header");
+    assert_eq!(shape(&second), alone, "the second passphrase's header");
 }

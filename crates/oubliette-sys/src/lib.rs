@@ -664,104 +664,15 @@ impl<R: Runner> Sys<R> {
         Ok(())
     }
 
-    /// Add a second passphrase to an existing LUKS2 header.
-    ///
-    /// Used to give the decoy container a duress passphrase as well as its own. Both
-    /// keyslots wrap the same volume key, so both open the same volume and read the
-    /// same data -- which is the whole point: the duress passphrase must open the decoy
-    /// the user prepared, not a volume of its own.
-    ///
-    /// The new passphrase comes from a file because cryptsetup has no way to take two
-    /// of them on stdin: `--key-file -` is the existing one, and the new one is read
-    /// from `--new-keyfile`. The caller is expected to put that file in the same
-    /// RAM-backed scratch the detached header already lives in, and to scrub it.
-    ///
-    /// The PBKDF parameters are pinned here for the same reason as in `luks_format`:
-    /// cryptsetup would otherwise benchmark the machine doing the provisioning, so the
-    /// cost of the duress keyslot would depend on which computer made the stick.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "adding a keyslot needs the header, the device, both passphrases and \
-                  the three pinned PBKDF parameters"
-    )]
-    pub fn luks_add_key(
-        &mut self,
-        header: &Path,
-        device: &Path,
-        existing_passphrase: &[u8],
-        new_passphrase_file: &Path,
-        pbkdf_memory_kib: u32,
-        pbkdf_iterations: u32,
-        pbkdf_parallel: u32,
-    ) -> Result<(), SysError> {
-        self.checked(
-            Invocation::new("cryptsetup", "add a second passphrase to a LUKS2 header")
-                .arg("luksAddKey")
-                .arg("--header")
-                .arg(header)
-                .args(["--pbkdf", "argon2id"])
-                .arg("--pbkdf-memory")
-                .arg(pbkdf_memory_kib.to_string())
-                .arg("--pbkdf-force-iterations")
-                .arg(pbkdf_iterations.to_string())
-                .arg("--pbkdf-parallel")
-                .arg(pbkdf_parallel.to_string())
-                .arg("--new-keyfile")
-                .arg(new_passphrase_file)
-                // Pinned so the caller can hand `luksKillSlot` a number instead of
-                // parsing `luksDump`. luksFormat takes slot 0 of a fresh header, so 1
-                // is the next one either way; saying so makes it true rather than
-                // observed.
-                .args(["--new-key-slot", "1"])
-                .arg("--batch-mode")
-                .arg(device)
-                // The existing passphrase, on stdin and never in argv.
-                .args(["--key-file", "-"])
-                .with_stdin_secret(existing_passphrase.to_vec()),
-        )?;
-        Ok(())
-    }
-
-    /// Destroy one keyslot in a LUKS2 header.
-    ///
-    /// Used on a *copy* of a header that has two keyslots, to leave a copy with one.
-    /// The decoy container ends up with two headers sealed into two vault slots: the
-    /// decoy's copy keeps only the decoy's keyslot, and the duress copy keeps only the
-    /// duress one. Both still unwrap the same volume key, so both open the same volume,
-    /// while an examiner who extracts either header sees a volume with a single
-    /// passphrase and so learns nothing about the other.
-    ///
-    /// Verified against cryptsetup 2.7.0 on a detached header with the geometry this
-    /// project uses: after killing the opposite slot in each copy, each copy reports
-    /// exactly one keyslot, authenticates only its own passphrase, and dumps a volume
-    /// key identical to the other's.
-    ///
-    /// `authorizing_passphrase` must open a keyslot that is *not* the one being killed.
-    pub fn luks_kill_slot(
-        &mut self,
-        header: &Path,
-        device: &Path,
-        authorizing_passphrase: &[u8],
-        slot: u32,
-    ) -> Result<(), SysError> {
-        self.checked(
-            Invocation::new("cryptsetup", "destroy one LUKS2 keyslot")
-                .arg("luksKillSlot")
-                .arg("--header")
-                .arg(header)
-                .arg("--batch-mode")
-                .arg(device)
-                .arg(slot.to_string())
-                .args(["--key-file", "-"])
-                .with_stdin_secret(authorizing_passphrase.to_vec()),
-        )?;
-        Ok(())
-    }
-
     /// Format a LUKS2 container with a detached header.
     ///
     /// `device` should be a bounded loop device from [`Self::loop_attach`], not a whole
     /// partition.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "formatting needs the header, the device, the passphrase, the three \
+                  pinned PBKDF parameters and the volume key when there is one"
+    )]
     pub fn luks_format(
         &mut self,
         header: &Path,
@@ -770,11 +681,25 @@ impl<R: Runner> Sys<R> {
         pbkdf_memory_kib: u32,
         pbkdf_iterations: u32,
         pbkdf_parallel: u32,
+        volume_key_file: Option<&Path>,
     ) -> Result<(), SysError> {
+        let mut inv = Invocation::new("cryptsetup", "format a LUKS2 container")
+            .arg("luksFormat")
+            .args(["--type", "luks2"]);
+        if let Some(key) = volume_key_file {
+            // A volume key of the caller's, rather than one cryptsetup draws: how a
+            // container gets a second passphrase in a header of its own. Two headers
+            // formatted from one key both open the volume, and each is an ordinary
+            // fresh header -- one keyslot, keyslot 0, epoch 3. Adding a keyslot and
+            // then killing the other one in each copy, which is how this was done,
+            // left epoch 5 in both and the second passphrase alone in keyslot 1, and
+            // luksDump shows both to anyone holding either. The data device is not
+            // written by a detached-header format: measured with cryptsetup 2.7.0 on a
+            // loop device carrying an ext4 signature, unchanged byte for byte by two.
+            inv = inv.arg("--volume-key-file").arg(key);
+        }
         self.checked(
-            Invocation::new("cryptsetup", "format a LUKS2 container")
-                .arg("luksFormat")
-                .args(["--type", "luks2"])
+            inv
                 // Pinned, not inherited. Without these cryptsetup uses its
                 // compiled-in default, which is this on Debian and Ubuntu and is not
                 // promised anywhere -- so the cipher a stick ends up with would depend
@@ -800,10 +725,10 @@ impl<R: Runner> Sys<R> {
                 // it keeps provisioning reproducible across build machines.
                 .arg("--pbkdf-parallel")
                 .arg(pbkdf_parallel.to_string())
-                // Pinned for the same reason the cipher is: a container that may later
-                // be given a duress passphrase needs its first keyslot to be at a known
-                // number, so the copy made for the duress slot can have this one
-                // removed by number.
+                // Pinned for the same reason the cipher is: every header this project
+                // makes holds its one passphrase in keyslot 0, a second passphrase's
+                // own header included, so no header differs from another in where its
+                // keyslot is.
                 .args(["--key-slot", "0"])
                 .arg("--batch-mode")
                 .arg(device)
@@ -1657,6 +1582,7 @@ mod tests {
             65536,
             4,
             4,
+            None,
         )
         .expect("dry run");
         let rec = &sys.runner().recorded[0];
@@ -1780,7 +1706,7 @@ mod tests {
         // formatted a container that the same bytes could not open -- measured with
         // cryptsetup 2.7.0, and proven against the binary in
         // tests/cryptsetup_interop.rs. This pins the argument shape on the dry runner,
-        // so the four callers cannot drift apart again without a test saying so.
+        // so the callers cannot drift apart again without a test saying so.
         let mut sys = dry();
         sys.luks_format(
             Path::new("/tmp/h"),
@@ -1789,6 +1715,7 @@ mod tests {
             65536,
             4,
             1,
+            None,
         )
         .expect("dry run");
         assert!(sys
@@ -1810,21 +1737,21 @@ mod tests {
             true,
         )
         .expect("dry run");
-        sys.luks_add_key(
-            Path::new("/tmp/h"),
+        // And a second passphrase's own header, formatted from a volume key file: the
+        // passphrase still arrives on stdin, as a key file.
+        sys.luks_format(
+            Path::new("/tmp/h2"),
             Path::new("/dev/loop0"),
             b"p",
-            Path::new("/tmp/new"),
             65536,
             4,
             1,
+            Some(Path::new("/tmp/key")),
         )
         .expect("dry run");
-        sys.luks_kill_slot(Path::new("/tmp/h"), Path::new("/dev/loop0"), b"p", 1)
-            .expect("dry run");
 
         let recorded = &sys.runner().recorded;
-        assert_eq!(recorded.len(), 6, "{recorded:?}");
+        assert_eq!(recorded.len(), 5, "{recorded:?}");
         for inv in recorded {
             assert!(
                 matches!(inv.secret, Secret::Stdin(_)),
@@ -1970,6 +1897,7 @@ mod tests {
             1048576,
             4,
             4,
+            None,
         )
         .expect("dry run");
         let line = sys.runner().recorded[0].redacted();

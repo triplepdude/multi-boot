@@ -134,20 +134,21 @@ role = "duress"
 opens = "cover"
 ```
 
-Provisioning gives the decoy's LUKS2 header a second keyslot for the duress passphrase.
-Both keyslots wrap the same volume key, so both passphrases open the same volume and
-read the same bytes.
+Provisioning draws the decoy's volume key itself and formats **two headers** from it with
+`cryptsetup luksFormat --volume-key-file`: one for the decoy's passphrase, one for the
+duress passphrase. Both wrap the same volume key, so both passphrases open the same
+volume and read the same bytes, and each vault slot seals the header made for its own
+passphrase.
 
-It does not then seal that two-keyslot header into both vault slots. Each vault slot gets
-a **copy of the header carrying only its own keyslot** — the decoy's copy keeps the
-decoy's keyslot, the duress copy keeps the duress one. Otherwise anybody who extracted
-either copy and ran `cryptsetup luksDump` on it would see two keyslots, which is to say
-that a second passphrase opens this volume. With the split, each copy dumps as an
-ordinary single-passphrase volume.
-
-Measured against cryptsetup 2.7.0 with this project's header geometry: after killing the
-opposite keyslot in each copy, each copy reports exactly one keyslot, authenticates only
-its own passphrase, and dumps a volume key identical to the other's.
+Each is an ordinary fresh header: one keyslot, keyslot 0, epoch 3 — exactly what a
+volume with a single passphrase dumps as. That is the point. It used to be done by
+adding a second keyslot to the decoy's header and then splitting it into two copies,
+each with the other's keyslot killed, and the copies gave it away: both at epoch 5,
+against a lone volume's 3, and the duress copy holding its passphrase in keyslot 1.
+Anybody given either passphrase could recover its header and read in `cryptsetup
+luksDump` that a second passphrase existed. Measured against cryptsetup 2.7.0; the
+interop tests in `oubliette-sys` and the end-to-end suite check the shape of every
+header now.
 
 ### The read-only passphrase
 
@@ -185,7 +186,7 @@ like.
 **What this does and does not protect.** The read-only mapping is enforced by the
 kernel: nothing that goes through it can write, so a machine that would mount the
 filesystem and quietly replay a journal, run a repair, or update access times cannot. It
-is not a cryptographic restriction. Both keyslots unwrap the same volume key, so
+is not a cryptographic restriction. Both headers unwrap the same volume key, so
 somebody holding the read-only passphrase who runs `cryptsetup` themselves can map the
 same volume read-write. It protects your data from software you do not trust to behave,
 not from a person you do not trust at all. If that is the threat, do not put the volume
@@ -362,9 +363,8 @@ Validation refuses a `duress` role with no `decoy` declared; a `duress` or `read
 entry that does not say what it opens; one that names a container which does not exist,
 or one that is itself a second passphrase rather than a volume; one that asks for a size
 of its own; a `duress` entry pointed at anything but a decoy; and two entries pointed at
-the same volume, because provisioning pins keyslot 0 to a volume's own passphrase and
-keyslot 1 to its second, so only one second
-passphrase per volume is provisioned. A duress passphrase that opens nothing fails
+the same volume, because provisioning makes one second header per volume, so only one
+second passphrase per volume is provisioned. A duress passphrase that opens nothing fails
 *visibly*, which tells the person applying the coercion that they have found something —
 worse than having no duress passphrase at all. A second passphrase that was asked for at
 the prompt and sealed into nothing is the same failure arrived at from the other side.

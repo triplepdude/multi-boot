@@ -390,10 +390,11 @@ a dry run which is the same code with the side effects removed rather than a sec
 implementation left to drift, and it makes "did we pass `--sizelimit`?" a unit test
 instead of something discovered by losing a container.
 
-Passphrases reach commands on stdin, with the one exception cryptsetup forces:
-`luksAddKey` will take the *new* passphrase only from a file, so a container's second
-passphrase is written to the same RAM-backed scratch as its detached header and
-scrubbed with it. `Invocation` has no variant for a passphrase
+Passphrases reach commands on stdin, every one of them. A container with a second
+passphrase gets two headers formatted from one volume key, and the key -- drawn by the
+tool, since `--volume-key-file` takes a path -- is written to the same RAM-backed
+scratch as the detached headers and scrubbed with them once the second header is made.
+`Invocation` has no variant for a passphrase
 argument — the mistake is unrepresentable rather than discouraged — and `Secret`'s
 `Debug` impl redacts, so panic messages and test failures leak nothing.
 
