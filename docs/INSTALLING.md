@@ -427,8 +427,10 @@ sudo $O copy-images --device /dev/sdX --recipe mine.toml ~/Downloads/isos/
 # After adding an image to the recipe, rebuild the boot chain so the menu lists it.
 # This overwrites the first partition's bootloader, so it refuses a disk whose ESP
 # does not carry /EFI/oubliette/boot.conf -- the file provisioning writes -- and names
-# the disk, the partition and the file. --yes overrides that, for an ESP you wiped on
-# purpose; --dry-run shows what would be written and asks nothing of the disk.
+# the disk, the partition and the file; and one whose boot.conf was written for
+# another recipe, a different vault salt, slot count or KDF, which would leave every
+# passphrase for that stick refused at boot. --yes overrides both, for an ESP you
+# wiped on purpose; --dry-run shows what would be written and asks nothing of the disk.
 sudo $O boot-install --recipe mine.toml --device /dev/sdX
 ```
 
@@ -544,8 +546,9 @@ every image, which takes minutes over USB. Worth doing on a stick you suspect of
 failing, or one that has been out of your hands.
 
 The list it reads is `/isos/sha256sums` in plain `sha256sum` format, written by
-`copy-images`. That means the same stick can be checked from any other machine
-without this tool:
+`copy-images --recipe` and by the graphical installer; a stick filled without
+`--recipe` has none, and the entry says so and names the command that writes it. That
+means the same stick can be checked from any other machine without this tool:
 
 ```sh
 cd /path/to/mounted/payload/isos && sha256sum -c sha256sums
