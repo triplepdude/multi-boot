@@ -571,9 +571,33 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
 
     match iso.recipe {
         BootRecipe::Casper => {
-            // casper parses iso-scan/filename itself in
-            // scripts/casper-premount/20iso_scan.
-            args.push(format!("iso-scan/filename={iso_path}"));
+            // Not `iso-scan/filename=`, which is how casper is usually told where its
+            // image is, and which it resolves in scripts/casper-premount/20iso_scan
+            // through `find_path` -- a function that tries only the filesystems
+            // `is_supported_fs` lists, `ext2|ext3|ext4|xfs|jfs|reiserfs|vfat|ntfs|
+            // iso9660|btrfs|udf`, with no exFAT driver in the initrd either. The
+            // payload is exFAT, so every casper entry stopped in the initramfs with
+            // "Could not find the ISO". Read out of ubuntu-26.04.1-desktop-amd64.iso's
+            // own initrd.
+            //
+            // Our hook, from the archive every casper entry now loads, reads this
+            // instead: it asks the helper where the image's bytes are on the payload
+            // and hands casper the partition and the offset, as LIVEMEDIA and
+            // LIVEMEDIA_OFFSET in /conf/param.conf, which casper's `check_dev` loops
+            // and mounts. See boot/initramfs/casper-premount.sh and
+            // `oubliette_unlock::exfat`.
+            args.push(format!("{CASPER_ISO_PARAM}={iso_path}"));
+            // Named rather than left to the initrd's default. Ubuntu's own initrd
+            // sets BOOT=casper when nothing else has, in
+            // conf/conf.d/default-boot-to-casper.conf, and nothing obliges a
+            // derivative's to carry that file: Rescuezilla 2.6.2's does not, and its
+            // own entries pass boot=casper. Without it initramfs-tools runs its
+            // `local` script instead of casper's, which stopped at "No root device
+            // specified. Boot arguments must include a root= parameter." -- measured
+            // booting Rescuezilla 2.6.2 from a stick under OVMF. Ubuntu's own loopback
+            // .cfg can leave it out; a line written here for every casper image
+            // cannot.
+            args.push("boot=casper".into());
             if persistent {
                 // casper has exactly three persistence parameters: persistent,
                 // nopersistent and persistent-path. The volume is found by LABEL.
@@ -680,6 +704,22 @@ fn cmdline(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<Strin
     Ok(args.join(" "))
 }
 
+/// The parameter a casper entry names its image with, for the hook in the archive.
+///
+/// See the casper arm of `cmdline`. Dotted, so the kernel takes it for a module's
+/// parameter and neither warns about it nor hands it to init; it stays in
+/// /proc/cmdline, which is where the hook reads it.
+pub const CASPER_ISO_PARAM: &str = "oubliette.iso";
+
+/// Whether an entry loads the oubliette archive as a second initrd.
+///
+/// Every persistence entry does, for the helper that unlocks the container; and every
+/// casper entry does, persistent or not, because casper cannot find its image on the
+/// exFAT payload without the hook in it.
+fn loads_archive(iso: &IsoEntry, persistent: bool) -> bool {
+    persistent || iso.recipe == BootRecipe::Casper
+}
+
 /// Emit one menu entry.
 fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String, BootError> {
     let iso_path = opts.payload.iso_path(&iso.path);
@@ -757,7 +797,10 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
     // omission: `entry` returned here before any persistence handling, so the second
     // entry would have been a byte-identical hand-off titled "(persistent)", claiming
     // persistence and booting a plain live session.
-    if iso.has_loopback_cfg && !persistent {
+    // Except casper's. Its loopback.cfg passes `iso-scan/filename=`, which casper
+    // cannot resolve on an exFAT payload, and `configfile` leaves no way to load the
+    // archive whose hook can; see the casper arm of `cmdline`.
+    if iso.has_loopback_cfg && !persistent && iso.recipe != BootRecipe::Casper {
         // The image's authors already know the right command line. Use theirs.
         //
         // `$iso_path` is set above and is the documented interface: Ubuntu's
@@ -842,7 +885,7 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
     // that recovers the container's LUKS2 header from the vault. The kernel unpacks
     // concatenated cpio archives in order, which is how microcode is shipped, so this
     // needs nothing of GRUB beyond passing two paths to `initrd`.
-    let archive = if persistent {
+    let archive = if loads_archive(iso, persistent) {
         format!(" ($esp){}", initramfs::ARCHIVE_ESP_PATH)
     } else {
         String::new()
@@ -868,9 +911,11 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
     chain.push_str("    read\n");
     chain.push_str("fi\n");
 
-    if persistent {
+    if loads_archive(iso, persistent) {
         // Refuse rather than boot without the archive, which is the opposite of the
-        // usual preference here.
+        // usual preference here. A casper entry without it cannot find its image, so
+        // it is refused for the same reason in plainer form: the boot would end in
+        // casper's own "Unable to find a medium containing a live file system".
         //
         // The reason is that the failure is invisible. A persistence entry passes
         // `rd.live.overlay=/dev/mapper/<name>` or `persistent`, and with no helper
@@ -889,19 +934,24 @@ fn entry(iso: &IsoEntry, opts: &MenuOptions, persistent: bool) -> Result<String,
         }
         out.push_str("    else\n");
         out.push_str(
-            "        echo 'This entry needs the oubliette persistence helper, and it is not'\n",
+            "        echo 'This entry needs the oubliette helper, and it is not on the ESP'\n",
         );
         out.push_str(&format!(
-            "        echo 'on the ESP at {}.'\n",
+            "        echo 'at {}.'\n",
             initramfs::ARCHIVE_ESP_PATH
         ));
         out.push_str("        echo ''\n");
-        out.push_str(
-            "        echo 'Booting anyway would look like it worked and save nothing, so it'\n",
-        );
-        out.push_str(
-            "        echo 'is refused. Reinstall the boot chain with: oubliette boot-install'\n",
-        );
+        if persistent {
+            out.push_str(
+                "        echo 'Booting anyway would look like it worked and save nothing, so it'\n",
+            );
+            out.push_str("        echo 'is refused.'\n");
+        } else {
+            out.push_str(
+                "        echo 'Without it this system cannot find its image on the stick.'\n",
+            );
+        }
+        out.push_str("        echo 'Reinstall the boot chain with: oubliette boot-install'\n");
         out.push_str("        echo ''\n");
         out.push_str("        echo 'Press a key to return to the menu.'\n");
         out.push_str("        read\n");
@@ -1284,25 +1334,65 @@ mod tests {
             "the persistence entry loads no archive: {persistent_block}"
         );
 
-        // The plain entry still hands off, which is the whole point of having one.
+        // The plain entry does not hand off either, for casper alone: its loopback.cfg
+        // passes iso-scan/filename=, which casper cannot resolve on the exFAT payload.
+        // Other families still hand off; see
+        // `an_image_with_its_own_loopback_cfg_is_handed_control`.
         let plain = cfg
             .split("menuentry ")
             .find(|b| b.starts_with('\'') && !b.contains("(persistent)") && b.contains("loop"))
             .unwrap_or_else(|| panic!("no plain entry in: {cfg}"));
         assert!(
-            plain.contains("configfile /boot/grub/loopback.cfg"),
-            "the plain entry stopped handing off: {plain}"
+            !plain.contains("configfile"),
+            "the plain casper entry hands off to a loopback.cfg casper cannot follow: {plain}"
+        );
+        assert!(
+            plain.contains(initramfs::ARCHIVE_ESP_PATH),
+            "the plain casper entry does not load the archive whose hook finds its \
+             image: {plain}"
         );
     }
 
     #[test]
-    fn casper_gets_iso_scan_and_the_triple_dash() {
+    fn casper_names_its_image_for_the_hook_and_gets_the_triple_dash() {
+        /* casper's own `iso-scan/filename=` cannot find an image on exFAT: its
+         * `find_path` tries only the filesystems `is_supported_fs` lists, and the
+         * initrd has no exFAT driver. So the entry names the image for our hook, which
+         * finds it on the payload and hands casper the offset -- and the entry loads
+         * the archive that hook is in, plain as well as persistent.
+         *
+         * Mutation: putting `iso-scan/filename=` back fails the first assertion;
+         * loading the archive for persistence entries only fails the last. */
         let cfg = generate(
             &manifest(vec![iso("ubuntu.iso", BootRecipe::Casper)]),
             &opts(),
         )
         .expect("generate");
-        assert!(cfg.contains("iso-scan/filename=/isos/ubuntu.iso"), "{cfg}");
+        let kernel_args: Vec<&str> = cfg
+            .lines()
+            .find(|l| l.trim_start().starts_with("linux (loop)/casper/vmlinuz"))
+            .expect("a casper kernel line")
+            .split_whitespace()
+            .collect();
+        assert!(
+            kernel_args.contains(&"oubliette.iso=/isos/ubuntu.iso"),
+            "{kernel_args:?}"
+        );
+        // And `boot=casper` by name: only Ubuntu's own initrd defaults to it, and a
+        // derivative's -- Rescuezilla's -- otherwise runs initramfs-tools' `local`
+        // script and asks for a root= nobody passed. Mutation: dropping it fails this.
+        assert!(kernel_args.contains(&"boot=casper"), "{kernel_args:?}");
+        assert!(
+            !cfg.contains("iso-scan/filename"),
+            "casper was told to look for its image on a filesystem it cannot read: {cfg}"
+        );
+        assert!(
+            cfg.contains(&format!(
+                "initrd (loop)/casper/initrd ($esp){}",
+                initramfs::ARCHIVE_ESP_PATH
+            )),
+            "the plain entry does not load the archive whose hook finds its image: {cfg}"
+        );
         // Three dashes, which is what this test has always been named for. The
         // assertion pinned `" -- quiet splash"`, which only the two-dash form
         // satisfies -- so the test, its own name and docs/BOOT-CHAIN.md:29 disagreed
@@ -1414,16 +1504,26 @@ mod tests {
 
     #[test]
     fn an_image_with_its_own_loopback_cfg_is_handed_control() {
-        // Ubuntu ships one doing exactly iso-scan/filename=${iso_path}. Using theirs
-        // means we guess nothing, so prefer it over our own command line.
-        let mut e = iso("ubuntu.iso", BootRecipe::Casper);
+        // grml's turns $iso_path into findiso=. Using theirs means we guess nothing,
+        // so prefer it over our own command line.
+        let mut e = iso("grml.iso", BootRecipe::LiveBoot);
         e.has_loopback_cfg = true;
         let cfg = generate(&manifest(vec![e]), &opts()).expect("generate");
         assert!(cfg.contains("configfile /boot/grub/loopback.cfg"), "{cfg}");
         // $iso_path must be exported, because that is the interface their file reads.
         assert!(cfg.contains("export iso_path"), "{cfg}");
         // And we must not also emit our own kernel line for it.
-        assert!(!cfg.contains("linux (loop)/casper/vmlinuz"), "{cfg}");
+        assert!(!cfg.contains("linux (loop)/live/vmlinuz"), "{cfg}");
+
+        // Except casper's. Ubuntu's loopback.cfg passes iso-scan/filename=, which
+        // casper cannot resolve on the exFAT payload, so a casper image gets the
+        // generated entry instead, whose hook can. Mutation: dropping the casper
+        // exception from the hand-off fails this.
+        let mut e = iso("ubuntu.iso", BootRecipe::Casper);
+        e.has_loopback_cfg = true;
+        let cfg = generate(&manifest(vec![e]), &opts()).expect("generate");
+        assert!(!cfg.contains("configfile"), "{cfg}");
+        assert!(cfg.contains("linux (loop)/casper/vmlinuz"), "{cfg}");
     }
 
     #[test]

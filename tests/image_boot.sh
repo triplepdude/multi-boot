@@ -107,21 +107,21 @@ saw() { console | grep -qF "$1"; }
 # refuse the live medium but still offer a real target" has nothing to assert against.
 truncate -s 8G "$WORK/target.img"
 
-# And an image for it to install: the same casper-shaped stub tests/qemu_boot.sh boots,
+# And an image for it to install: the same live-boot-shaped stub tests/qemu_boot.sh boots,
 # carrying its own loopback.cfg, so the hand-off into it can be seen from the console.
 # It travels on a disk of its own, labeled for the install stage to find by name rather
 # than by whatever device letter QEMU's attachment order produced. A file on a
 # filesystem rather than the ISO as a raw disk, because the installer examines a path
 # and refuses anything that is not a regular file -- right for an installer, so this
 # accommodates it.
-mkdir -p "$WORK/isos" "$WORK/tree/casper" "$WORK/tree/boot/grub" "$WORK/tree/EFI/BOOT"
-echo stub > "$WORK/tree/casper/vmlinuz"
-echo stub > "$WORK/tree/casper/initrd"
-echo stub > "$WORK/tree/casper/filesystem.squashfs"
+mkdir -p "$WORK/isos" "$WORK/tree/live" "$WORK/tree/boot/grub" "$WORK/tree/EFI/BOOT"
+echo stub > "$WORK/tree/live/vmlinuz"
+echo stub > "$WORK/tree/live/initrd.img"
+echo stub > "$WORK/tree/live/filesystem.squashfs"
 cat > "$WORK/tree/boot/grub/loopback.cfg" <<'CFG'
 menuentry "OUBLIETTE-LOOPBACK-REACHED" {
-    linux /casper/vmlinuz iso-scan/filename=${iso_path} --- quiet
-    initrd /casper/initrd
+    linux /live/vmlinuz boot=live findiso=${iso_path} quiet
+    initrd /live/initrd.img
 }
 CFG
 dd if=/dev/zero of="$WORK/tree/EFI/BOOT/BOOTX64.EFI" bs=1k count=32 status=none
@@ -466,7 +466,7 @@ inst() { console | sed -n "s/^.*oubliette-selftest-install $1: \\(.*\\)\$/\\1/p"
 
 saw "oubliette-selftest-install:" || fail "oubliette-selftest-install.service never ran"
 case "$(inst probe)" in
-    *'"recipe":"casper"'*) ok "the installer examined the test image and recognized casper" ;;
+    *'"recipe":"live-boot"'*) ok "the installer examined the test image and recognized live-boot" ;;
     *) fail "the installer did not recognize the test image: $(inst probe)" ;;
 esac
 # The OS's own container is named for the image, then the decoy, then the duress

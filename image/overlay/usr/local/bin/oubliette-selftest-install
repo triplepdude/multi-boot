@@ -13,7 +13,7 @@
 # image, which is the only place a user ever runs it.
 #
 # tests/image_boot.sh puts this on the command line, attaches a blank target disk and a
-# second disk labeled OUBLIETTE_ISOS carrying a small casper-shaped ISO, greps these
+# second disk labeled OUBLIETTE_ISOS carrying a small live-boot-shaped ISO, greps these
 # lines, and then boots the target under the same firmware to see GRUB come up with the
 # menu this install wrote. Each line is a fixed `oubliette-selftest-install <name>:
 # <value>` for the same reason the self-test's are: one format, parsed in one place.
@@ -89,8 +89,8 @@ ISO=/mnt/oubliette-isos/test.iso
 probed=$(api POST /api/probe "{\"path\":\"$ISO\"}")
 say probe "$probed"
 case "$probed" in
-    *'"recipe":"casper"'*) ;;
-    *) finish "failed: the image was not recognized as casper: $probed" ;;
+    *'"recipe":"live-boot"'*) ;;
+    *) finish "failed: the image was not recognized as live-boot: $probed" ;;
 esac
 
 # Step two: the plan. Its own encrypted persistence for the one OS, plus a decoy and

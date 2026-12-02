@@ -27,7 +27,7 @@
 # The work falls into three parts with different needs, and OUBLIETTE_QEMU_BOOT_STAGE
 # runs one of them alone:
 #
-#   iso         build the casper-shaped test image, to OUBLIETTE_QEMU_BOOT_ISO.
+#   iso         build the live-boot-shaped test image, to OUBLIETTE_QEMU_BOOT_ISO.
 #               Needs xorriso and nothing else.
 #   provision   catalog that image and provision a stick around it, left at
 #               OUBLIETTE_QEMU_BOOT_STICK. Needs root, device-mapper and the tools
@@ -186,21 +186,27 @@ else
     [ -n "$TEST_ISO" ] || TEST_ISO="$WORK/test.iso"
 fi
 if [ "$skip_iso" = no ]; then
-# A casper-shaped ISO that ships its own loopback.cfg, like Ubuntu's does.
-mkdir -p "$WORK/tree/casper" "$WORK/tree/boot/grub" "$WORK/tree/EFI/BOOT"
-echo stub > "$WORK/tree/casper/vmlinuz"
-echo stub > "$WORK/tree/casper/initrd"
-echo stub > "$WORK/tree/casper/filesystem.squashfs"
+# A live-boot-shaped ISO that ships its own loopback.cfg, the way grml's does.
+#
+# It was casper-shaped, like Ubuntu's, until casper entries stopped handing off to the
+# image's loopback.cfg: Ubuntu's passes iso-scan/filename=, which casper cannot resolve
+# on the exFAT payload, so the generator now writes casper's entry itself (see the
+# casper arm of `cmdline` in crates/oubliette-boot). The hand-off this test exists to
+# watch is still how every other family's plain entry boots, so it is watched with one.
+mkdir -p "$WORK/tree/live" "$WORK/tree/boot/grub" "$WORK/tree/EFI/BOOT"
+echo stub > "$WORK/tree/live/vmlinuz"
+echo stub > "$WORK/tree/live/initrd.img"
+echo stub > "$WORK/tree/live/filesystem.squashfs"
 cat > "$WORK/tree/boot/grub/loopback.cfg" <<'CFG'
 menuentry "OUBLIETTE-LOOPBACK-REACHED" {
-    linux /casper/vmlinuz iso-scan/filename=${iso_path} --- quiet
-    initrd /casper/initrd
+    linux /live/vmlinuz boot=live findiso=${iso_path} quiet
+    initrd /live/initrd.img
 }
 CFG
 dd if=/dev/zero of="$WORK/tree/EFI/BOOT/BOOTX64.EFI" bs=1k count=32 status=none
 xorriso -as mkisofs -quiet -V "Oubliette Test Image" -o "$TEST_ISO" "$WORK/tree" 2>/dev/null ||
     fail "could not build the test ISO"
-ok "built a casper-shaped test ISO carrying its own loopback.cfg"
+ok "built a live-boot-shaped test ISO carrying its own loopback.cfg"
 if [ "$STAGE" = iso ]; then
     echo
     echo "$checks checks passed: the test image is at $TEST_ISO"
@@ -242,10 +248,10 @@ printf 'work-passphrase\n' > "$WORK/pw.txt"
 "$OUBLIETTE" catalog-add --recipe "$WORK/recipe.toml" --iso "$TEST_ISO" \
     --name test.iso > "$WORK/catalog.log" 2>&1 ||
     { cat "$WORK/catalog.log" >&2; fail "catalog-add failed"; }
-grep -q "Casper" "$WORK/catalog.log" || fail "the image was not identified as casper"
+grep -q "LiveBoot" "$WORK/catalog.log" || fail "the image was not identified as live-boot"
 grep -q "own loopback:   true" "$WORK/catalog.log" ||
     fail "its own loopback.cfg was not detected"
-ok "cataloged the image as casper with its own loopback.cfg"
+ok "cataloged the image as live-boot with its own loopback.cfg"
 
 truncate -s $((1024 * MIB)) "$WORK/stick.img"
 LOOP=$(losetup -fP --show "$WORK/stick.img")

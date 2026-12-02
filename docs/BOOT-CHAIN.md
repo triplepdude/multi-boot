@@ -32,9 +32,37 @@ initrd /casper/initrd
 
 `loopback.cfg` is a GRUB convention: a config a host bootloader `source`s after
 `loopback`-mounting the image, and `${iso_path}` is the variable it expects the host to
-have set. Ubuntu ships the file *for this purpose*. The work is already done. casper
-implements its side in `scripts/casper-premount/20iso_scan`, which parses
-`iso-scan/filename=` itself and sets `LIVEMEDIA` in `/conf/param.conf`.
+have set. Ubuntu ships the file *for this purpose*. casper implements its side in
+`scripts/casper-premount/20iso_scan`, which parses `iso-scan/filename=` itself and sets
+`LIVEMEDIA` in `/conf/param.conf`.
+
+**And on this stick, casper cannot use it.** `20iso_scan` resolves the path with
+`find_path` from `scripts/casper-helpers`, which tries only a partition whose filesystem
+passes `is_supported_fs`:
+
+```
+ext2|ext3|ext4|xfs|jfs|reiserfs|vfat|ntfs|iso9660|btrfs|udf)
+```
+
+The payload is exFAT, which is not on the list, and the initrd carries no exFAT module
+to mount it with if it were -- both read out of `ubuntu-26.04.1-desktop-amd64.iso`'s
+own `/casper/initrd`. So every casper entry stopped in the initramfs with "Could not
+find the ISO", the plain entries that handed off to `loopback.cfg` included, and the
+boot test, whose kernel is a stub, never got far enough to see it.
+
+casper has a second way in that needs no filesystem driver. Given `LIVEMEDIA=<device>`
+and `LIVEMEDIA_OFFSET=<bytes>` in `/conf/param.conf` -- the hand-over `20iso_scan`
+itself makes -- `check_dev` puts a loop device over that device at that offset and
+mounts the ISO9660 filesystem it finds there. An image stored in one run on the payload
+partition is an ISO9660 filesystem at some offset into it. So a casper entry is written
+by the generator rather than handed to `loopback.cfg`: it passes
+`oubliette.iso=/isos/<name>` instead of `iso-scan/filename=`, and loads the oubliette
+archive as a second initrd, plain or persistent. The archive's premount hook asks
+`oubliette-unlock --locate-iso` where the image's bytes are -- it reads the exFAT
+boot sector, the directory entries down the path and the file's cluster run, and
+refuses an image stored in pieces -- and writes the partition and the offset to
+`/conf/param.conf`. casper then loops and mounts the image exactly as it would one
+`20iso_scan` had found. See `crates/oubliette-unlock/src/exfat.rs`.
 
 **Fedora / dracut.** `iso-scan/filename=` is documented in `dracut.cmdline.7` and
 implemented by `parse-iso-scan.sh` (hook `cmdline/31`) plus `/sbin/iso-scan`. A working
@@ -106,6 +134,8 @@ Two constraints come with `iso-scan`, and both are real:
   partition read-write at `/isodevice`.
 - casper excludes `/sys/block/loop*` from its scan, so the ISO cannot itself live on a
   loop device. It can live on an already-unlocked dm-crypt device.
+- casper's `find_path` cannot read the exFAT payload at all, which is why casper does
+  not use `iso-scan` here; see the casper section above.
 
 ### Encrypted persistence also needs no patching
 
@@ -526,7 +556,7 @@ every live boot.
 
 | | mechanism | injection |
 |---|---|---|
-| Ubuntu/casper | `loopback` + the image's own `loopback.cfg` | none |
+| Ubuntu/casper | `loopback` + `oubliette.iso=`; the archive's hook finds the image on the exFAT payload and hands casper `LIVEMEDIA` and `LIVEMEDIA_OFFSET`. The image must be stored in one run | the second `initrd`, on every casper entry |
 | Fedora/dracut | `loopback` + `iso-scan/filename=` + `root=live:CDLABEL=` | none |
 | Debian live-boot | `loopback` + `findiso=` | none |
 | archiso | `loopback` + `img_dev=`/`img_loop=` | none |

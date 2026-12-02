@@ -10,6 +10,11 @@
 #
 # Must run before casper's own setup_overlay, hence the 05 prefix.
 #
+# It also finds casper's image, on every casper entry, persistent or not. casper's own
+# iso-scan cannot read the exFAT payload -- see "The image this entry boots" below --
+# so the entry names the image with oubliette.iso= and this hands casper the partition
+# and the image's offset on it. Before 20iso_scan, which therefore has nothing to do.
+#
 # # Being first means being early, and the stick may not be there yet
 #
 # ORDER puts this hook first in the premount stage, and casper's mountroot runs that
@@ -82,14 +87,42 @@ OUBLIETTE_UNLOCK="/usr/lib/oubliette/oubliette-unlock"
 
 : "${OUBLIETTE_MAPPER:=oubliette}"
 
-# Only act when persistence was asked for. casper spells the parameter `persistent`
-# and live-boot spells it `persistence`, and this one file is installed as a hook for
-# both, so either will do.
-if ! grep -qwE 'persistent|persistence' /proc/cmdline; then
-    exit 0
+read -r oubliette_cmdline < /proc/cmdline || oubliette_cmdline=""
+
+# The image this entry boots, when the entry asks this hook to find it.
+#
+# casper cannot find it itself. Its `iso-scan/filename=` goes through `find_path`,
+# which tries only filesystems `is_supported_fs` lists -- and exFAT, which the payload
+# always is, is not among them, nor does the initrd carry a driver for it. So every
+# casper entry on a stick stopped in the initramfs with "Could not find the ISO". The
+# menu now passes `oubliette.iso=<path>` instead, and this asks the helper where that
+# image's bytes are on the payload partition, and hands casper the partition and the
+# offset as LIVEMEDIA and LIVEMEDIA_OFFSET in /conf/param.conf -- the file casper's
+# ORDER sources after every premount script, and the same hand-over its own
+# 20iso_scan makes. casper's `check_dev` then loops the partition at that offset and
+# mounts the ISO9660 filesystem it finds there. See src/exfat.rs in oubliette-unlock.
+#
+# Only casper's command lines carry it; for live-boot, which runs this same file, this
+# is always empty.
+oubliette_iso=""
+# The command line is a list of words, so word splitting is the point here.
+# shellcheck disable=SC2086
+for oubliette_word in $oubliette_cmdline; do
+    case "$oubliette_word" in
+    oubliette.iso=*) oubliette_iso=${oubliette_word#oubliette.iso=} ;;
+    esac
+done
+
+# Persistence is asked for by name. casper spells the parameter `persistent` and
+# live-boot spells it `persistence`, and this one file is installed as a hook for both,
+# so either will do.
+oubliette_persist=no
+if grep -qwE 'persistent|persistence' /proc/cmdline; then
+    oubliette_persist=yes
 fi
 
-if [ -b "/dev/mapper/$OUBLIETTE_MAPPER" ]; then
+# Nothing to do on a boot that asks for neither.
+if [ -z "$oubliette_iso" ] && [ "$oubliette_persist" = no ]; then
     exit 0
 fi
 
@@ -138,8 +171,6 @@ oubliette_notice() {
 if [ -n "${OUBLIETTE_PAYLOAD_UUID:-}" ]; then
     oubliette_link="/dev/disk/by-uuid/$OUBLIETTE_PAYLOAD_UUID"
     oubliette_wait=30
-    read -r oubliette_cmdline < /proc/cmdline || oubliette_cmdline=""
-    # The command line is a list of words, so word splitting is the point here.
     # shellcheck disable=SC2086
     for oubliette_word in $oubliette_cmdline; do
         case "$oubliette_word" in
@@ -162,10 +193,36 @@ if [ -n "${OUBLIETTE_PAYLOAD_UUID:-}" ]; then
         oubliette_waited=$((oubliette_waited + 1))
     done
     if ! [ -b "$oubliette_link" ]; then
-        oubliette_notice "the stick's payload partition did not appear within \
+        if [ -n "$oubliette_iso" ]; then
+            oubliette_notice "the stick's payload partition did not appear within \
+${oubliette_wait}s, so $oubliette_iso cannot be found on it"
+        else
+            oubliette_notice "the stick's payload partition did not appear within \
 ${oubliette_wait}s; persistence not unlocked and this session will not be saved"
+        fi
         exit 0
     fi
+fi
+
+# Find the image first: without it there is no system to boot, and nothing to ask a
+# passphrase for. A failure is the helper's message, which names the image and what
+# to do -- copy it again, when it is stored in pieces -- and casper then stops with
+# its own "Unable to find a medium containing a live file system" after it.
+if [ -n "$oubliette_iso" ]; then
+    if oubliette_where=$("$OUBLIETTE_UNLOCK" --config /etc/oubliette/boot.conf \
+        --locate-iso "$oubliette_iso" 2> /tmp/oubliette-locate.err < /dev/null); then
+        mkdir -p /conf
+        echo "LIVEMEDIA=${oubliette_where% *}" >> /conf/param.conf
+        echo "LIVEMEDIA_OFFSET=${oubliette_where#* }" >> /conf/param.conf
+    else
+        oubliette_why=$(cat /tmp/oubliette-locate.err 2> /dev/null)
+        oubliette_notice "${oubliette_why#oubliette-unlock: }"
+        exit 0
+    fi
+fi
+
+if [ "$oubliette_persist" = no ] || [ -b "/dev/mapper/$OUBLIETTE_MAPPER" ]; then
+    exit 0
 fi
 
 # As in the dracut hook: the prompt is in prompt.sh because the helper reads stdin and

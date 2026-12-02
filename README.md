@@ -186,7 +186,7 @@ family documents:
 
 | family | how | injection needed |
 |---|---|---|
-| Ubuntu / casper | the image's own `loopback.cfg`, else `iso-scan/filename=` | none |
+| Ubuntu / casper | `oubliette.iso=`: casper cannot read the exFAT payload, so a hook finds the image's offset on it and hands casper the partition and the offset | the second initrd, on every casper entry |
 | Fedora / dracut | `iso-scan/filename=` + `root=live:CDLABEL=` | none |
 | Debian live-boot | `findiso=` | none |
 | archiso | `img_dev=` + `img_loop=` | none |

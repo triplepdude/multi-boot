@@ -403,8 +403,20 @@ cp "$HELPER" /tmp/real-helper
 cat > "$HELPER" << 'STUB'
 #!/bin/sh
 # Stands in for oubliette-unlock: records its arguments and what arrived on stdin, and
-# exits with whatever /tmp/stub-status says, so the retry loop can be driven.
+# exits with whatever /tmp/stub-status says, so the retry loop can be driven. Asked
+# where an image is, it answers from /tmp/stub-where, or fails the way the real one
+# does for a fragmented image when /tmp/stub-where-status is not 0.
 printf '%s\n' "$*" >> /tmp/stub-argv
+case "$*" in
+*--locate-iso*)
+    if [ "$(cat /tmp/stub-where-status 2> /dev/null || echo 0)" = "0" ]; then
+        cat /tmp/stub-where
+        exit 0
+    fi
+    echo "oubliette-unlock: /isos/u.iso is stored in pieces on the payload partition" >&2
+    exit 1
+    ;;
+esac
 cat >> /tmp/stub-stdin
 printf '\n' >> /tmp/stub-stdin
 exit "$(cat /tmp/stub-status)"
@@ -467,6 +479,75 @@ for spelling in persistent persistence; do
     [ -s /tmp/stub-argv ] || fail "the hook ignored a boot that asked for '$spelling'"
 done
 ok "both spellings of the parameter are recognized"
+
+# --- the image, for casper ----------------------------------------------------------
+#
+# casper cannot mount the exFAT payload, so a casper entry names its image with
+# `oubliette.iso=` and the hook asks the helper where that image's bytes are, then
+# hands casper the partition and the offset in /conf/param.conf, which casper's ORDER
+# sources after every premount script. The helper is the stub here: what is under test
+# is the hook's side of the hand-over. The helper's side is tested against real exFAT
+# volumes in crates/oubliette-unlock.
+echo "/dev/sdz2 1234567" > /tmp/stub-where
+echo 0 > /tmp/stub-where-status
+rm -f /conf/param.conf
+echo "BOOT_IMAGE=/casper/vmlinuz boot=casper oubliette.iso=/isos/u.iso quiet" > /etc/fake-cmdline
+reset_stub 0
+run_hook < /dev/null
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status locating an image:
+$(cat /tmp/err)"
+[ "$(prompts)" = "0" ] || fail "the hook prompted on a boot that asked for no persistence"
+grep -qx 'LIVEMEDIA=/dev/sdz2' /conf/param.conf 2> /dev/null ||
+    fail "casper was not handed the partition the image is on:
+$(cat /conf/param.conf 2> /dev/null)"
+grep -qx 'LIVEMEDIA_OFFSET=1234567' /conf/param.conf ||
+    fail "casper was not handed the offset of the image:
+$(cat /conf/param.conf)"
+case "$(sed -n 1p /tmp/stub-argv)" in
+*"--config $CONF"*"--locate-iso /isos/u.iso"*) ;;
+*) fail "the helper was not asked where /isos/u.iso is: [$(sed -n 1p /tmp/stub-argv)]" ;;
+esac
+ok "an image the entry names is located, and casper is handed the partition and the offset"
+
+# One that cannot be booted from: the helper's reason reaches the screen, casper is
+# handed nothing, and nobody is asked for a passphrase for a system that will not start.
+echo 1 > /tmp/stub-where-status
+rm -f /conf/param.conf
+echo "BOOT_IMAGE=/casper/vmlinuz boot=casper oubliette.iso=/isos/u.iso persistent quiet" \
+    > /etc/fake-cmdline
+reset_stub 0
+printf 'a passphrase\n' > /tmp/typed
+run_hook < /tmp/typed
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status when the image could not be found"
+if grep -q 'LIVEMEDIA' /conf/param.conf 2> /dev/null; then
+    fail "casper was handed a location for an image that was not found"
+fi
+grep -q 'oubliette: /isos/u.iso is stored in pieces' /tmp/err ||
+    fail "the reason the image cannot be booted did not reach the screen:
+$(cat /tmp/err)"
+[ "$(prompts)" = "0" ] ||
+    fail "the hook asked for a passphrase for a system that cannot boot"
+ok "an image that cannot be booted from is named with the reason, and nothing is asked"
+
+# Both: the image first, then the passphrase.
+echo 0 > /tmp/stub-where-status
+rm -f /conf/param.conf
+reset_stub 0
+run_hook < /tmp/typed
+[ "$hook_status" = "0" ] || fail "the hook exited $hook_status locating and unlocking"
+case "$(sed -n 1p /tmp/stub-argv)" in
+*--locate-iso*) ;;
+*) fail "the image was not located before the unlock: [$(cat /tmp/stub-argv)]" ;;
+esac
+case "$(sed -n 2p /tmp/stub-argv)" in
+*--open*) ;;
+*) fail "the unlock did not follow the image's location: [$(cat /tmp/stub-argv)]" ;;
+esac
+[ "$(prompts)" = "1" ] || fail "locating and unlocking drew $(prompts) prompts, expected 1"
+grep -qx 'LIVEMEDIA_OFFSET=1234567' /conf/param.conf ||
+    fail "a persistent entry did not hand casper the image's offset"
+ok "a persistent entry locates its image before it prompts for the passphrase"
+rm -f /conf/param.conf
 
 # The passphrase itself. Deliberately awkward: spaces, a dollar sign and quotes, so
 # that word splitting or an unquoted expansion anywhere along the way shows up here.
