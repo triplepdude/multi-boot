@@ -20,6 +20,32 @@ const PREFERRED: &[&str] = &["/run", "/dev/shm"];
 pub struct Scratch {
     dir: PathBuf,
     ram_backed: bool,
+    /// Whether this directory was made for this run alone, and so is this value's to
+    /// remove when it is dropped. See [`Scratch::namespaced`].
+    own: bool,
+}
+
+impl Drop for Scratch {
+    /// Remove a run's own directory, if it is empty -- and its empty subdirectories,
+    /// such as a mount point that has been unmounted -- and nothing else.
+    ///
+    /// `remove_dir`, never `remove_dir_all`: a payload partition may still be mounted
+    /// under here when something fails, and removing a directory tree recursively
+    /// would delete the files on it. A mount point that is still in use, or any
+    /// directory with something left in it, refuses and stays.
+    fn drop(&mut self) {
+        if !self.own {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    let _ = std::fs::remove_dir(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
 }
 
 impl Scratch {
@@ -58,6 +84,7 @@ impl Scratch {
                 return Ok(Self {
                     dir,
                     ram_backed: true,
+                    own: false,
                 });
             }
         }
@@ -67,26 +94,42 @@ impl Scratch {
         Ok(Self {
             dir,
             ram_backed: false,
+            own: false,
         })
     }
 
-    /// A scratch directory namespaced by `tag`.
+    /// A scratch directory of this run's own, named for `tag`.
     ///
-    /// Two operations running at once — unlocking two different sticks, or a test
-    /// suite running in parallel — would otherwise write headers to the same
-    /// filenames under the same directory, and one of them would delete the other's
-    /// file out from under it on drop. The tag keeps them apart.
+    /// Two operations running at once -- unlocking two different sticks, copying
+    /// images onto two of them, or a test suite running in parallel -- would
+    /// otherwise write headers to the same filenames under the same directory, and
+    /// one of them would delete the other's file out from under it on drop.
     ///
-    /// The tag is reduced to `[A-Za-z0-9._-]` so a container or mapper name cannot
+    /// The tag alone did not keep them apart, because the tags are the commands' own
+    /// constants: every `copy-images` used `copy-images` and mounted its payload at
+    /// `.../copy-images/payload`, so a second run for a second stick mounted on top
+    /// of the first and the first run's later writes landed on the wrong stick;
+    /// `status` and `unlock` shared `status`; and `provision` and the installer use
+    /// the recipe's name, which `oubliette init` defaults. So the directory is the
+    /// tag, this process's ID and a counter, and it is removed again when it is
+    /// dropped empty; see the `Drop` impl.
+    ///
+    /// The tag is reduced to `[A-Za-z0-9_-]` so a container or mapper name cannot
     /// escape the scratch directory.
     pub fn namespaced(tag: &str) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         let base = Self::discover()?;
-        let dir = base.dir.join(sanitize_tag(tag));
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = base
+            .dir
+            .join(format!("{}-{}-{n}", sanitize_tag(tag), std::process::id()));
         std::fs::create_dir_all(&dir)?;
         Self::restrict(&dir)?;
         Ok(Self {
             dir,
             ram_backed: base.ram_backed,
+            own: true,
         })
     }
 
@@ -94,7 +137,11 @@ impl Scratch {
     pub fn at(dir: PathBuf, ram_backed: bool) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         Self::restrict(&dir)?;
-        Ok(Self { dir, ram_backed })
+        Ok(Self {
+            dir,
+            ram_backed,
+            own: false,
+        })
     }
 
     fn writable(dir: &Path) -> bool {
@@ -919,7 +966,58 @@ mod tests {
     #[test]
     fn an_empty_tag_still_yields_a_directory() {
         let s = Scratch::namespaced("").expect("namespaced");
-        assert!(s.dir().ends_with("default"));
+        let name = s
+            .dir()
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.starts_with("default-"), "{name}");
+    }
+
+    #[test]
+    fn two_runs_with_one_tag_get_directories_of_their_own() {
+        /* The tags are the commands' constants -- every `copy-images` used
+         * `copy-images` -- so two runs at once shared a directory: the second mounted
+         * its payload on top of the first's, and the first run's later writes landed
+         * on the second stick. Two values in one process stand for two runs here; the
+         * process ID in the name separates two processes the same way the counter
+         * separates these.
+         *
+         * Mutation: naming the directory for the tag alone fails the first assertion. */
+        let a = Scratch::namespaced("copy-images").expect("a");
+        let b = Scratch::namespaced("copy-images").expect("b");
+        assert_ne!(a.dir(), b.dir(), "two runs with one tag share a directory");
+        assert!(
+            a.dir()
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("copy-images-")),
+            "{}",
+            a.dir().display()
+        );
+
+        // Dropped empty, a run's directory goes, with an empty mount point in it; the
+        // base directory every run shares stays.
+        let dir = a.dir().to_path_buf();
+        std::fs::create_dir(dir.join("payload")).expect("a mount point");
+        drop(a);
+        assert!(!dir.exists(), "an empty run directory was left behind");
+        assert!(
+            Scratch::discover().expect("base").dir().exists(),
+            "the shared base went"
+        );
+
+        // With something left in it -- a file, or a payload still mounted -- it stays,
+        // and so does what is in it: this never removes recursively.
+        let dir = b.dir().to_path_buf();
+        std::fs::create_dir(dir.join("payload")).expect("a mount point");
+        std::fs::write(dir.join("payload/on-the-stick"), b"x").expect("a file");
+        drop(b);
+        assert!(
+            dir.join("payload/on-the-stick").exists(),
+            "dropping a run's directory removed what was in it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
