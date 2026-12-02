@@ -379,7 +379,8 @@ impl App {
             bytes: meta.len(),
             sha256,
             recipe: probe.recipe,
-            supports_persistence: probe.recipe.supports_persistence(),
+            supports_persistence: probe.recipe.supports_persistence()
+                && !oubliette_manifest::refuses_persistence(extra_cmdline.as_deref()),
             volume_id: (!probe.volume_id.trim().is_empty()).then(|| probe.volume_id.clone()),
             has_loopback_cfg: probe.has_loopback_cfg,
             extra_cmdline,
@@ -623,7 +624,8 @@ pub fn route(app: &Arc<App>, req: &Request) -> Response {
                     name: e.name.clone(),
                     description: e.description.clone(),
                     recipe: e.recipe,
-                    supports_persistence: e.recipe.supports_persistence(),
+                    supports_persistence: e.recipe.supports_persistence()
+                        && !oubliette_manifest::refuses_persistence(e.extra_cmdline.as_deref()),
                     bytes: e.bytes,
                     released: e.released.clone(),
                     website: e.website.clone(),
@@ -1257,6 +1259,49 @@ mod tests {
         assert_eq!(entries[0]["recipe"], "dracut");
         // The URL is of no use to the page and is not sent.
         assert!(entries[0].get("url").is_none(), "{:?}", entries[0]);
+    }
+
+    #[test]
+    fn the_shipped_tails_is_listed_without_persistence() {
+        /* /api/catalog's supportsPersistence is what the page defaults a selection's
+         * encryption from, and it came from the family alone: Tails, live-boot, was
+         * offered a container by default, which its own `nopersistence` never uses.
+         * Read from the catalog the installer ships, so the entry under test is the
+         * one people get. */
+        let app = Arc::new(App::new(
+            oubliette_catalog::Catalog::from_toml(crate::BUILTIN_CATALOG)
+                .expect("the built-in catalog parses"),
+            std::env::temp_dir().join("oubliette-installer-api-tails"),
+        ));
+        let req = Request {
+            method: "GET".into(),
+            path: "/api/catalog".into(),
+            ..Default::default()
+        };
+        let res = route(&app, &req);
+        let crate::http::Body::Bytes(body) = res.body else {
+            panic!("expected a fixed body")
+        };
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let entries = json["entries"].as_array().expect("an entries array");
+        let tails: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|e| e["id"].as_str().is_some_and(|id| id.starts_with("tails")))
+            .collect();
+        assert!(
+            !tails.is_empty(),
+            "the shipped catalog has no Tails to check"
+        );
+        for t in &tails {
+            assert_eq!(t["supportsPersistence"], false, "{t}");
+        }
+        // And the rest of live-boot still has it: the word decides, not the family.
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["recipe"] == "live-boot" && e["supportsPersistence"] == true),
+            "no live-boot entry offers persistence any more"
+        );
     }
 
     #[test]

@@ -1151,7 +1151,7 @@ pub fn generate(manifest: &PublicManifest, opts: &MenuOptions) -> Result<String,
         // A persistence entry only makes sense for families that take one. An image
         // that ships its own loopback.cfg still gets one: `entry` hands off only for
         // the plain entry and builds the family line for this one. See there.
-        if opts.offer_persistence && iso.recipe.supports_persistence() {
+        if opts.offer_persistence && iso.supports_persistence() {
             out.push_str(&entry(iso, opts, true)?);
             out.push('\n');
         }
@@ -1694,6 +1694,28 @@ mod tests {
         let handoff = cfg.find("configfile /boot/grub/loopback.cfg").unwrap();
         assert!(cfg.find("set oubliette_root=$root").unwrap() < handoff);
         assert!(cfg.find("set root=$oubliette_root").unwrap() > handoff);
+    }
+
+    #[test]
+    fn an_image_that_switches_persistence_off_is_given_no_persistent_entry() {
+        /* Tails' every kernel line says `nopersistence`, and live-boot honours it
+         * wherever it sits, so a `(persistent)` entry for it asked for a passphrase,
+         * unlocked the container and saved nothing. The same image without the word
+         * still gets one, so it is the word that decides, not the family. */
+        let mut o = opts();
+        o.offer_persistence = true;
+        let mut tails = iso("tails.iso", BootRecipe::LiveBoot);
+        tails.extra_cmdline = Some("config nopersistence noprompt module=Tails".into());
+        let cfg = generate(&manifest(vec![tails.clone()]), &o).expect("generate");
+        assert!(!cfg.contains("(persistent)"), "{cfg}");
+        assert!(
+            !cfg.lines()
+                .any(|l| l.contains("linux (loop)") && l.contains(" persistence ")),
+            "a kernel line still asks for persistence: {cfg}"
+        );
+        tails.extra_cmdline = Some("config noprompt module=Tails".into());
+        let cfg = generate(&manifest(vec![tails]), &o).expect("generate");
+        assert!(cfg.contains("(persistent)"), "{cfg}");
     }
 
     #[test]

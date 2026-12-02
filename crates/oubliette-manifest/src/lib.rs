@@ -394,7 +394,34 @@ pub struct PublicManifest {
     pub isos: Vec<IsoEntry>,
 }
 
+/// Whether an image's own kernel parameters switch persistence off, whatever else the
+/// line says.
+///
+/// Tails passes `nopersistence` on every line it boots with, and live-boot turns
+/// persistence on only when `PERSISTENCE` is set and `NOPERSISTENCE` is not, so the
+/// word wins wherever it sits -- after the `persistence` the menu adds, too, which is
+/// where an image's own parameters go. casper's spelling is `nopersistent`. An image
+/// that says either gets no persistence from any entry, so it must be offered none: a
+/// container for it took a vault slot and a passphrase, the `(persistent)` entry asked
+/// for it, unlocked it and left it mapped, and the session saved nothing.
+///
+/// One rule, asked by the menu generator, the installer's planner and the installer's
+/// list of what each image supports, alongside [`BootRecipe::supports_persistence`].
+pub fn refuses_persistence(extra_cmdline: Option<&str>) -> bool {
+    extra_cmdline.is_some_and(|line| {
+        line.split_whitespace()
+            .any(|word| word == "nopersistence" || word == "nopersistent")
+    })
+}
+
 impl IsoEntry {
+    /// Whether this image can be given persistence: its family writes a persistence
+    /// entry, and its own parameters do not switch persistence off. See
+    /// [`refuses_persistence`].
+    pub fn supports_persistence(&self) -> bool {
+        self.recipe.supports_persistence() && !refuses_persistence(self.extra_cmdline.as_deref())
+    }
+
     /// Render this entry on its own, as a `[[iso]]` table ready to append to a recipe.
     ///
     /// For adding an image to a recipe without serializing the whole document.
@@ -1207,6 +1234,19 @@ impl PublicManifest {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_that_switches_persistence_off_is_found_as_a_word() {
+        // Both families' spellings, anywhere on the line; and only as a whole word,
+        // since a parameter that merely contains it is something else.
+        assert!(refuses_persistence(Some("config nopersistence noprompt")));
+        assert!(refuses_persistence(Some("quiet nopersistent")));
+        assert!(!refuses_persistence(Some(
+            "persistence persistence-label=writable"
+        )));
+        assert!(!refuses_persistence(Some("live.nopersistence=0")));
+        assert!(!refuses_persistence(None));
+    }
 
     #[test]
     fn two_iso_paths_differing_only_in_case_are_refused() {

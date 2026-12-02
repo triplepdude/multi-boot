@@ -243,7 +243,9 @@ Three entries are worth knowing about before you pick them:
 - **Tails** runs here with no persistence at all. Tails keeps its own encrypted
   Persistent Storage on the stick it was installed to, and that cannot exist on this
   layout, so it boots amnesic every time — which is Tails' own default and its safest
-  mode. It also boots with Tails' own kernel hardening parameters, copied from the boot
+  mode. The installer offers it no encrypted persistence either, and the menu writes it
+  no `(persistent)` entry: Tails' own `nopersistence` would make any such container go
+  unused. It also boots with Tails' own kernel hardening parameters, copied from the boot
   configuration inside its ISO, rather than with the generic ones for its family. Worth
   knowing: Tails' own FAQ discourages sharing a USB stick with other live systems.
 - **Ubuntu MATE** is pinned to 24.04.5 rather than 26.04, because Ubuntu MATE published

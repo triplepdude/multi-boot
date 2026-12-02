@@ -643,6 +643,16 @@ pub enum PlanError {
         /// Its boot family.
         recipe: BootRecipe,
     },
+    /// Persistence was asked for an image whose own kernel parameters switch it off.
+    #[error(
+        "{image} switches persistence off on its own kernel command line (nopersistence), \
+         so no entry can give it any: choose no encryption for it, or a container would \
+         be made that it never uses"
+    )]
+    PersistenceSwitchedOff {
+        /// The image's on-stick name.
+        image: String,
+    },
     /// Two images would produce the same container name.
     #[error(
         "{second:?} and {first:?} would both be given a container called {name:?}: a \
@@ -1030,6 +1040,16 @@ pub fn plan(
                 recipe,
             });
         }
+        // And for an image whose own parameters switch persistence off, which the menu
+        // generator now writes no `(persistent)` entry for either: Tails, whose every
+        // line says `nopersistence`. See `oubliette_manifest::refuses_persistence`.
+        if sel.encryption != Encryption::None
+            && oubliette_manifest::refuses_persistence(extra_cmdline.as_deref())
+        {
+            return Err(PlanError::PersistenceSwitchedOff {
+                image: name.clone(),
+            });
+        }
 
         let container = match sel.encryption {
             Encryption::None => None,
@@ -1340,6 +1360,30 @@ mod tests {
             source: ImageSource::Catalog(id.into()),
             encryption,
             persistence_bytes: bytes,
+        }
+    }
+
+    #[test]
+    fn persistence_is_refused_for_an_image_that_switches_it_off() {
+        /* Tails is live-boot, a family with persistence, and the planner looked only at
+         * the family: it made Tails a container, took a vault slot and a passphrase for
+         * it, and the entry that unlocked it booted with Tails' own `nopersistence`,
+         * which live-boot obeys wherever it sits. Asked for no persistence, it plans. */
+        let mut c = catalog();
+        let mut tails = entry("tails", BootRecipe::LiveBoot, GIB);
+        tails.extra_cmdline = Some("config nopersistence noprompt".into());
+        c.entries.push(tails);
+        for encryption in [Encryption::Shared, Encryption::PerOs] {
+            let Err(err) = plan(&c, &[pick("tails", encryption, 2 * GIB)], &opts(64)) else {
+                panic!("persistence was planned for an image that switches it off");
+            };
+            assert!(
+                matches!(err, PlanError::PersistenceSwitchedOff { ref image } if image.contains("tails")),
+                "{err}"
+            );
+        }
+        if let Err(err) = plan(&c, &[pick("tails", Encryption::None, 0)], &opts(64)) {
+            panic!("the image itself was refused: {err}");
         }
     }
 
