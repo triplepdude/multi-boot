@@ -588,11 +588,17 @@ pub fn enumerate(sys: &Path, in_use: InUse<'_>) -> Vec<Disk> {
             // A pool's members cannot be identified, so the only safe answer is to
             // offer no fixed disk while one is imported. The stick this tool exists
             // to write is removable and is still offered.
+            //
+            // The message used to end "The command-line tool will write a disk you
+            // name", from before the command line asked this same function: it refuses
+            // the same disk, with that sentence in its own refusal. What does free the
+            // disk is said instead.
             (committed.zfs_imported && !removable).then(|| {
                 "in use: ZFS is in use on this machine -- a pool is imported, or a \
                      dataset is mounted -- and a pool's member disks cannot be told \
                      apart from /proc, so no fixed disk is offered while that is true. \
-                     The command-line tool will write a disk you name."
+                     Export the pool (zpool export) to write one, or use a stick the \
+                     kernel reports as removable."
                     .to_string()
             })
         });
@@ -1909,6 +1915,12 @@ mod tests {
                 "{name} was {:?}",
                 d.blocked
             );
+            // And it says what frees the disk. It used to say the command-line tool
+            // would write a disk you named, and the command line refuses it with this
+            // very text.
+            let why = d.blocked.as_deref().unwrap_or_default();
+            assert!(!why.contains("command-line tool will write"), "{why}");
+            assert!(why.contains("zpool export"), "{why}");
         }
         let stick = disks.iter().find(|d| d.name == "sdc").unwrap();
         assert!(stick.usable(), "{:?}", stick.blocked);
