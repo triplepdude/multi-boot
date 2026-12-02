@@ -304,6 +304,25 @@ ok "the public manifest carries no container names, sizes or roles"
 
 umount "$WORK/mnt"
 
+# ---------------------------------------------------------------- another stick's recipe
+
+# The payload now carries this stick's manifest, and with it the vault salt provisioning
+# minted for it. A recipe with another salt is another stick's: written here, its
+# manifest would leave `status` and `unlock` reading the wrong salt and every passphrase
+# refused. copy-images must refuse it before copying anything.
+OTHER_SALT=$(printf 'ab%.0s' $(seq 32))
+sed "s/^vault_salt = .*/vault_salt = \"$OTHER_SALT\"/" "$WORK/recipe.toml" > "$WORK/other.toml"
+grep -q "^vault_salt = \"$OTHER_SALT\"" "$WORK/other.toml" || fail "could not make a recipe with another salt"
+if "$OUBLIETTE" copy-images --device "$LOOP" --recipe "$WORK/other.toml" "$WORK/images" \
+    > "$WORK/copy-other.log" 2>&1; then
+    fail "copy-images wrote another recipe's manifest over this stick's: $(cat "$WORK/copy-other.log")"
+fi
+grep -q 'carries the manifest of another recipe' "$WORK/copy-other.log" ||
+    fail "copy-images refused another stick's recipe for the wrong reason: $(cat "$WORK/copy-other.log")"
+grep -q 'copying' "$WORK/copy-other.log" &&
+    fail "copy-images copied images before refusing another stick's recipe: $(cat "$WORK/copy-other.log")"
+ok "copy-images refuses a recipe whose salt is not the stick's, before copying anything"
+
 # ---------------------------------------------------------------- under another mount
 
 # A desktop mounts the payload read-write the moment provisioning makes it, and that

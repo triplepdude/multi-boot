@@ -344,6 +344,19 @@ enum CliError {
         path: String,
         source: std::io::Error,
     },
+    /// `copy-images --recipe` named a stick whose payload carries another recipe's
+    /// manifest.
+    #[error(
+        "{partition} carries the manifest of another recipe: its vault salt is {theirs}, \
+         and the recipe's is {ours}. Writing this recipe's manifest there would leave \
+         `status` and `unlock` reading the wrong salt, and every passphrase for the stick \
+         refused. Check --device and --recipe. Nothing was copied."
+    )]
+    AnotherSticksRecipe {
+        partition: String,
+        theirs: String,
+        ours: String,
+    },
     /// `boot-install` named a disk the running system is using.
     ///
     /// Not provisioning's [`provision::ProvisionError::DiskInUse`], which it used to
@@ -1765,6 +1778,30 @@ fn cmd_copy_images(
         mount.device().display(),
         mount.path().display()
     );
+
+    // A payload that already carries a manifest says which stick it is: the vault salt
+    // in it is the one provisioning minted for that stick. A different one in the
+    // recipe means the recipe is another stick's -- two attached, a mistyped /dev/sdX --
+    // and writing its manifest here would leave `status` and `unlock` reading the wrong
+    // salt, and every passphrase refused. Asked before anything is copied. A manifest
+    // that does not parse is what --recipe is for replacing, and is replaced.
+    if let Some(ours) = recipe.as_ref().and_then(|(_, r)| r.vault_salt.clone()) {
+        let existing = mount.path().join(oubliette_manifest::PUBLIC_MANIFEST_NAME);
+        if let Some(theirs) = std::fs::read_to_string(&existing)
+            .ok()
+            .and_then(|text| PublicManifest::from_toml(&text).ok())
+        {
+            if !theirs.vault_salt.eq_ignore_ascii_case(&ours) {
+                let partition = mount.device().display().to_string();
+                mount.release()?;
+                return Err(CliError::AnotherSticksRecipe {
+                    partition,
+                    theirs: theirs.vault_salt,
+                    ours,
+                });
+            }
+        }
+    }
 
     let mut say = |s: &str| println!("  {s}");
     let entries = recipe.as_ref().map(|(_, r)| r.isos.as_slice());
