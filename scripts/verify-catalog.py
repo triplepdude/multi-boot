@@ -143,6 +143,20 @@ class Answer:
     length: int | None = None
 
 
+def answered_no(code: int) -> bool:
+    """Whether an HTTP status is the server saying no, as opposed to no answer.
+
+    A status of 0 is no answer at all. A 2xx with curl failing is no answer either: the
+    server said yes and the transfer died afterwards -- a reset, a torn-down HTTP/2
+    stream, `--max-time` running out part way through the body -- and curl's
+    `--write-out` still prints the 200 it had read. Measured with curl 8.5 against a
+    server that sends a 200 with Content-Length 1000 and then 10 bytes: exit 18, and 200
+    as the last line of stderr. Taken for a refusal, that was not retried, was cached
+    for the run, and was reported as "answers HTTP 200 for the checksum_url".
+    """
+    return code != 0 and not 200 <= code < 300
+
+
 class Fetcher:
     """curl, with the results kept so a directory is fetched once per run.
 
@@ -194,7 +208,7 @@ class Fetcher:
         for attempt in range(ATTEMPTS):
             done = self.run([*CURL, *args, url], capture_output=True)
             code = status_in(done)
-            if done.returncode == 0 or code:
+            if done.returncode == 0 or answered_no(code):
                 break
             if attempt + 1 < ATTEMPTS:
                 self.sleep(1 + attempt)
@@ -216,7 +230,7 @@ class Fetcher:
             body = done.stdout.decode("utf-8", "replace")
         else:
             body = None
-            if code:
+            if answered_no(code):
                 self.refused[url] = code
             else:
                 self.unreachable.add(url)
@@ -230,7 +244,7 @@ class Fetcher:
             url,
             lambda d: first_status(d.stdout),
         )
-        if done.returncode != 0 and not code:
+        if done.returncode != 0 and not answered_no(code):
             self.unreachable.add(url)
             return Answer(reached=False)
         if done.returncode != 0:
@@ -324,7 +338,7 @@ def stream_hashes(url: str) -> tuple[int, str, str] | None:
     return total, sha.hexdigest(), md5.hexdigest()
 
 
-def recheck_openpgp(entry: dict, fetch: Fetcher) -> list[str]:
+def recheck_openpgp(entry: dict, fetch: Fetcher) -> "Verdict":
     """Verify an image's OpenPGP signature and confirm the recorded SHA-256.
 
     The key goes into a keyring of its own in a temporary directory, so this neither
@@ -342,12 +356,19 @@ def recheck_openpgp(entry: dict, fetch: Fetcher) -> list[str]:
     pgp = entry["openpgp"]
     url = entry["url"]
 
+    # What could not be fetched is the network's afternoon, and is reported as not
+    # checked, like every other check this script could not make: these used to come
+    # back as problems, and `--deep` printed a reset on the signature's host as FAIL
+    # and exited 1. A key URL that answers 404 is the entry's, and stays a problem.
     if not shutil.which("gpg"):
-        return ["gpg is not installed, so the signature cannot be checked"]
+        return Verdict(unverified=["gpg is not installed, so the signature cannot be checked"])
 
     key = fetch.text(pgp["key"])
     if key is None:
-        return [f"could not fetch the signing key from {pgp['key']}"]
+        code = fetch.refused.get(pgp["key"], 0)
+        if answered_no(code) and not server_trouble(fetch, pgp["key"]):
+            return Verdict(problems=[f"the signing key at {pgp['key']} answers HTTP {code}"])
+        return Verdict(unverified=[f"could not fetch the signing key from {pgp['key']}"])
 
     home = tempfile.mkdtemp(prefix="oubliette-verify-")
     try:
@@ -360,7 +381,7 @@ def recheck_openpgp(entry: dict, fetch: Fetcher) -> list[str]:
             env=env,
         )
         if imported.returncode != 0:
-            return [f"could not import the key: {imported.stderr.decode()[:200]}"]
+            return Verdict(problems=[f"could not import the key: {imported.stderr.decode()[:200]}"])
 
         sig = os.path.join(home, "image.sig")
         got = subprocess.run(
@@ -372,7 +393,7 @@ def recheck_openpgp(entry: dict, fetch: Fetcher) -> list[str]:
             capture_output=True,
         )
         if got.returncode != 0:
-            return [f"could not fetch the signature from {pgp['signature']}"]
+            return Verdict(unverified=[f"could not fetch the signature from {pgp['signature']}"])
 
         download = subprocess.Popen(
             [
@@ -406,7 +427,7 @@ def recheck_openpgp(entry: dict, fetch: Fetcher) -> list[str]:
         status = verify.stdout.read().decode("utf-8", "replace") if verify.stdout else ""
         verified = verify.wait() == 0
         if download.wait() != 0:
-            return [f"the download of {url} failed part way through"]
+            return Verdict(unverified=[f"the download of {url} failed part way through"])
 
         problems = []
         if total != entry["bytes"]:
@@ -427,12 +448,12 @@ def recheck_openpgp(entry: dict, fetch: Fetcher) -> list[str]:
             problems.append(
                 f"records {entry['sha256']}, the download hashes to {sha.hexdigest()}"
             )
-        return problems
+        return Verdict(problems=problems)
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
 
-def recheck_noted(entry: dict, fetch: Fetcher) -> list[str]:
+def recheck_noted(entry: dict, fetch: Fetcher) -> "Verdict":
     """Re-establish an entry's digest from the bytes, by whatever the publisher offers.
 
     A signature if there is one, otherwise the weaker digest the `digest_note` names.
@@ -456,11 +477,18 @@ def recheck_noted(entry: dict, fetch: Fetcher) -> list[str]:
             published, source = found[name], f"{base}{sibling}"
             break
     if published is None:
-        return [f"no weaker checksum file beside {url} lists {name} either"]
+        trouble = next(
+            (f"{base}{s}" for s in WEAK_SIBLINGS if server_trouble(fetch, f"{base}{s}")), None
+        )
+        if trouble:
+            return Verdict(
+                unverified=[f"could not read {trouble} to look for a weaker checksum of {name}"]
+            )
+        return Verdict(problems=[f"no weaker checksum file beside {url} lists {name} either"])
 
     got = stream_hashes(url)
     if got is None:
-        return [f"could not stream {name} to hash it"]
+        return Verdict(unverified=[f"could not stream {name} to hash it"])
     size, sha256, weak = got
 
     problems = []
@@ -472,7 +500,7 @@ def recheck_noted(entry: dict, fetch: Fetcher) -> list[str]:
         problems.append(
             f"records {entry['sha256']}, the download hashes to {sha256}"
         )
-    return problems
+    return Verdict(problems=problems)
 
 
 def json_digests(body: str) -> dict[str, str]:
@@ -593,6 +621,18 @@ def checksum_urls(
         for found in sorted(set(re.findall(r'href="([^"]*CHECKSUM)"', listing))):
             out.append(found if found.startswith("https://") else f"{base}{found}")
     return out
+
+
+def listing_of(url: str) -> str:
+    """The directory an image is in, as `checksum_urls` reads it for a listing."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path.rsplit('/', 1)[0]}/"
+
+
+def server_trouble(fetch: "Fetcher", url: str) -> bool:
+    """Whether `url` got no answer, or one that is the server's own trouble."""
+    code = fetch.refused.get(url, 0)
+    return url in fetch.unreachable or code >= 500 or code == 429
 
 
 @dataclass
@@ -744,6 +784,23 @@ def check(entry: dict, fetch: Fetcher) -> Verdict:
             f"could not reach the publisher to look for a checksum file beside {url} "
             f"({ATTEMPTS} attempts each), so the digest is not checked"
         )
+    elif trouble := next(
+        (c for c in [*candidates, listing_of(url)] if server_trouble(fetch, c)), None
+    ):
+        # A file that had to be guessed at, or the directory listing the guesses read --
+        # which every Fedora entry reaches its CHECKSUM through -- that got no answer, a
+        # 5xx or a 429 may be the file that lists this image. That is the server's
+        # afternoon, not the entry's mistake, and saying "record it as this entry's
+        # checksum_url" sent the reader to fix an entry that was fine.
+        why = (
+            f"no answer after {ATTEMPTS} attempts"
+            if trouble in fetch.unreachable
+            else f"HTTP {fetch.refused[trouble]}"
+        )
+        verdict.unverified.append(
+            f"could not read {trouble} ({why}) while looking for a checksum file beside "
+            f"{url}, so the digest is not checked"
+        )
     else:
         verdict.problems.append(
             f"no publisher checksum file lists {name}; if the publisher keeps it "
@@ -780,6 +837,12 @@ class FakeCurl:
                 listed = json.dumps({k: [v] for k, v in headers.items()}).encode()
                 return CompletedProcess(args, 0, b"200\n" + listed, b"")
             return CompletedProcess(args, 0, body, b"200\n")
+        if kind == "cut":
+            exit_code = rest[0]
+            err = f"curl: ({exit_code}) transfer closed with 990 bytes remaining to read\n".encode()
+            if head:
+                return CompletedProcess(args, exit_code, b"200\n{}", err)
+            return CompletedProcess(args, exit_code, b"partial", err + b"200\n")
         if kind == "http":
             code = rest[0]
             err = f"curl: (22) The requested URL returned error: {code}\n".encode()
@@ -914,6 +977,27 @@ EXAMPLES: list[tuple[str, dict[str, tuple], dict, str | None, str | None]] = [
         f"could not reach the publisher to look for a checksum file beside {EXAMPLE_IMAGE}",
     ),
     (
+        "a checksum file cut off after its 200 is no answer, not an answer of 200",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}SHA256SUMS": ("cut", 18)},
+        example_entry(),
+        None,
+        f"could not reach the publisher to look for a checksum file beside {EXAMPLE_IMAGE}",
+    ),
+    (
+        "a guessed checksum file whose server is in trouble is the network's, not the entry's",
+        {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}SHA256SUMS": ("http", 503)},
+        example_entry(),
+        None,
+        f"could not read {EXAMPLE_BASE}SHA256SUMS (HTTP 503)",
+    ),
+    (
+        "a directory listing that does not answer is the network's, not the entry's",
+        {EXAMPLE_IMAGE: image_of(), EXAMPLE_BASE: ("down", 35)},
+        example_entry(),
+        None,
+        f"could not read {EXAMPLE_BASE} (no answer after {ATTEMPTS} attempts)",
+    ),
+    (
         "an entry whose note says its publisher ships no SHA-256, and it still does not",
         {EXAMPLE_IMAGE: image_of(), f"{EXAMPLE_BASE}MD5SUMS": ("body", f"{'c' * 32}  x-1.0.iso\n".encode(), {})},
         example_entry(digest_note="only MD5", digest_strength="weaker"),
@@ -1016,6 +1100,7 @@ def self_check() -> list[str]:
         "https://pub.example/sized.iso": image_of("5"),
         "https://pub.example/body.txt": ("body", b"text", {}),
         "https://pub.example/down.txt": ("down", 35),
+        "https://pub.example/cut.txt": ("cut", 18),
     })
     fetch = Fetcher(run=curl, sleep=lambda _s: None)
     down = fetch.size("https://pub.example/down.iso")
@@ -1023,6 +1108,10 @@ def self_check() -> list[str]:
         broken.append(f"self-check: a reset was not recorded as unreachable: {down}")
     if curl.calls["https://pub.example/down.iso"] != ATTEMPTS:
         broken.append(f"self-check: a reset was asked {curl.calls['https://pub.example/down.iso']} times, not {ATTEMPTS}")
+    if fetch.text("https://pub.example/cut.txt") is not None or "https://pub.example/cut.txt" not in fetch.unreachable:
+        broken.append("self-check: a transfer cut off after its 200 was not recorded as unreachable")
+    if curl.calls["https://pub.example/cut.txt"] != ATTEMPTS:
+        broken.append(f"self-check: a transfer cut off after its 200 was asked {curl.calls['https://pub.example/cut.txt']} times, not {ATTEMPTS}")
     gone = fetch.size("https://pub.example/gone.iso")
     if gone != Answer(reached=True, code=404) or fetch.refused.get("https://pub.example/gone.iso") != 404:
         broken.append(f"self-check: a 404 was not recorded as an answer of 404: {gone}")
@@ -1111,7 +1200,7 @@ def main() -> int:
                 print(f"     {entry['id']}: the digest lookup said: {earlier}")
             for earlier in verdict.unverified:
                 print(f"     {entry['id']}: the digest lookup could not: {earlier}")
-            verdict = Verdict(problems=recheck_noted(entry, fetch))
+            verdict = recheck_noted(entry, fetch)
         if verdict.problems:
             bad += 1
             print(f"FAIL {entry['id']}")
