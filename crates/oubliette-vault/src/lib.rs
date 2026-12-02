@@ -1014,9 +1014,25 @@ pub fn probe(vault: &[u8], unlocker: &Unlocker) -> Result<Option<Unsealed>, Vaul
 /// matches, and of whether any does.
 pub fn probe_all(vault: &[u8], unlocker: &Unlocker) -> Result<Option<Unsealed>, VaultError> {
     let count = slot_count(vault)?;
+    ask_every_slot(count, |index| try_slot(vault, index, unlocker))
+}
+
+/// Ask `ask` about every slot from 0 to `count`, whatever the answers, and return the
+/// first that matched.
+///
+/// The loop [`probe_all`] is, apart from it so that its one property can be checked
+/// without a stopwatch: every slot is asked. Both unlock paths, and the planner that
+/// puts slots in order, rely on unlock costing the same whichever slot matches, and a
+/// `return` on the first match -- which turns this into [`probe`] -- passed every test
+/// there was: the two that time an unlock both time a passphrase that matches nothing,
+/// which walks every slot either way.
+fn ask_every_slot(
+    count: usize,
+    mut ask: impl FnMut(usize) -> Result<Option<Unsealed>, VaultError>,
+) -> Result<Option<Unsealed>, VaultError> {
     let mut hit: Option<Unsealed> = None;
     for index in 0..count {
-        let found = try_slot(vault, index, unlocker)?;
+        let found = ask(index)?;
         if hit.is_none() {
             hit = found;
         }
@@ -1688,6 +1704,49 @@ mod tests {
             .hash_password_into(b"pass", &salt, &mut theirs)
             .unwrap();
         assert_eq!(ours.master.as_slice(), &theirs);
+    }
+
+    #[test]
+    fn probe_all_asks_every_slot_whichever_one_matches() {
+        /* A match in slot 0 must not end the walk: the work done would then tell how
+         * far into the vault the passphrase's slot is, and the planner orders slots by
+         * role. Counted rather than timed, through the loop probe_all is. Slot 0
+         * matches here, and every slot after it must still be asked; the first match is
+         * the one returned. */
+        let salt = generate_vault_salt();
+        let mut vault = create_vault(8).expect("vault");
+        seal_slot(
+            &mut vault,
+            0,
+            &unlock(b"p", &salt),
+            Role::Normal,
+            &fake_luks_header(4096),
+            extent_for(0),
+        )
+        .expect("seal");
+        let found = probe(&vault, &unlock(b"p", &salt))
+            .expect("probe")
+            .expect("the sealed passphrase matches slot 0");
+        let mut asked = Vec::new();
+        let hit = ask_every_slot(8, |index| {
+            asked.push(index);
+            Ok((index == 0 || index == 5).then(|| found.clone()))
+        })
+        .expect("walk");
+        assert_eq!(asked, (0..8).collect::<Vec<_>>(), "the walk stopped early");
+        assert_eq!(hit.map(|h| h.slot), Some(found.slot));
+        // And probe_all is that walk: what it does with the vault is the closure above,
+        // which the count cannot see, so it is read here instead.
+        let me = include_str!("lib.rs");
+        let body = me
+            .split_once("pub fn probe_all(")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("probe_all is in this file");
+        assert!(
+            body.contains("ask_every_slot(count, |index| try_slot(vault, index, unlocker))"),
+            "probe_all no longer walks every slot through ask_every_slot: {body}"
+        );
     }
 
     #[test]
