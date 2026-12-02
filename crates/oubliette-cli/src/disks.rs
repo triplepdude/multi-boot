@@ -195,6 +195,19 @@ fn mounted_device(sys: &Path, m: &Mount<'_>) -> Option<String> {
     m.source.strip_prefix("/dev/").map(str::to_string)
 }
 
+/// Every place the device whose kernel name is `name` is mounted, as the mount table
+/// spells each mount point.
+///
+/// Read the way the in-use rule reads the table, by device number where the line
+/// carries one and by the source's path where it does not -- which is the case that
+/// matters for `exfat-fuse`, whose mounts all carry an anonymous number.
+pub fn mount_points_of(sys: &Path, mounts: &str, name: &str) -> Vec<String> {
+    mount_entries(mounts)
+        .filter(|m| mounted_device(sys, m).as_deref() == Some(name))
+        .map(|m| m.target.to_string())
+        .collect()
+}
+
 /// The kernel name behind a `MAJ:MIN`, from `/sys/dev/block`.
 ///
 /// `None` for an anonymous number, which has no entry there, and for a fixture that
@@ -3363,6 +3376,40 @@ mod tests {
     #[test]
     fn a_missing_sysfs_is_an_empty_list_not_a_crash() {
         assert!(enumerate(Path::new("/nonexistent-sysfs"), InUse::mounted("")).is_empty());
+    }
+
+    #[test]
+    fn the_mount_points_of_a_partition_are_found_by_number_and_by_path() {
+        /* What `copy-images` asks before it trusts a read-back: is the payload mounted
+         * anywhere besides its own mount. A desktop mounts it at /media as soon as
+         * provisioning makes it, and the kernel then shares one filesystem between the
+         * two mounts, so unmounting ours discards nothing. By number for the kernel's
+         * own driver; by path for exfat-fuse, whose number is anonymous. The whole
+         * disk is not its partition, and a mount of the other disk is neither. */
+        let f = Fixture::new("mount-points");
+        f.disk("sda", 1 << 21, false, "System")
+            .partition("sda", "sda2")
+            .devno("sda2", "8:2")
+            .disk("sdb", 1 << 21, true, "Stick")
+            .partition("sdb", "sdb2")
+            .devno("sdb", "8:16")
+            .devno("sdb2", "8:18");
+        let table = "27 1 8:2 / / rw,relatime - ext4 /dev/root rw\n\
+                     40 27 8:18 / /media/u/OUBLIETTE rw,nosuid,nodev - exfat /dev/sdb2 rw\n\
+                     41 27 0:55 / /run/o/payload rw,nosuid - fuseblk /dev/sdb2 rw\n\
+                     42 27 0:56 / /run/o/other rw - fuseblk /dev/sdc2 rw\n";
+        assert_eq!(
+            mount_points_of(&f.root, table, "sdb2"),
+            vec![
+                "/media/u/OUBLIETTE".to_string(),
+                "/run/o/payload".to_string()
+            ]
+        );
+        assert!(mount_points_of(&f.root, table, "sdb").is_empty());
+        assert_eq!(
+            mount_points_of(&f.root, table, "sda2"),
+            vec!["/".to_string()]
+        );
     }
 
     #[test]

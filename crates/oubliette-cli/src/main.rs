@@ -1614,7 +1614,7 @@ fn cmd_copy_images(
     };
 
     let scratch = scratch::Scratch::namespaced("copy-images").map_err(CliError::Scratch)?;
-    let mount = payload::PayloadMount::open(device, scratch.dir())?;
+    let mut mount = payload::PayloadMount::open(device, scratch.dir())?;
     println!(
         "payload {} mounted at {}",
         mount.device().display(),
@@ -1660,6 +1660,26 @@ fn cmd_copy_images(
         })?;
         println!("  wrote    {}", oubliette_boot::SHA256SUMS_NAME);
 
+        // Read back from the stick rather than from memory: through the mount that
+        // wrote them, every byte just copied is still cached, and hashing it reads
+        // nothing from the device. See `PayloadMount::read_back`. Except where the
+        // partition is mounted somewhere else as well, which keeps the filesystem and
+        // its cache alive whatever happens to this mount -- and makes the read-only
+        // mount fail outright, since the kernel will not mount one filesystem
+        // read-only and read-write at once. So that case is said, not attempted.
+        let elsewhere = mount.also_mounted_at();
+        if elsewhere.is_empty() {
+            mount = mount.read_back()?;
+        } else {
+            println!(
+                "  note: {} is also mounted at {}, which keeps what was just written \
+                 in memory, so this check reads that rather than the stick. Unmount it \
+                 there and run copy-images again to read the images back from the \
+                 stick itself.",
+                mount.device().display(),
+                elsewhere.join(", ")
+            );
+        }
         let (report, bad) = verify_images(&dir, &recipe.isos)?;
         for line in &report {
             println!("  {line}");

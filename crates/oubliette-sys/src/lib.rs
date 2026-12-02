@@ -1233,11 +1233,11 @@ impl<R: Runner> Sys<R> {
 
     /// Mount `device` at `mountpoint`.
     ///
-    /// Used only by the graphical installer, which runs from a live image with a full
-    /// kernel and is already root. The command-line tool deliberately writes the ESP
-    /// with mtools instead, so that provisioning needs no mount and no FAT driver on
-    /// whatever host it runs on; but copying multi-gigabyte images onto the exFAT
-    /// payload has no mount-free equivalent, so the installer mounts it.
+    /// Only ever the exFAT payload: the graphical installer mounts it to copy the
+    /// images on, and the command-line tool's `copy-images`, `status` and `unlock` to
+    /// write or read it. Provisioning itself writes the ESP with mtools instead, so
+    /// that it needs no mount and no FAT driver on whatever host it runs on; but
+    /// copying multi-gigabyte images onto the payload has no mount-free equivalent.
     pub fn mount(
         &mut self,
         device: &Path,
@@ -1255,6 +1255,53 @@ impl<R: Runner> Sys<R> {
             .args(["-o", "nodev,nosuid,noexec"])
             .arg(device)
             .arg(mountpoint),
+        )?;
+        Ok(())
+    }
+
+    /// Mount `device` at `mountpoint` read-only, otherwise as [`Sys::mount`] does.
+    ///
+    /// For reading back what was just written: a read-only mount cannot write while
+    /// it reads, so nothing on the stick changes between the copy and the check of it.
+    pub fn mount_read_only(
+        &mut self,
+        device: &Path,
+        mountpoint: &Path,
+        fstype: &str,
+    ) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new(
+                "mount",
+                format!(
+                    "mount {} read-only at {}",
+                    device.display(),
+                    mountpoint.display()
+                ),
+            )
+            .args(["-t", fstype])
+            .args(["-o", "ro,nodev,nosuid,noexec"])
+            .arg(device)
+            .arg(mountpoint),
+        )?;
+        Ok(())
+    }
+
+    /// Drop what the kernel has cached of `device`'s own blocks: `blockdev
+    /// --flushbufs`, which writes back anything dirty and then discards the rest.
+    ///
+    /// For a read that has to reach the device. A filesystem the kernel mounts reads
+    /// file data around this cache, and its unmount discards the file's pages
+    /// anyway; but `exfat-fuse` reads the partition through it, and the last
+    /// descriptor's close -- which is what discards it -- does not happen while
+    /// something else, udev's probe of the partition among them, has it open.
+    pub fn flush_buffers(&mut self, device: &Path) -> Result<(), SysError> {
+        self.checked(
+            Invocation::new(
+                "blockdev",
+                format!("drop the cached blocks of {}", device.display()),
+            )
+            .arg("--flushbufs")
+            .arg(device),
         )?;
         Ok(())
     }
@@ -1478,6 +1525,25 @@ mod tests {
 
     fn dry() -> Sys<DryRun> {
         Sys::new(DryRun::default())
+    }
+
+    #[test]
+    fn a_read_back_mount_is_read_only_and_as_restricted_as_the_other() {
+        /* The read-only mount is what `copy-images` reads its copies back through, and
+         * the one thing it adds is `ro`; nodev, nosuid and noexec matter on it exactly
+         * as they do on the read-write one, since it is the same payload of downloaded
+         * images. And the buffer flush before it names the partition, not the disk:
+         * the cache the read must get past is the partition's own. */
+        let mut sys = dry();
+        sys.mount_read_only(Path::new("/dev/sdx2"), Path::new("/run/p"), "exfat")
+            .expect("dry run");
+        sys.flush_buffers(Path::new("/dev/sdx2")).expect("dry run");
+        let lines = sys.runner().lines();
+        assert_eq!(
+            lines[0], "mount -t exfat -o ro,nodev,nosuid,noexec /dev/sdx2 /run/p",
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], "blockdev --flushbufs /dev/sdx2", "{lines:?}");
     }
 
     #[test]

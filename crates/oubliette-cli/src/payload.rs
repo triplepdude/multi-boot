@@ -32,6 +32,8 @@ pub struct PayloadMount {
     device: PathBuf,
     /// Set once unmounted, so drop does not try twice.
     released: bool,
+    /// How it was mounted, so [`PayloadMount::read_back`] mounts it the same way.
+    method: ExfatMount,
     /// The claim on the whole disk, taken before the mount and held until after the
     /// unmount. See [`PayloadMount::open`] for why a mount without it can fail on a
     /// disk that was provisioned a moment ago. Never read; dropping it releases it.
@@ -141,8 +143,60 @@ impl PayloadMount {
             mountpoint,
             device: partition,
             released: false,
+            method,
             _claim: claim,
         })
+    }
+
+    /// Unmount, drop what the kernel still caches of the partition, and mount it again
+    /// read-only, under the same claim.
+    ///
+    /// For checking what was just written, which reading it through the same mount
+    /// does not do. After `sync` the pages just written are clean but still in
+    /// memory, and a read is answered from them without one request reaching the
+    /// stick: hashing a 48 MiB file straight after writing and syncing it was measured
+    /// to read nothing from the device at all. A stick that drops or misplaces writes
+    /// -- worn flash, or one that claims more capacity than it has and wraps -- passed
+    /// the check that exists to catch it. The unmount discards the file's pages;
+    /// [`Sys::flush_buffers`] says why the partition's own cache is dropped as well.
+    ///
+    /// Not where the partition is mounted somewhere else too: that mount keeps the
+    /// same filesystem, and the same pages, alive, and the kernel refuses the
+    /// read-only mount of a filesystem it has mounted read-write. Ask
+    /// [`PayloadMount::also_mounted_at`] first.
+    pub fn read_back(mut self) -> Result<Self, PayloadError> {
+        let mut sys = Sys::new(Live);
+        sys.unmount(&self.mountpoint)?;
+        // Unmounted, so from here on drop has nothing to undo, whatever fails next.
+        self.released = true;
+        sys.flush_buffers(&self.device)?;
+        sys.mount_read_only(&self.device, &self.mountpoint, self.method.fstype())?;
+        self.released = false;
+        Ok(self)
+    }
+
+    /// Every other place this partition is mounted, from the mount table.
+    ///
+    /// A desktop mounts a stick's filesystems as soon as they appear, which for the
+    /// payload is the moment provisioning makes it; the kernel then shares one
+    /// filesystem, and one set of cached pages, between that mount and this one.
+    pub fn also_mounted_at(&self) -> Vec<String> {
+        let Some(name) = std::fs::canonicalize(&self.device)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        else {
+            return Vec::new();
+        };
+        let ours = std::fs::canonicalize(&self.mountpoint)
+            .unwrap_or_else(|_| self.mountpoint.clone())
+            .to_string_lossy()
+            .into_owned();
+        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        crate::disks::mount_points_of(Path::new("/sys"), &table, &name)
+            .into_iter()
+            .map(|target| unescape_mount_path(&target))
+            .filter(|target| *target != ours)
+            .collect()
     }
 
     /// Where it is mounted.
@@ -188,6 +242,15 @@ impl Drop for PayloadMount {
             );
         }
     }
+}
+
+/// A mount point as it is, from the way the mount table writes it: the kernel
+/// octal-escapes a space, a tab, a newline and a backslash in a path.
+fn unescape_mount_path(s: &str) -> String {
+    s.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
 }
 
 /// Whether this process can mount.

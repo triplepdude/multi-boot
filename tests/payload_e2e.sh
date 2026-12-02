@@ -90,6 +90,7 @@ cleanup() {
     # mount: a stuck mountpoint over a deleted image and a leaked loop device, on the
     # developer's machine, needing manual cleanup before the suite can be run again.
     umount "$WORK/mnt" 2>/dev/null || true
+    umount "$WORK/desktop" 2>/dev/null || true
     [ -n "$LOOP" ] && losetup -d "$LOOP" 2>/dev/null
     rm -rf "$WORK"
 }
@@ -191,9 +192,14 @@ grep -q 'payload' "$WORK/provision.log" || fail "provisioning never mentioned th
     { cat "$WORK/cat.log" >&2; fail "catalog-add failed for the second image"; }
 ok "cataloged both images in the recipe, the second under another name"
 
+# What the stick's own device was asked to read while copy-images ran, for the check
+# of its verification below. Field 3 of the stat file counts 512-byte sectors read.
+sectors_read() { awk '{ print $3 }' "/sys/block/$(basename "$LOOP")/stat"; }
+read_before=$(sectors_read)
 "$OUBLIETTE" copy-images --device "$LOOP" --recipe "$WORK/recipe.toml" \
     "$WORK/images" > "$WORK/copy.log" 2>&1 ||
     { cat "$WORK/copy.log" >&2; fail "copy-images failed"; }
+read_after=$(sectors_read)
 
 grep -q 'alpha.iso' "$WORK/copy.log" || fail "copy-images did not mention alpha.iso"
 grep -q 'beta-renamed.iso' "$WORK/copy.log" ||
@@ -214,6 +220,18 @@ grep -qE '^  ok +beta-renamed\.iso' "$WORK/copy.log" ||
 grep -q 'missing' "$WORK/copy.log" &&
     fail "copy-images reported an entry missing from the stick: $(cat "$WORK/copy.log")"
 ok "the digests on the stick match what the recipe recorded, under the recipe's names"
+
+# And they were read from the stick to get there. The check used to hash the copies
+# through the mount that had just written them, where after `sync` every page is clean
+# but still in memory, and it read nothing from the device: a stick that lost or
+# misplaced the writes passed. The copy itself only writes here -- it reads the images
+# from $WORK -- so the device has to have been asked for at least every byte of them.
+image_bytes=$(($(stat -c %s "$WORK/images/alpha.iso") + $(stat -c %s "$WORK/images/beta.iso")))
+read_bytes=$(((read_after - read_before) * 512))
+[ "$read_bytes" -ge "$image_bytes" ] ||
+    fail "copy-images verified the images without reading them back from the stick: \
+$read_bytes bytes were read from $LOOP while it ran, against $image_bytes bytes of images"
+ok "the verification read the images back from the stick, not from memory"
 
 # ---------------------------------------------------------------- read it back
 
@@ -255,6 +273,33 @@ done
 ok "the public manifest carries no container names, sizes or roles"
 
 umount "$WORK/mnt"
+
+# ---------------------------------------------------------------- under another mount
+
+# A desktop mounts the payload read-write the moment provisioning makes it, and that
+# mount keeps the filesystem -- and the pages just written -- alive through anything
+# copy-images does with its own. Its read-only remount for the check then fails
+# outright, since the kernel will not have one filesystem mounted read-only and
+# read-write at once, and it used to fail the command after a copy that had worked.
+# It now says what its check can and cannot read, and finishes. The kernel's driver
+# only: there one filesystem is shared between the mounts, which is the case this is
+# about; two exfat-fuse mounts are two drivers that never see each other's writes.
+if [ "$EXFAT_T" = exfat ]; then
+    mkdir -p "$WORK/desktop"
+    mount -t exfat "$PAYLOAD" "$WORK/desktop" ||
+        fail "could not mount the payload a second time, as a desktop would"
+    "$OUBLIETTE" copy-images --device "$LOOP" --recipe "$WORK/recipe.toml" \
+        "$WORK/images" > "$WORK/copy2.log" 2>&1 ||
+        { cat "$WORK/copy2.log" >&2; fail "copy-images failed with the payload also mounted"; }
+    grep -q "is also mounted at $WORK/desktop" "$WORK/copy2.log" ||
+        fail "copy-images did not say that another mount answers its check: \
+$(cat "$WORK/copy2.log")"
+    grep -q 'ok *alpha.iso' "$WORK/copy2.log" ||
+        fail "copy-images did not verify alpha.iso under the second mount: \
+$(cat "$WORK/copy2.log")"
+    umount "$WORK/desktop"
+    ok "with the payload mounted elsewhere too, copy-images finishes and says what it read"
+fi
 
 # ---------------------------------------------------------------- status
 

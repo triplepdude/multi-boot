@@ -395,7 +395,10 @@ before the rule existed.
 
 ```sh
 # A directory copies every .iso in it. --recipe also verifies each image against the
-# SHA-256 the recipe recorded, and writes the public manifest onto the stick. An image
+# SHA-256 the recipe recorded -- read back from the stick, which is remounted read-only
+# for it, not from what this machine still holds in memory -- and writes the public
+# manifest onto the stick. If your desktop has mounted the stick's payload too, unmount
+# it there first: while it stays mounted the check reads memory, and says so. An image
 # cataloged under another name (catalog-add --name) goes onto the stick under that
 # name, which is the one the menu asks for; the copy finds its entry by digest and says
 # so. An image the recipe does not list is copied under its own name, and the output
