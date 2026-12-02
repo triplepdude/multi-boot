@@ -103,6 +103,10 @@ pub enum PassphraseError {
     /// The two entries did not match.
     #[error("the two entries did not match")]
     Mismatch,
+    /// Ctrl-C at the prompt. See `prompt_no_echo` for why it arrives as an error and
+    /// not as a signal.
+    #[error("cancelled at the passphrase prompt")]
+    Cancelled,
     /// A passphrase file was unreadable.
     #[error("could not read the passphrase file {path}: {source}")]
     File {
@@ -355,32 +359,92 @@ pub fn read_confirmed(
     Ok(first)
 }
 
-/// Toggle terminal echo via `stty`. Best effort; a failure is not fatal because the
-/// alternative is refusing to accept a passphrase at all.
-fn set_echo(on: bool) {
+/// Run `stty` on the terminal this reads from. Best effort: a failure is not fatal,
+/// because the alternative is refusing to accept a passphrase at all.
+fn stty(args: &[&str]) {
     let _ = std::process::Command::new("stty")
-        .arg(if on { "echo" } else { "-echo" })
+        .args(args)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
 }
 
+/// The terminal's settings as `stty -g` writes them, to be handed back to `stty`
+/// unchanged. `None` when stdin is not a terminal, which is then left alone.
+fn terminal_settings() -> Option<String> {
+    let out = std::process::Command::new("stty")
+        .arg("-g")
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let saved = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (!saved.is_empty()).then_some(saved)
+}
+
+/// What Ctrl-C arrives as while the prompt has the terminal: ETX, the byte the key
+/// sends, made a line ending with `stty eol ^C`. See [`prompt_no_echo`].
+const CTRL_C: u8 = 0x03;
+
+/// Read up to and including a newline, or a Ctrl-C, or the end of the input. Returns
+/// the bytes and whether it was Ctrl-C that ended them.
+fn read_line_or_cancel(input: &mut impl BufRead) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut line = Vec::new();
+    loop {
+        let buf = input.fill_buf()?;
+        if buf.is_empty() {
+            return Ok((line, false));
+        }
+        if let Some(at) = buf.iter().position(|&b| b == b'\n' || b == CTRL_C) {
+            let cancelled = buf[at] == CTRL_C;
+            line.extend_from_slice(&buf[..=at]);
+            input.consume(at + 1);
+            return Ok((line, cancelled));
+        }
+        let taken = buf.len();
+        line.extend_from_slice(buf);
+        input.consume(taken);
+    }
+}
+
 /// Prompt with echo disabled.
-fn prompt_no_echo(prompt: &str) -> Result<Vec<u8>, std::io::Error> {
+///
+/// Ctrl-C is how anyone backs out of a prompt, and it used to leave their terminal with
+/// echo off: the signal killed the process between `stty -echo` and `stty echo`, and
+/// everything typed afterwards, into any program, was invisible until `stty echo` or
+/// `reset`. Nothing in a program that forbids `unsafe` can catch the signal to put the
+/// terminal back, so the terminal is asked not to send it: `-isig` makes the signal
+/// keys ordinary input, and `eol ^C` makes Ctrl-C end the line, so it arrives at once
+/// rather than with the next Enter. Whatever was read, the settings saved beforehand
+/// with `stty -g` are put back exactly, and a Ctrl-C comes out as
+/// [`PassphraseError::Cancelled`], which the command reports and exits on like any
+/// other error -- after the terminal is itself again.
+fn prompt_no_echo(prompt: &str) -> Result<Vec<u8>, PassphraseError> {
     let mut err = std::io::stderr();
     // The prompt goes to stderr so that stdout stays usable for machine-readable
     // output, and so `oubliette plan > file` does not swallow the prompt.
     write!(err, "{prompt}")?;
     err.flush()?;
 
-    set_echo(false);
-    let mut line = Vec::new();
-    let read_result = std::io::stdin().lock().read_until(b'\n', &mut line);
-    set_echo(true);
+    let saved = terminal_settings();
+    if saved.is_some() {
+        stty(&["-echo", "-isig", "eol", "^C"]);
+    }
+    let read_result = read_line_or_cancel(&mut std::io::stdin().lock());
+    if let Some(saved) = &saved {
+        stty(&[saved.as_str()]);
+    }
     let _ = writeln!(err);
-    read_result?;
-
+    let (line, cancelled) = read_result?;
+    if cancelled {
+        // What was typed before the Ctrl-C is part of a passphrase all the same.
+        drop(Zeroizing::new(line));
+        return Err(PassphraseError::Cancelled);
+    }
     Ok(line)
 }
 
@@ -401,6 +465,29 @@ pub fn source_from_args(file: Option<&Path>, from_stdin: bool) -> Source {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ctrl_c_ends_the_line_and_says_so() {
+        /* With `eol ^C` the terminal hands over a line that ends in ETX as soon as
+         * Ctrl-C is pressed, which is what `prompt_no_echo` cancels on. A newline is a
+         * passphrase as before, and so is the end of the input. */
+        let read =
+            |bytes: &[u8]| read_line_or_cancel(&mut std::io::Cursor::new(bytes.to_vec())).unwrap();
+        assert_eq!(read(b"secret\n"), (b"secret\n".to_vec(), false));
+        assert_eq!(read(b"sec\x03"), (b"sec\x03".to_vec(), true));
+        assert_eq!(read(b"\x03"), (b"\x03".to_vec(), true));
+        assert_eq!(read(b"no ending"), (b"no ending".to_vec(), false));
+        // The first ending decides; what follows is the next line's.
+        assert_eq!(read(b"a\nb\x03"), (b"a\n".to_vec(), false));
+        assert_eq!(read(b"a\x03b\n"), (b"a\x03".to_vec(), true));
+        // Across reads: a reader that hands the bytes over one at a time.
+        let mut slow =
+            std::io::BufReader::with_capacity(1, std::io::Cursor::new(b"abc\x03".to_vec()));
+        assert_eq!(
+            read_line_or_cancel(&mut slow).unwrap(),
+            (b"abc\x03".to_vec(), true)
+        );
+    }
 
     #[test]
     fn strips_exactly_one_line_ending() {

@@ -421,6 +421,8 @@ run_check 'build the static initramfs helper' "${NO_CARGO:-$NO_MUSL}" \
     cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
 run_check 'build the loop-device suite' "$NO_CARGO" \
     cargo test -p oubliette-cli --test end_to_end --no-run
+run_check 'Ctrl-C at a passphrase prompt gives the terminal back' "${NO_CARGO:-$NO_PYTHON}" \
+    python3 -I tests/prompt_ctrl_c.py target/debug/oubliette
 # The initramfs archive suite reads its archive through this example. The suite builds
 # it itself when it runs here, but on the host --with-dm-vm exists for, the suite is
 # skipped for want of device-mapper and the machine has no cargo, so the harness found

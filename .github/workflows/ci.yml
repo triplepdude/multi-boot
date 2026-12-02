@@ -160,6 +160,10 @@ jobs:
         # Compiled as the runner, for the reason above, so that the sudo below finds it
         # fresh and compiles nothing.
         run: cargo test -p oubliette-cli --test end_to_end --no-run
+      - name: Ctrl-C at a passphrase prompt gives the terminal back
+        # On a pseudo-terminal, because only a real terminal shows what the prompt's
+        # stty calls leave behind. Needs no root, and runs before the steps that do.
+        run: python3 -I tests/prompt_ctrl_c.py target/debug/oubliette
       - name: end to end on a loop device
         # Needs root for losetup and sgdisk. Every elevation in this workflow goes
         # through scripts/as-root.sh, which carries PATH, the runner's rustup and cargo
