@@ -314,6 +314,14 @@ For a Linux machine that already has the tooling. Nothing here needs a USB stick
 ```sh
 cargo build --release
 O=./target/release/oubliette
+
+# And the helper the stick's own initramfs runs to unlock persistence. It is linked
+# statically against musl so that it runs inside any distribution's initramfs, and
+# provision and boot-install put it on the stick -- and refuse without it, dry runs
+# included. They look for it here, relative to where you run them, so run them from
+# the checkout, or pass --unlock-helper <path>.
+rustup target add x86_64-unknown-linux-musl
+cargo build -p oubliette-unlock --profile initramfs --target x86_64-unknown-linux-musl
 ```
 
 You need, on `PATH`: `cryptsetup`, `sgdisk`, `losetup`, `mkfs.vfat`, `mkfs.exfat`,
