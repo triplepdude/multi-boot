@@ -551,21 +551,14 @@ pub fn start(app: &Arc<App>, mut req: JobRequest) -> Result<(), String> {
     // outlive this function, and it zeroizes on drop of its own accord.
     req.passphrases.clear();
 
-    // Two containers sharing a passphrase is never intended and is dangerous: probing
-    // returns the lowest matching slot, so a duress passphrase equal to the real one
-    // would silently open the real volume instead. The command-line tool refuses this
-    // too; the check is repeated rather than shared because getting it wrong here
-    // defeats the entire duress feature.
-    for (i, a) in secrets.iter().enumerate() {
-        for b in secrets.iter().skip(i + 1) {
-            if a.passphrase.as_slice() == b.passphrase.as_slice() {
-                return Err(format!(
-                    "the {} and {} containers were given the same passphrase. They must \
-                     differ, or one will silently open the other's volume.",
-                    a.name, b.name
-                ));
-            }
-        }
+    // Two containers sharing a passphrase is never intended and is dangerous; see
+    // `provision::shared_passphrase`, which `provision::run` also refuses with. Asked
+    // here as well so the refusal comes before the downloads rather than after them.
+    if let Some((first, second)) = oubliette_cli::provision::shared_passphrase(&secrets) {
+        return Err(format!(
+            "the {first} and {second} containers were given the same passphrase. They \
+             must differ, or one will silently open the other's volume."
+        ));
     }
 
     if app

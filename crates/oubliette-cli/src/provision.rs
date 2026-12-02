@@ -143,6 +143,18 @@ pub enum ProvisionError {
     /// A container in the recipe has no passphrase supplied.
     #[error("no passphrase supplied for container '{0}'")]
     MissingPassphrase(String),
+    /// Two containers were given one passphrase. See [`shared_passphrase`].
+    #[error(
+        "the '{first}' and '{second}' containers were given the same passphrase. They \
+         must differ, or one will silently open the other's volume.\n  \
+         Nothing was written."
+    )]
+    SharedPassphrase {
+        /// One of them.
+        first: String,
+        /// The other.
+        second: String,
+    },
     /// Installing the boot chain failed.
     #[error("boot chain: {0}")]
     Boot(String),
@@ -161,6 +173,23 @@ pub enum ProvisionError {
         /// How long we waited.
         seconds: u64,
     },
+}
+
+/// The first two containers, by name, that were given the same passphrase.
+///
+/// Never intended, and dangerous in a way nothing at unlock time can see: probing
+/// returns the lowest matching slot, so a duress passphrase equal to the real one
+/// opens the real volume -- or the reverse -- silently. The command-line tool and the
+/// installer each refused it before they called [`run`], in two copies of one loop
+/// that no test reached; `run` refuses it itself now, and both ask this.
+pub fn shared_passphrase(secrets: &[ContainerSecret]) -> Option<(&str, &str)> {
+    secrets.iter().enumerate().find_map(|(i, a)| {
+        secrets
+            .iter()
+            .skip(i + 1)
+            .find(|b| a.passphrase.as_slice() == b.passphrase.as_slice())
+            .map(|b| (a.name.as_str(), b.name.as_str()))
+    })
 }
 
 /// A passphrase for one container, supplied by the caller.
@@ -635,11 +664,18 @@ pub fn run<R: Runner>(
     };
     let keying = Keying::new(&salt, recipe.kdf.into())?;
 
-    // Every container must have a passphrase before we touch the device.
+    // Every container must have a passphrase before we touch the device, and no two
+    // the same one.
     for c in &recipe.containers {
         if !opts.secrets.iter().any(|s| s.name == c.name) {
             return Err(ProvisionError::MissingPassphrase(c.name.clone()));
         }
+    }
+    if let Some((first, second)) = shared_passphrase(&opts.secrets) {
+        return Err(ProvisionError::SharedPassphrase {
+            first: first.to_string(),
+            second: second.to_string(),
+        });
     }
 
     // Refuse the disk the running system is using. On a live boot that is the stick
@@ -1635,6 +1671,7 @@ fn role_name(r: RoleSpec) -> &'static str {
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
     reason = "assertions are the point in tests"
 )]
 mod tests {
@@ -2758,6 +2795,75 @@ mod tests {
             passphrase: Zeroizing::new(b"panic-pass".to_vec()),
         });
         s
+    }
+
+    #[test]
+    fn two_containers_with_one_passphrase_are_refused_before_anything_is_written() {
+        /* Probing returns the lowest matching slot, so a duress passphrase equal to the
+         * decoy's -- or the real volume's -- opens one silently in place of the other.
+         * The CLI and the installer each refused it in a loop of their own, and no test
+         * reached either; disabling both left every test green. `run` refuses it
+         * itself now, in the pre-flight, so nothing is written.
+         *
+         * Mutation: dropping the check from `run` lets the dry run below succeed. */
+        let mut same = secrets_with_duress();
+        let cover = same
+            .iter()
+            .find(|s| s.name == "cover")
+            .map(|s| s.passphrase.clone())
+            .expect("the decoy has a passphrase");
+        if let Some(panic) = same.iter_mut().find(|s| s.name == "panic") {
+            panic.passphrase = cover;
+        }
+        assert_eq!(shared_passphrase(&same), Some(("cover", "panic")));
+        assert_eq!(shared_passphrase(&secrets_with_duress()), None);
+
+        let scratch =
+            crate::scratch::Scratch::unique_for_test("shared-passphrase").expect("scratch");
+        let helper = scratch
+            .put("fake-unlock", b"\x7fELF stand-in for the real helper")
+            .expect("fake helper");
+        let mut noise = |_: &str| {};
+        let mut wrote = false;
+        let mut first_write = || wrote = true;
+        let mut opts = Options {
+            overwrite_installer: false,
+            device: PathBuf::from("/dev/sdx"),
+            secrets: same,
+            keyslot_cost: KeyslotCost {
+                memory_kib: 32768,
+                iterations: 4,
+                parallel: 1,
+            },
+            scratch: &scratch,
+            progress: &mut noise,
+            fill_persistence: false,
+            unlock_helper: Some(helper.path().to_path_buf()),
+            on_first_write: Some(&mut first_write),
+        };
+        let mut sys = Sys::new(DryRun::default());
+        // Not `expect_err`, which would print the whole `Provisioned` -- a 16 MiB vault
+        // as a list of numbers -- when the refusal is missing.
+        let Err(err) = run(&mut sys, &recipe_with_duress(), &mut opts) else {
+            panic!("two containers with one passphrase were provisioned");
+        };
+        drop(opts);
+        assert!(
+            matches!(
+                err,
+                ProvisionError::SharedPassphrase { ref first, ref second }
+                    if first == "cover" && second == "panic"
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("Nothing was written"), "{err}");
+        assert!(!wrote, "the refusal came after the first write");
+        assert!(
+            sys.into_runner().lines().is_empty(),
+            "a refused run ran commands"
+        );
+        drop(helper);
+        std::fs::remove_dir_all(scratch.dir()).ok();
     }
 
     /// A recipe whose read-only passphrase opens the real volume, as the docs describe.

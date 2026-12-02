@@ -1363,18 +1363,14 @@ fn cmd_provision(
         }
     }
 
-    // Two containers sharing a passphrase is never intended and is dangerous: the
-    // duress passphrase would open the real volume, or the reverse. Probing returns
-    // the lowest matching slot, so the mistake is silent.
-    for (i, a) in secrets.iter().enumerate() {
-        for b in secrets.iter().skip(i + 1) {
-            if a.passphrase.as_slice() == b.passphrase.as_slice() {
-                return Err(CliError::DuplicatePassphrase {
-                    first: a.name.clone(),
-                    second: b.name.clone(),
-                });
-            }
-        }
+    // Two containers sharing a passphrase is never intended and is dangerous; see
+    // `provision::shared_passphrase`. `provision::run` refuses it too, but saying so
+    // here comes before the scratch space, the cost warning and the confirmation.
+    if let Some((first, second)) = provision::shared_passphrase(&secrets) {
+        return Err(CliError::DuplicatePassphrase {
+            first: first.to_string(),
+            second: second.to_string(),
+        });
     }
 
     let scratch = scratch::Scratch::namespaced(&recipe.name).map_err(CliError::Scratch)?;
