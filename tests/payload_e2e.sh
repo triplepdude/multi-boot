@@ -349,10 +349,12 @@ $(cat "$WORK/copy2.log")"
     umount "$WORK/desktop"
     ok "with the payload mounted elsewhere too, copy-images finishes and says what it read"
 else
-    # exfat-fuse, which is what the workflow's runners have: there a second mount is a
-    # second driver, each with its own picture of the allocation bitmap, and whichever
-    # writes later can overwrite what the other wrote. copy-images refuses it, before
-    # it mounts anything.
+    # exfat-fuse: there a second mount is a second driver, each with its own picture of
+    # the allocation bitmap, and whichever writes later can overwrite what the other
+    # wrote. copy-images refuses it, before it mounts anything. Taken only where the
+    # kernel has no exFAT driver -- which, as of the workflow's Ubuntu 26.04 runners
+    # and the VM harness's Debian 13, is nowhere these suites run, so the decision
+    # itself is held by a unit test in crates/oubliette-cli/src/payload.rs.
     mkdir -p "$WORK/desktop"
     mount -t "$EXFAT_T" "$PAYLOAD" "$WORK/desktop" ||
         fail "could not mount the payload a second time with exfat-fuse, as a desktop would"
