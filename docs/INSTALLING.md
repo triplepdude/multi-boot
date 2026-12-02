@@ -487,8 +487,17 @@ initrd from the ESP alongside the distribution's, which the kernel concatenates 
 as it does CPU microcode, and which carries the unlock helper and a hook for each
 initramfs family. The ISO itself is never touched or modified.
 
-Three things worth knowing:
+Things worth knowing:
 
+- **It works only where the image's own initramfs can map the container.** The second
+  initrd brings the unlock helper and the prompt, not `cryptsetup` or the kernel's
+  dm-crypt module; the helper finds the container without them, but opening it means
+  talking to dm-crypt through the image's own. Ubuntu's casper initrd has both, and so
+  do Kali's and grml's. Debian's own live images have neither, and Fedora's,
+  AlmaLinux's and Rocky's have no `cryptsetup`: on those the **(persistent)** entry
+  asks once, says that the container cannot be mapped here, and boots without
+  persistence. The installer still offers persistence for every image of those
+  families, so choose none for them.
 - **Getting it wrong costs the session's persistence, not the session.** Three wrong
   passphrases and the system boots as a plain live session. Nothing is destroyed and
   nothing is revealed; you can reboot and try again.

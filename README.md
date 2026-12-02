@@ -27,7 +27,9 @@ The tool is called **oubliette**: that is the crate prefix and the name of the b
 > loads a second initrd — the kernel concatenates it, exactly as it does CPU microcode
 > — carrying a statically linked `oubliette-unlock`, a passphrase prompt, and a hook
 > for dracut, casper and live-boot. The image on the stick is not touched. Three wrong
-> passphrases cost the session's persistence, not the session.
+> passphrases cost the session's persistence, not the session. Opening the container
+> needs `cryptsetup` and dm-crypt in the image's own initramfs: Ubuntu's has them,
+> Debian's and Fedora's own live images do not, and there persistence stays off.
 >
 > **There is an installer.** `image/build.sh` produces a bootable Debian live image
 > that comes up into a graphical installer: pick operating systems, choose how each is
