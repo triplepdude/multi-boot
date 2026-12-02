@@ -107,6 +107,9 @@ pub struct App {
     pub job: Arc<Job>,
     /// Where downloads are staged.
     pub scratch: PathBuf,
+    /// What orders the vault's slots for every plan this run makes. See
+    /// `oubliette_catalog::InstallOptions::slot_seed`.
+    slot_seed: [u8; 32],
 }
 
 /// How the UI names an image in a selection.
@@ -291,11 +294,14 @@ fn describe(role: oubliette_manifest::RoleSpec, holds_data: bool) -> (&'static s
 impl App {
     /// A new server state.
     pub fn new(catalog: Catalog, scratch: PathBuf) -> Self {
+        let mut slot_seed = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut slot_seed);
         Self {
             catalog,
             probed: Mutex::new(HashMap::new()),
             job: Job::new(),
             scratch,
+            slot_seed,
         }
     }
 
@@ -507,6 +513,9 @@ impl App {
             include_duress: req.include_duress,
             decoy_bytes: req.decoy_bytes,
             vault_slots: req.vault_slots,
+            // The same for every plan this run makes, so the preview's slots are the
+            // install's. Drawn once, when the installer starts.
+            slot_seed: Some(self.slot_seed),
         };
         let plan = oubliette_catalog::plan(&self.catalog, &selections, &opts)
             .map_err(|e| e.to_string())?;

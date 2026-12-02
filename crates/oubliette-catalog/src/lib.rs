@@ -737,6 +737,13 @@ pub struct InstallOptions {
     pub decoy_bytes: u64,
     /// Vault slots to provision.
     pub vault_slots: usize,
+    /// What orders the vault's slots before containers are put in them.
+    ///
+    /// `None` draws a fresh one. A caller that plans the same install more than once
+    /// -- the installer plans for every preview and again to install -- passes one of
+    /// its own, so the slots it shows are the slots it writes. See [`plan`] for why
+    /// the order is drawn at all.
+    pub slot_seed: Option<[u8; 32]>,
 }
 
 impl Default for InstallOptions {
@@ -748,8 +755,24 @@ impl Default for InstallOptions {
             include_duress: false,
             decoy_bytes: 4 * 1024 * 1024 * 1024,
             vault_slots: oubliette_layout::DEFAULT_VAULT_SLOTS,
+            slot_seed: None,
         }
     }
+}
+
+/// The vault's slot indices in the order containers are put in them: ordered by a
+/// keyed hash of each index, so a seed is a permutation of `0..slots`.
+fn slot_order(seed: &[u8; 32], slots: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..slots).collect();
+    order.sort_by_cached_key(|i| {
+        use sha2::Digest;
+        sha2::Sha256::new()
+            .chain_update(b"oubliette slot order")
+            .chain_update(seed)
+            .chain_update((*i as u64).to_le_bytes())
+            .finalize()
+    });
+    order
 }
 
 impl Catalog {
@@ -1164,11 +1187,26 @@ pub fn plan(
             available: opts.vault_slots,
         });
     }
-    // Assign slots in order. Spreading them out would be security theater: the vault
-    // hides how many slots are real, not which indices they are, and probing is
-    // constant-time over every slot either way.
-    for (i, c) in containers.iter_mut().enumerate() {
-        c.slot = i;
+    // Slots in an order drawn for this install, not in the order the containers were
+    // listed. They were assigned 0, 1, 2 -- every OS's own container first, then the
+    // decoy, then the duress passphrase -- under a comment calling anything else
+    // security theater, because "the vault hides how many slots are real, not which
+    // indices they are". But a slot's index is exactly what a surrendered passphrase
+    // tells its new holder: it opens one slot, and probing reports which. Filled in
+    // order, the decoy's index is the number of real containers in front of it -- one
+    // OS with a duress passphrase put the real volume in 0, the decoy in 1 and the
+    // duress passphrase in 2 -- which is the count the vault exists to hide. Drawn,
+    // an index says nothing about the others.
+    let seed = opts.slot_seed.unwrap_or_else(|| {
+        let mut s = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut s);
+        s
+    });
+    for (c, slot) in containers
+        .iter_mut()
+        .zip(slot_order(&seed, opts.vault_slots))
+    {
+        c.slot = slot;
     }
 
     // `checked_add` rather than `sum`, which is unchecked: these sizes come straight
@@ -1397,12 +1435,55 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["fedora-43", "ubuntu-24-04"]);
         // Distinct slots, so distinct passphrases and distinct volume keys.
-        assert_eq!(p.recipe.containers[0].slot, 0);
-        assert_eq!(p.recipe.containers[1].slot, 1);
+        assert_ne!(p.recipe.containers[0].slot, p.recipe.containers[1].slot);
         // Each OS mapped to its own container, not a shared one.
         assert_eq!(p.container_for[0].1.as_deref(), Some("fedora-43"));
         assert_eq!(p.container_for[1].1.as_deref(), Some("ubuntu-24-04"));
         assert_ne!(p.container_for[0].1, p.container_for[1].1);
+    }
+
+    #[test]
+    fn a_slot_index_does_not_count_the_containers_in_front_of_it() {
+        /* A surrendered passphrase opens one slot, and probing says which. Filled in
+         * order -- every OS's own container, then the decoy, then the duress
+         * passphrase -- the decoy's index was the number of real containers ahead of
+         * it: one OS with duress put the real volume in 0, the decoy in 1 and the
+         * duress passphrase in 2, so whoever was handed the decoy's passphrase could
+         * read off that one real volume existed.
+         *
+         * Mutation: assigning slots in order again puts the decoy in slot 1 for every
+         * seed, and the spread assertion fails. */
+        let sels = vec![pick("fedora-43", Encryption::PerOs, 8 * GIB)];
+        let mut decoy_slots = std::collections::BTreeSet::new();
+        for k in 0u8..64 {
+            let mut o = opts(128);
+            o.include_duress = true;
+            o.slot_seed = Some([k; 32]);
+            let p = plan(&catalog(), &sels, &o).expect("plan");
+            let slots: Vec<usize> = p.recipe.containers.iter().map(|c| c.slot).collect();
+            let distinct: std::collections::BTreeSet<&usize> = slots.iter().collect();
+            assert_eq!(
+                distinct.len(),
+                slots.len(),
+                "two containers share a slot: {slots:?}"
+            );
+            assert!(slots.iter().all(|&s| s < o.vault_slots), "{slots:?}");
+            // The same seed plans the same slots: the installer's preview is its install.
+            let again = plan(&catalog(), &sels, &o).expect("plan");
+            let again: Vec<usize> = again.recipe.containers.iter().map(|c| c.slot).collect();
+            assert_eq!(again, slots);
+            let decoy = p
+                .recipe
+                .containers
+                .iter()
+                .find(|c| c.name == "decoy")
+                .expect("a decoy")
+                .slot;
+            decoy_slots.insert(decoy);
+        }
+        // Across installs the decoy lands in any slot, slot 0 included, so its index
+        // says nothing about what else is in the vault.
+        assert_eq!(decoy_slots.len(), 8, "{decoy_slots:?}");
     }
 
     #[test]
