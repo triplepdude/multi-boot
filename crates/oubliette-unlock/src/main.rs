@@ -32,7 +32,13 @@
 //!                                                        # (or decoy, on an older stick)
 //!   oubliette-unlock --config <path> --execute-duress    # scrub the other slots, if duress
 //!   oubliette-unlock --config <path> --open [--mapper N] # map the container
+//!   oubliette-unlock --config <path> --locate-iso <path> # where an image sits on the
+//!                                                        # payload: "<device> <offset>"
 //! ```
+//!
+//! `--locate-iso` reads no passphrase. casper cannot mount the exFAT payload, so its
+//! hook asks this where an image's bytes are and hands casper the partition and the
+//! offset instead; see `oubliette_unlock::exfat`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -51,6 +57,7 @@ enum Action {
     PrintRole,
     ExecuteDuress,
     Open,
+    LocateIso(String),
 }
 
 /// Parsed command line.
@@ -84,6 +91,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--print-role" => action = Some(Action::PrintRole),
             "--execute-duress" => action = Some(Action::ExecuteDuress),
             "--open" => action = Some(Action::Open),
+            "--locate-iso" => {
+                i += 1;
+                let path = argv.get(i).ok_or("--locate-iso needs a path")?;
+                action = Some(Action::LocateIso(path.clone()));
+            }
             "--read-only" => read_only = true,
             "-h" | "--help" => return Err(usage()),
             other => return Err(format!("unknown argument {other:?}\n\n{}", usage())),
@@ -95,7 +107,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         config: config.ok_or_else(|| format!("--config is required\n\n{}", usage()))?,
         action: action.ok_or_else(|| {
             format!(
-                "one of --print-role, --execute-duress or --open is required\n\n{}",
+                "one of --print-role, --execute-duress, --open or --locate-iso is \
+                 required\n\n{}",
                 usage()
             )
         })?,
@@ -109,8 +122,9 @@ fn usage() -> String {
      usage:\n  \
      oubliette-unlock --config <path> --print-role\n  \
      oubliette-unlock --config <path> --execute-duress\n  \
-     oubliette-unlock --config <path> --open [--mapper <name>] [--read-only]\n\n\
-     The passphrase is read from stdin, never from argv."
+     oubliette-unlock --config <path> --open [--mapper <name>] [--read-only]\n  \
+     oubliette-unlock --config <path> --locate-iso <path on the payload>\n\n\
+     The passphrase is read from stdin, never from argv. --locate-iso reads none."
         .to_string()
 }
 
@@ -172,6 +186,12 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         .map_err(|e| format!("reading {}: {e}", args.config))?;
     let cfg = Config::parse(&text).map_err(|e| e.to_string())?;
 
+    // Before anything about the vault: this needs no passphrase, no persistence
+    // partition and no vault, only the payload.
+    if let Action::LocateIso(path) = &args.action {
+        return locate_iso(&cfg.payload_uuid, path);
+    }
+
     let persistence = device::find_persistence(&cfg.payload_uuid, cfg.persistence_partition)
         .map_err(|e| e.to_string())?;
 
@@ -211,7 +231,10 @@ fn run(args: &Args) -> Result<ExitCode, String> {
         None => return Ok(ExitCode::FAILURE),
     };
 
-    match args.action {
+    match &args.action {
+        // Answered before the vault was read, and never reached here; handled the same
+        // way rather than with a panic, should that ever change.
+        Action::LocateIso(path) => locate_iso(&cfg.payload_uuid, path),
         Action::PrintRole => {
             print!("{}", role_name(found.role));
             Ok(ExitCode::SUCCESS)
@@ -254,6 +277,18 @@ fn run(args: &Args) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Print where an image's bytes are on the payload: the partition's device node and
+/// the byte offset of the image's first byte, separated by one space, which is what
+/// casper's `LIVEMEDIA` and `LIVEMEDIA_OFFSET` want. See `oubliette_unlock::exfat`.
+fn locate_iso(payload_uuid: &str, path: &str) -> Result<ExitCode, String> {
+    let payload = device::find_payload(payload_uuid).map_err(|e| e.to_string())?;
+    let file =
+        std::fs::File::open(&payload).map_err(|e| format!("opening {}: {e}", payload.display()))?;
+    let extent = oubliette_unlock::exfat::locate(&file, path).map_err(|e| e.to_string())?;
+    println!("{} {}", payload.display(), extent.offset);
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Scrub every vault slot but the one that opened, if this was a duress passphrase,
@@ -459,6 +494,10 @@ mod tests {
 
         let a = parse_args(&argv(&["--config", "/c", "--open", "--read-only"])).expect("parse");
         assert!(a.read_only);
+
+        let a =
+            parse_args(&argv(&["--config", "/c", "--locate-iso", "/isos/u.iso"])).expect("parse");
+        assert_eq!(a.action, Action::LocateIso("/isos/u.iso".into()));
     }
 
     #[test]
@@ -484,6 +523,8 @@ mod tests {
         assert!(e.contains("needs a path"), "{e}");
         let e = parse_args(&argv(&["--config", "/c", "--open", "--mapper"])).expect_err("fail");
         assert!(e.contains("needs a name"), "{e}");
+        let e = parse_args(&argv(&["--config", "/c", "--locate-iso"])).expect_err("fail");
+        assert!(e.contains("--locate-iso needs a path"), "{e}");
     }
 
     #[test]

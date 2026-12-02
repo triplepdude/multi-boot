@@ -164,14 +164,19 @@ pub fn partition_path(disk: &Path, number: u32) -> PathBuf {
     }
 }
 
+/// The payload partition's device node, by its filesystem UUID.
+pub fn find_payload(payload_uuid: &str) -> Result<PathBuf, DeviceError> {
+    let by_uuid = PathBuf::from(format!("/dev/disk/by-uuid/{payload_uuid}"));
+    std::fs::canonicalize(&by_uuid)
+        .map_err(|_| DeviceError::PayloadNotFound(payload_uuid.to_string()))
+}
+
 /// Locate the persistence partition via the payload partition's filesystem UUID.
 pub fn find_persistence(
     payload_uuid: &str,
     persistence_partition: u32,
 ) -> Result<PathBuf, DeviceError> {
-    let by_uuid = PathBuf::from(format!("/dev/disk/by-uuid/{payload_uuid}"));
-    let payload = std::fs::canonicalize(&by_uuid)
-        .map_err(|_| DeviceError::PayloadNotFound(payload_uuid.to_string()))?;
+    let payload = find_payload(payload_uuid)?;
     let disk = parent_disk(&payload)
         .ok_or_else(|| DeviceError::NoParentDisk(payload.display().to_string()))?;
     let persistence = partition_path(&disk, persistence_partition);
