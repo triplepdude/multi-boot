@@ -746,7 +746,9 @@ where
 /// Deliberately narrow: a plural or singular of the same word, or one typo. Anything
 /// looser suggests a key that has nothing to do with what was written, which is worse
 /// than suggesting nothing -- the message is useful only because it is usually right.
-fn nearly_the_same(known: &str, candidate: &str) -> bool {
+/// Public because the catalog's own key check, in `oubliette-catalog`, suggests the
+/// same way.
+pub fn nearly_the_same(known: &str, candidate: &str) -> bool {
     if known == candidate {
         return true;
     }

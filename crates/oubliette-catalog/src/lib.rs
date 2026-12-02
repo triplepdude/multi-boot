@@ -292,6 +292,76 @@ pub struct OsEntry {
     pub checksum_url: Option<String>,
 }
 
+/// Refuse a key the catalog format does not have: at the top level, in an `[[os]]`
+/// entry, or in an entry's `openpgp` table. The known keys are read off fully
+/// populated values, so a field added to a struct is known here the same day.
+fn check_catalog_keys(text: &str) -> Result<(), PlanError> {
+    fn keys_of<T: Serialize>(probe: &T) -> Vec<String> {
+        match toml::Value::try_from(probe) {
+            Ok(toml::Value::Table(t)) => t.keys().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn refuse(table: &toml::Table, known: &[String], at: &str) -> Result<(), PlanError> {
+        match table.keys().find(|k| !known.contains(k)) {
+            None => Ok(()),
+            Some(key) => Err(PlanError::UnknownCatalogKey {
+                found: format!("{at}{key}"),
+                nearest: known
+                    .iter()
+                    .find(|k| oubliette_manifest::nearly_the_same(k, key))
+                    .cloned(),
+            }),
+        }
+    }
+    let openpgp = OpenPgp {
+        signature: "p".into(),
+        key: "p".into(),
+        fingerprint: "p".into(),
+    };
+    let entry = OsEntry {
+        id: "p".into(),
+        name: "p".into(),
+        description: "p".into(),
+        recipe: BootRecipe::Casper,
+        url: "p".into(),
+        bytes: 1,
+        sha256: "0".repeat(64),
+        volume_id: Some("p".into()),
+        has_loopback_cfg: true,
+        website: Some("p".into()),
+        released: Some("p".into()),
+        digest_note: Some("p".into()),
+        digest_strength: Some(DigestStrength::Weaker),
+        tags: vec!["p".into()],
+        openpgp: Some(openpgp.clone()),
+        extra_cmdline: Some("p".into()),
+        checksum_url: Some("p".into()),
+    };
+    let catalog = Catalog {
+        format_version: CATALOG_FORMAT_VERSION,
+        updated: "p".into(),
+        signature_url: Some("p".into()),
+        entries: vec![entry.clone()],
+    };
+    let table: toml::Table = toml::from_str(text).map_err(|e| PlanError::Recipe(e.to_string()))?;
+    refuse(&table, &keys_of(&catalog), "")?;
+    let (entry_keys, openpgp_keys) = (keys_of(&entry), keys_of(&openpgp));
+    let entries = table.get("os").and_then(toml::Value::as_array);
+    for (i, e) in entries.into_iter().flatten().enumerate() {
+        let Some(e) = e.as_table() else { continue };
+        let at = match e.get("id").and_then(toml::Value::as_str) {
+            Some(id) => format!("os[{id}]."),
+            None => format!("os[{i}]."),
+        };
+        refuse(e, &entry_keys, &at)?;
+        if let Some(sig) = e.get("openpgp").and_then(toml::Value::as_table) {
+            refuse(sig, &openpgp_keys, &format!("{at}openpgp."))?;
+        }
+    }
+    Ok(())
+}
+
 /// A published list of installable operating systems.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
@@ -479,6 +549,20 @@ pub enum PlanError {
     UnsupportedCatalog {
         /// Version found.
         found: u32,
+    },
+    /// A key the catalog format does not have, at the top level or in an entry.
+    #[error(
+        "the catalog has a key '{found}' that is not part of the format{} \
+         A catalog that parses with a mistyped key is one whose contents are silently \
+         dropped: `extra-cmdline` instead of `extra_cmdline` boots Tails without the \
+         hardening that field carries, and `catalog-sign` would have signed it.",
+        .nearest.as_deref().map(|n| format!("; did you mean '{n}'?")).unwrap_or(".".to_string())
+    )]
+    UnknownCatalogKey {
+        /// The key, with the entry it is in when it is in one.
+        found: String,
+        /// The closest key that is, when one is close enough to suggest.
+        nearest: Option<String>,
     },
     /// A selection referenced an id the catalog does not have.
     #[error("no operating system with id {0:?} in the catalog")]
@@ -703,6 +787,15 @@ impl Catalog {
                 found: c.format_version,
             });
         }
+        // Then every key, after the version so a future format says so rather than
+        // being picked apart key by key -- the recipe's rule, for the recipe's reason:
+        // serde drops a key it does not know, and every optional field here has a
+        // default. `extra-cmdline`, spelled the way the values beside it are, parsed
+        // to an entry with no extra parameters, and Tails booted without the kernel
+        // hardening the field exists to carry; `[[oss]]` parsed to a catalog with no
+        // systems in it; and `catalog-sign`, whose only check is this function,
+        // signed both.
+        check_catalog_keys(text)?;
         // Ids first, because every later lookup goes through `get`, which returns the
         // first entry with the id and so would quietly resolve a repeated one to
         // whichever came first. The planner takes ids from the installer's request
@@ -1962,6 +2055,62 @@ mod signed_loading_tests {
              sha256 = \"{}\"\n",
             "a".repeat(64)
         )
+    }
+
+    #[test]
+    fn a_mistyped_key_is_refused_and_the_one_meant_is_named() {
+        /* serde drops a key it does not know, and every optional field has a default,
+         * so these all parsed: an entry whose hardening parameters were silently gone,
+         * a catalog with no systems in it, a signature block carrying a key nobody reads.
+         * `catalog-sign` checks a catalog with this function and nothing
+         * else, so it signed them too.
+         *
+         * Mutation: skipping `check_catalog_keys` parses every one of these. */
+        let base = catalog_toml();
+        for (text, found, nearest) in [
+            (
+                format!("{base}extra-cmdline = \"nopersistence\"\n"),
+                "os[real].extra-cmdline",
+                Some("extra_cmdline"),
+            ),
+            (base.replace("[[os]]", "[[oss]]"), "oss", Some("os")),
+            (
+                format!(
+                    "{base}[os.openpgp]\nsignature = \"s\"\nkey = \"k\"\nfingerprint = \"f\"\nkeys = \"k2\"\n"
+                ),
+                "os[real].openpgp.keys",
+                Some("key"),
+            ),
+            (
+                format!("{base}colour = \"blue\"\n"),
+                "os[real].colour",
+                None,
+            ),
+        ] {
+            let err = Catalog::from_toml(&text).expect_err(&format!("{found} must be refused"));
+            assert_eq!(
+                err,
+                PlanError::UnknownCatalogKey {
+                    found: found.to_string(),
+                    nearest: nearest.map(str::to_string),
+                },
+                "{text}"
+            );
+        }
+        // The version is still what a future catalog is refused for, ahead of its keys.
+        let future = format!(
+            "{}new_key = 1\n",
+            base.replace(
+                &format!("format_version = {CATALOG_FORMAT_VERSION}"),
+                "format_version = 99"
+            )
+        );
+        assert_eq!(
+            Catalog::from_toml(&future).expect_err("a future version"),
+            PlanError::UnsupportedCatalog { found: 99 }
+        );
+        // And the catalog as written still loads.
+        assert!(Catalog::from_toml(&base).is_ok());
     }
 
     #[test]
