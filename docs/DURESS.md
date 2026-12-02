@@ -57,6 +57,18 @@ say what they are to that reader:
   to know -- but afterwards it is an ordinary passphrase for the decoy's volume, so
   whoever is given it later cannot read back that a wipe was triggered.
 
+**What a decoy does not hide: that it is not alone.** The role byte is not the only thing
+the decoy's holder can read. The persistence partition is sized to exactly the vault and
+the containers in it, placed one after another, and its size is in the partition table.
+Whoever opens the decoy knows its size and where it sits; subtracting the vault and the
+decoy from the partition leaves the size of everything else, and the decoy's offset says
+how much of that comes before it. With the starter recipe on a 64 GiB stick that is a
+20 GiB partition holding a 16 MiB vault and a 4 GiB decoy that starts 16 GiB in. So
+handing over the decoy keeps the real volume's contents and passphrase from them, not the
+fact that there is more on the stick. A layout that gave persistence the rest of the
+stick, filled it with random bytes and put the decoy first would close this; this one
+does not, and [THREAT-MODEL.md](THREAT-MODEL.md) says so too.
+
 ### What a duress unlock does, in order
 
 1. Derive the master key (one Argon2id evaluation) and probe every slot with

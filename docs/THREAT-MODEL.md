@@ -20,6 +20,14 @@ hedging is as useless as one full of unsourced confidence.
 - **Against an examiner who can read the raw NAND:** the number of containers is
   **not** reliably hidden. The flash translation layer leaks, and no block-layer design
   can fix that.
+- **Against whoever is handed the decoy passphrase:** the decoy does not hide that it
+  is not alone. The persistence partition is sized to exactly the vault and the
+  containers in it, one after another, and its size is in the partition table: the
+  decoy's holder subtracts the vault and the decoy and has the size of everything else,
+  and the decoy's own place in the partition shows how much of that comes before it.
+  What it keeps from them is the other volumes' contents and passphrases, not their
+  existence. Even with no passphrase at all, the partition's size gives away how many
+  bytes of containers there are, if not how many containers.
 - **Against anyone who imaged the stick before you used a duress passphrase:** the
   duress wipe achieves nothing. They hold the original vault.
 - **Against anyone who can image the stick twice:** deniability is gone. The design is
@@ -239,7 +247,8 @@ Lifted directly from the research, because the distinction is the point.
 - No plaintext marker at the logical block layer distinguishes a used slot from an
   unused one. (Checkable with `hexdump`. It is exactly the property LUKS2 fails.)
 - The slot array is a fixed size regardless of how many containers exist.
-- The design is single-snapshot secure, under stated assumptions.
+- From one image and no passphrase, the vault does not say how many containers there
+  are. (Their total size it does not hide: see the decoy bullet at the top.)
 
 **Dishonest, and not made here:**
 
@@ -252,6 +261,9 @@ Lifted directly from the research, because the distinction is the point.
 - "Safe at borders" — contradicted by the Atlanta prosecution described above and by
   RIPA §53.
 - Any claim of multi-snapshot security.
+- That a decoy hides the existence of another volume from whoever holds the decoy's
+  passphrase -- the single-snapshot property in Shufflecake's sense. The partition's
+  size gives the other volumes' total away; see the top of this page.
 
 ## If you actually need this
 
