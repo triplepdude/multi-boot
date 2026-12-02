@@ -302,7 +302,20 @@ pub fn unlock<R: Runner>(
             action.read_only,
         );
         match opened {
-            Ok(p) => mapper = Some(p),
+            Ok(p) => {
+                mapper = Some(p);
+                // Detached now, lazily. dm-crypt holds the loop device, so the kernel
+                // does not free it; it marks it to go away on its own when the mapping
+                // is closed. Left attached, it outlived the volume: `cryptsetup close`
+                // does not detach a loop device it did not create, nothing here closes
+                // one, so /dev/loopN stayed bound to the persistence partition at the
+                // container's exact offset and size, in `losetup -a` and sysfs for
+                // anyone to read, until the next reboot. Measured: `losetup --detach`
+                // on a loop device something holds returns 0 and sets autoclear, and
+                // the device is gone the moment the holder lets go. Not checked: the
+                // volume is open either way, and this is tidiness, not the unlock.
+                let _ = sys.loop_detach(&loop_dev);
+            }
             Err(e) => {
                 let _ = sys.loop_detach(&loop_dev);
                 return Err(e.into());
@@ -324,6 +337,7 @@ pub fn unlock<R: Runner>(
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
     reason = "assertions are the point in tests"
 )]
 mod tests {
@@ -571,6 +585,47 @@ mod tests {
             isos: vec![],
         };
         (device, manifest)
+    }
+
+    #[test]
+    fn an_opened_volume_does_not_leave_its_loop_device_behind() {
+        /* The bounded loop device stayed attached after the volume was closed: nothing
+         * detached it, and `cryptsetup close` does not detach a loop device it did not
+         * create. It is detached right after the open now, which the kernel turns into
+         * "go away when the mapping does", since dm-crypt is holding it.
+         *
+         * Mutation: dropping the detach after a successful open leaves no `--detach`
+         * after the `open`. */
+        let scratch = crate::scratch::Scratch::unique_for_test("unlock-detach").expect("scratch");
+        let (device, manifest) = a_stick_with_a_real_vault(scratch.dir());
+        let mut progress = |_: &str| {};
+        let mut opts = Options {
+            mapper_name: "oubliette-test".into(),
+            force_read_only: false,
+            scratch: &scratch,
+            progress: &mut progress,
+        };
+        let mut sys = Sys::new(oubliette_sys::DryRun::default());
+        unlock(
+            &mut sys,
+            &manifest,
+            &Zeroizing::new(b"real".to_vec()),
+            &device,
+            &mut opts,
+        )
+        .expect("the real passphrase should open its slot");
+        let lines: Vec<String> = sys.runner().recorded.iter().map(|i| i.redacted()).collect();
+        let open = lines
+            .iter()
+            .position(|l| l.starts_with("cryptsetup open"))
+            .unwrap_or_else(|| panic!("nothing was opened: {lines:?}"));
+        assert!(
+            lines[open..]
+                .iter()
+                .any(|l| l.starts_with("losetup") && l.contains("--detach")),
+            "the loop device is left attached after the open: {lines:?}"
+        );
+        std::fs::remove_dir_all(scratch.dir()).ok();
     }
 
     #[test]

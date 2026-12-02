@@ -329,13 +329,20 @@ pub fn open_container(
     if read_only {
         loop_cmd.arg("--read-only");
     }
-    let loop_out = loop_cmd
-        .arg(persistence)
-        .output()
-        .map_err(|source| DeviceError::Io {
-            what: "running losetup".into(),
-            source,
-        })?;
+    // Matched rather than `?`, for the reason `cleanup` exists: the header is in /run
+    // by now, and a losetup that could not even be started -- not executable, which
+    // `which` does not check, or a fork that failed on a small machine -- returned with
+    // it still there.
+    let loop_out = match loop_cmd.arg(persistence).output() {
+        Ok(out) => out,
+        Err(source) => {
+            cleanup(&header_path, header.len());
+            return Err(DeviceError::Io {
+                what: "running losetup".into(),
+                source,
+            });
+        }
+    };
     if !loop_out.status.success() {
         cleanup(&header_path, header.len());
         return Err(DeviceError::Command {
@@ -410,8 +417,18 @@ pub fn open_container(
     }
 
     // Opened, so the mapper holds the volume and cryptsetup has no further use for the
-    // header file. The loop device stays: it is what the mapping is built on.
+    // header file.
     cleanup(&header_path, header.len());
+    // And the loop device is detached, lazily. The mapping is built on it and holds
+    // it, so the kernel does not free it now; it marks it to go when the mapping is
+    // closed -- measured: `losetup --detach` on a loop device something holds returns 0
+    // and sets autoclear. Left attached, it outlived the volume, bound to the
+    // persistence partition at the container's exact offset and size. Unchecked: the
+    // volume is open either way.
+    let _ = std::process::Command::new(&losetup)
+        .arg("--detach")
+        .arg(&loop_dev)
+        .status();
     Ok(())
 }
 
@@ -478,6 +495,46 @@ mod tests {
         assert!(
             returning.is_empty(),
             "these lines can return without tearing down: {returning:?}"
+        );
+    }
+
+    #[test]
+    fn every_exit_after_the_header_is_written_removes_it() {
+        /* The same property as the test above, for the stretch before the loop device
+         * exists: from the moment the recovered header is in /run, every way out
+         * removes it. The losetup call's `?` did not: a losetup that could not be
+         * started -- not executable, which `which` does not check, or a fork that
+         * failed -- returned with the header left in /run, which dracut carries into
+         * the booted system. Source again, for the reason given above.
+         *
+         * Mutation: putting the `?` back on the losetup call fails this. */
+        let me = include_str!("device.rs");
+        let code = me
+            .split_once("#[cfg(test)]")
+            .map(|(before, _)| before)
+            .expect("there is a test module below the code");
+        let region = code
+            .split_once("let mut loop_cmd = std::process::Command::new(&losetup);")
+            .map(|(_, rest)| rest)
+            .expect("open_container attaches a loop device")
+            .split_once("let teardown = |dev: &str| {")
+            .map(|(body, _)| body)
+            .expect("and defines its teardown after");
+        let returning: Vec<&str> = region
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .filter(|l| l.contains('?'))
+            .collect();
+        assert!(
+            returning.is_empty(),
+            "these lines return with the recovered header left in /run: {returning:?}"
+        );
+        assert_eq!(
+            region.matches("return Err(").count(),
+            region
+                .matches("cleanup(&header_path, header.len());")
+                .count(),
+            "an exit before the loop device does not remove the header"
         );
     }
 

@@ -108,11 +108,11 @@ cleanup() {
             losetup -d "$l" 2>/dev/null || true
         done
     fi
-    # And the loop devices the helper itself attached. `--open` builds the mapping on a
-    # loop device over the persistence partition node and leaves it attached -- the
-    # mapping is built on it -- and `cryptsetup close` detaches nothing it did not
-    # create. `losetup -j` on the image does not list them: their backing file is the
-    # partition node, not the image. Asked through the partition nodes, then.
+    # And any loop device the helper attached that is still there: `--open` detaches
+    # its own lazily, so it goes when its mapping is closed, but a test that fails
+    # with a mapping open leaves both. `losetup -j` on the image does not list them:
+    # their backing file is the partition node, not the image. Asked through the
+    # partition nodes, then.
     if [ -n "$LOOP" ]; then
         for p in "$LOOP"p*; do
             [ -e "$p" ] || continue
@@ -269,6 +269,22 @@ sync
 umount "$WORK/mnt"
 close_mapper duress-e2e-cover
 ok "wrote a marker into the decoy through the decoy passphrase"
+
+# Closing the mapping is all it takes to let go of the stick. The helper detaches its
+# loop device right after the open, which the kernel turns into "go away when the
+# mapping does"; it used to leave it attached, bound to the persistence partition at
+# the container's exact offset and size, for `losetup -a` and sysfs to show for the
+# rest of the session. udev may still hold the loop device for a moment after the
+# close, so this waits a little for the release.
+left=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    left=$(losetup -j "${LOOP}p3" -O NAME --noheadings 2> /dev/null || true)
+    [ -z "$left" ] && break
+    sleep 1
+done
+[ -z "$left" ] || fail "the helper's loop device outlived the volume it was built for:
+$(losetup -a 2> /dev/null)"
+ok "the helper's loop device goes away when the volume is closed"
 
 # The duress passphrase is deliberately NOT opened here. `--open` runs the duress
 # action first and unconditionally -- that is the whole of what the initramfs hooks
