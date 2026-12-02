@@ -87,8 +87,8 @@ oubliette_prompt() {
     unset _oubliette_pass _oubliette_prompt_text
 }
 
-# Say what the helper said, where the person can see it: on the console, as its stderr
-# always went, and on plymouth's splash when plymouth owns the display, where a line on
+# Say what the helper said, where the person can see it: on the console, and on
+# plymouth's splash when plymouth owns the display, where a line on
 # the console is drawn nowhere. That is why the hooks' own notices go through
 # `display-message`, and the helper's message went only to the console: under the
 # splash every persistence entry boots with, a failure that had nothing to do with the
@@ -101,7 +101,12 @@ oubliette_prompt() {
 # what a wrong passphrase prints.
 oubliette_say_helper() {
     [ -n "$1" ] || return 0
-    printf '%s\n' "$1" >&2
+    # The console, as the hooks' own notices are written: under dracut this function's
+    # stderr is the initqueue service's, which goes to the journal, so a boot without
+    # the splash had the helper's message nowhere on screen either. stderr only when
+    # the console cannot be written, and the subshell keeps a failed redirection from
+    # going any further.
+    (printf '%s\n' "$1" > /dev/console) 2> /dev/null || printf '%s\n' "$1" >&2
     if oubliette_plymouth_running; then
         _oubliette_line=${1%%
 *}
