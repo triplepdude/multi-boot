@@ -330,9 +330,9 @@ ok "copy-images refuses a recipe whose salt is not the stick's, before copying a
 # copy-images does with its own. Its read-only remount for the check then fails
 # outright, since the kernel will not have one filesystem mounted read-only and
 # read-write at once, and it used to fail the command after a copy that had worked.
-# It now says what its check can and cannot read, and finishes. The kernel's driver
-# only: there one filesystem is shared between the mounts, which is the case this is
-# about; two exfat-fuse mounts are two drivers that never see each other's writes.
+# It now says what its check can and cannot read, and finishes. That is the kernel's
+# driver, which shares one filesystem between the mounts; exfat-fuse is the other
+# branch, below.
 if [ "$EXFAT_T" = exfat ]; then
     mkdir -p "$WORK/desktop"
     mount -t exfat "$PAYLOAD" "$WORK/desktop" ||
@@ -348,6 +348,26 @@ $(cat "$WORK/copy2.log")"
 $(cat "$WORK/copy2.log")"
     umount "$WORK/desktop"
     ok "with the payload mounted elsewhere too, copy-images finishes and says what it read"
+else
+    # exfat-fuse, which is what the workflow's runners have: there a second mount is a
+    # second driver, each with its own picture of the allocation bitmap, and whichever
+    # writes later can overwrite what the other wrote. copy-images refuses it, before
+    # it mounts anything.
+    mkdir -p "$WORK/desktop"
+    mount -t "$EXFAT_T" "$PAYLOAD" "$WORK/desktop" ||
+        fail "could not mount the payload a second time with exfat-fuse, as a desktop would"
+    if "$OUBLIETTE" copy-images --device "$LOOP" --recipe "$WORK/recipe.toml" \
+        "$WORK/images" > "$WORK/copy2.log" 2>&1; then
+        umount "$WORK/desktop"
+        fail "copy-images mounted a second exfat-fuse driver over a mounted payload: \
+$(cat "$WORK/copy2.log")"
+    fi
+    if ! grep -q "is mounted already, at $WORK/desktop" "$WORK/copy2.log"; then
+        umount "$WORK/desktop"
+        fail "copy-images refused the mounted payload for the wrong reason: $(cat "$WORK/copy2.log")"
+    fi
+    umount "$WORK/desktop"
+    ok "with the payload mounted by exfat-fuse elsewhere, copy-images refuses a second driver"
 fi
 
 # ---------------------------------------------------------------- status

@@ -85,6 +85,19 @@ pub enum PayloadError {
     /// Only root can mount.
     #[error("mounting the payload partition needs root; re-run with sudo.")]
     NeedsRoot,
+    /// The payload is mounted already, and only exfat-fuse is here to mount it again.
+    #[error(
+        "{partition} is mounted already, at {at}, and this machine can mount exFAT only \
+         through exfat-fuse, which would be a second driver for the same filesystem: \
+         neither sees the other's writes, and whichever writes later can overwrite what \
+         the other put there. Unmount it there first, then run this again."
+    )]
+    MountedByAnotherDriver {
+        /// The payload partition.
+        partition: String,
+        /// Where it is mounted, comma-separated.
+        at: String,
+    },
     /// A source image could not be hashed to find which recipe entry it is.
     #[error("hashing {path} to find its entry in the recipe: {source}")]
     Hash {
@@ -137,6 +150,14 @@ impl PayloadMount {
             source,
         })?;
 
+        // A second mount of a mounted partition is safe with the kernel's driver, which
+        // shares one filesystem between the two -- and a desktop mounts a stick's
+        // payload the moment it appears. With exfat-fuse it is a second driver: two
+        // processes, each with its own copy of the allocation bitmap and the FAT, and
+        // whichever writes later can hand out clusters the other already used. So
+        // there it is refused before anything is mounted.
+        refuse_a_second_driver(method, &partition, &mounted_at(&partition, None))?;
+
         let mut sys = Sys::new(Live);
         sys.mount(&partition, &mountpoint, method.fstype())?;
         Ok(Self {
@@ -181,22 +202,7 @@ impl PayloadMount {
     /// payload is the moment provisioning makes it; the kernel then shares one
     /// filesystem, and one set of cached pages, between that mount and this one.
     pub fn also_mounted_at(&self) -> Vec<String> {
-        let Some(name) = std::fs::canonicalize(&self.device)
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        else {
-            return Vec::new();
-        };
-        let ours = std::fs::canonicalize(&self.mountpoint)
-            .unwrap_or_else(|_| self.mountpoint.clone())
-            .to_string_lossy()
-            .into_owned();
-        let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        crate::disks::mount_points_of(Path::new("/sys"), &table, &name)
-            .into_iter()
-            .map(|target| unescape_mount_path(&target))
-            .filter(|target| *target != ours)
-            .collect()
+        mounted_at(&self.device, Some(&self.mountpoint))
     }
 
     /// Where it is mounted.
@@ -242,6 +248,45 @@ impl Drop for PayloadMount {
             );
         }
     }
+}
+
+/// Every place `partition` is mounted, from the mount table, leaving out `except`.
+fn mounted_at(partition: &Path, except: Option<&Path>) -> Vec<String> {
+    let Some(name) = std::fs::canonicalize(partition)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    else {
+        return Vec::new();
+    };
+    let ours = except.map(|m| {
+        std::fs::canonicalize(m)
+            .unwrap_or_else(|_| m.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    });
+    let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    crate::disks::mount_points_of(Path::new("/sys"), &table, &name)
+        .into_iter()
+        .map(|target| unescape_mount_path(&target))
+        .filter(|target| Some(target) != ours.as_ref())
+        .collect()
+}
+
+/// Refuse to mount `partition` with exfat-fuse while it is mounted already. See
+/// [`PayloadMount::open`]. The kernel's driver is not refused: it shares one filesystem
+/// between every mount of a device.
+fn refuse_a_second_driver(
+    method: ExfatMount,
+    partition: &Path,
+    at: &[String],
+) -> Result<(), PayloadError> {
+    if method == ExfatMount::Fuse && !at.is_empty() {
+        return Err(PayloadError::MountedByAnotherDriver {
+            partition: partition.display().to_string(),
+            at: at.join(", "),
+        });
+    }
+    Ok(())
 }
 
 /// A mount point as it is, from the way the mount table writes it: the kernel
@@ -580,6 +625,26 @@ pub fn copy_images_into(
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_exfat_fuse_mount_is_refused_and_a_second_kernel_mount_is_not() {
+        /* exfat-fuse is a process with its own picture of the filesystem, so a second
+         * one beside a desktop's would hand out clusters the first already used; the
+         * kernel's driver shares one filesystem between mounts. Nothing mounted
+         * elsewhere is no refusal either way. */
+        let partition = Path::new("/dev/sdz2");
+        let elsewhere = vec!["/media/user/OUBLIETTE".to_string()];
+        let Err(err) = refuse_a_second_driver(ExfatMount::Fuse, partition, &elsewhere) else {
+            panic!("a second exfat-fuse mount was allowed");
+        };
+        let said = err.to_string();
+        assert!(
+            said.contains("/media/user/OUBLIETTE") && said.contains("/dev/sdz2"),
+            "{said}"
+        );
+        assert!(refuse_a_second_driver(ExfatMount::Kernel, partition, &elsewhere).is_ok());
+        assert!(refuse_a_second_driver(ExfatMount::Fuse, partition, &[]).is_ok());
+    }
 
     #[test]
     fn the_no_payload_message_names_the_disk() {
