@@ -402,8 +402,9 @@ rm -f /scripts/casper-premount/20iso_scan /scripts/casper-premount/30driver_upda
 cp "$HELPER" /tmp/real-helper
 cat > "$HELPER" << 'STUB'
 #!/bin/sh
-# Stands in for oubliette-unlock: records its arguments and what arrived on stdin, and
-# exits with whatever /tmp/stub-status says, so the retry loop can be driven. Asked
+# Stands in for oubliette-unlock: records its arguments and what arrived on stdin, says
+# on stderr whatever /tmp/stub-err holds, as the real one says why it failed, and exits
+# with whatever /tmp/stub-status says, so the retry loop can be driven. Asked
 # where an image is, it answers from /tmp/stub-where, or fails the way the real one
 # does for a fragmented image when /tmp/stub-where-status is not 0.
 printf '%s\n' "$*" >> /tmp/stub-argv
@@ -419,6 +420,9 @@ case "$*" in
 esac
 cat >> /tmp/stub-stdin
 printf '\n' >> /tmp/stub-stdin
+if [ -s /tmp/stub-err ]; then
+    cat /tmp/stub-err >&2
+fi
 exit "$(cat /tmp/stub-status)"
 STUB
 chmod 0755 "$HELPER"
@@ -427,6 +431,7 @@ reset_stub() {
     echo "$1" > /tmp/stub-status
     : > /tmp/stub-argv
     : > /tmp/stub-stdin
+    : > /tmp/stub-err
 }
 
 # Whether the stick is there, as both hooks see it: /dev/disk/by-uuid/<payload uuid>,
@@ -879,7 +884,41 @@ run_hook < /dev/null
 grep -q 'persistence not unlocked' /opt/plymouth-stub/messages ||
     fail "the notice that persistence is off did not reach plymouth's splash screen:
 $(cat /opt/plymouth-stub/messages)"
+# And only that: a wrong passphrase is silent in the helper, deliberately, and must stay
+# silent on the splash rather than put an empty message there three times.
+[ "$(wc -l < /opt/plymouth-stub/messages | tr -d ' ')" = "1" ] ||
+    fail "three silent refusals put more than the one notice on the splash:
+$(cat /opt/plymouth-stub/messages)"
 ok "refusals through plymouth are retried through it, and the notice reaches the splash"
+
+# A failure that is not the passphrase is the helper's own message on stderr -- no
+# cryptsetup in the initrd, a persistence partition that is not there, cryptsetup
+# without the memory for the keyslot. It went to the console, which the splash hides,
+# so all anybody saw was three prompts and "persistence not unlocked", exactly as for
+# three wrong passphrases. It reaches the splash now, and still the console.
+reset_plymouth 0 "$SPLASH_PASS"
+reset_stub 1
+echo "oubliette-unlock: the persistence partition /dev/sdz3 does not exist" > /tmp/stub-err
+run_hook < /dev/null
+[ "$hook_status" = "0" ] || fail "the casper hook exited $hook_status after the helper failed"
+grep -q 'the persistence partition /dev/sdz3 does not exist' /opt/plymouth-stub/messages ||
+    fail "the helper's own message did not reach plymouth's splash, so under it a \
+failure that is not the passphrase looks like a wrong one:
+$(cat /opt/plymouth-stub/messages)"
+grep -q 'the persistence partition /dev/sdz3 does not exist' /tmp/err ||
+    fail "the helper's message no longer reaches the console: $(cat /tmp/err)"
+ok "the helper's own message reaches the splash, and the console as before"
+
+rm -f /run/oubliette/asked
+reset_plymouth 0 "$SPLASH_PASS"
+reset_stub 1
+echo "oubliette-unlock: the persistence partition /dev/sdz3 does not exist" > /tmp/stub-err
+pass_over_dracut_hook < /dev/null
+grep -q 'the persistence partition /dev/sdz3 does not exist' /opt/plymouth-stub/messages ||
+    fail "the dracut hook did not put the helper's message on the splash:
+$(cat /opt/plymouth-stub/messages)"
+ok "the dracut hook puts the helper's message on the splash too"
+rm -f /run/oubliette/asked
 
 # The dracut hook sources the same prompt, from a shell whose stdin is nothing useful.
 rm -f /run/oubliette/asked

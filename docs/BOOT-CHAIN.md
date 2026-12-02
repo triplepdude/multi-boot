@@ -398,7 +398,9 @@ session's persistence, if got wrong:
   written to `/dev/console` is drawn nowhere and a read from it gets nothing typed.
   `plymouth ask-for-password --prompt=` has plymouth draw the prompt and print the
   passphrase, which is how Debian's own cryptsetup askpass handles the same situation;
-  the hooks' notices go to `plymouth display-message` for the same reason. Without
+  the hooks' notices go to `plymouth display-message` for the same reason, and so does
+  the first line of whatever the helper says on stderr, which is only ever a failure
+  that is not the passphrase -- a wrong passphrase is silent. Without
   plymouth the prompt reads `/dev/console` rather than stdin, because a dracut
   initqueue hook runs inside `dracut-initqueue.service`, whose stdin is
   `StandardInput=null` and not the terminal the person is looking at.

@@ -87,6 +87,29 @@ oubliette_prompt() {
     unset _oubliette_pass _oubliette_prompt_text
 }
 
+# Say what the helper said, where the person can see it: on the console, as its stderr
+# always went, and on plymouth's splash when plymouth owns the display, where a line on
+# the console is drawn nowhere. That is why the hooks' own notices go through
+# `display-message`, and the helper's message went only to the console: under the
+# splash every persistence entry boots with, a failure that had nothing to do with the
+# passphrase -- no cryptsetup in the initrd, a persistence partition that is not there,
+# cryptsetup without the memory for the keyslot -- showed as three prompts and then
+# "persistence not unlocked", like three wrong passphrases. One line on the splash, the
+# first, since a theme draws a message on one; the helper's are one line already.
+#
+# Arguments: what the helper printed on stderr. Nothing to say for nothing, which is
+# what a wrong passphrase prints.
+oubliette_say_helper() {
+    [ -n "$1" ] || return 0
+    printf '%s\n' "$1" >&2
+    if oubliette_plymouth_running; then
+        _oubliette_line=${1%%
+*}
+        plymouth display-message --text="$_oubliette_line" 2> /dev/null || true
+        unset _oubliette_line
+    fi
+}
+
 # Unlock the persistence container, prompting up to three times.
 #
 # Arguments: the config path, then the mapper name.
@@ -125,28 +148,40 @@ oubliette_unlock_loop() {
         # scrub is the helper's and it is silent, and `execute_duress` cannot fail once
         # `probe_all` has succeeded on the same buffer, so there is no message that
         # appears only for a duress passphrase.
-        if oubliette_prompt "Passphrase for encrypted persistence: " |
+        #
+        # Taken in a command substitution rather than left on the console, so that it
+        # can be shown on the splash as well: see oubliette_say_helper. The `2>&1`
+        # comes before the `> /dev/null`, so it is stderr that is kept and stdout that
+        # is dropped, and only the helper's: the prompt's own stderr, the console
+        # fallback's prompt text, is not redirected. No file is used, so nothing is
+        # left in /run for the booted system to inherit. The status of an assignment
+        # from a command substitution is the substitution's, which is the pipeline's
+        # last command, the helper.
+        if _oubliette_said=$(oubliette_prompt "Passphrase for encrypted persistence: " |
             "$_oubliette_helper" --config "$_oubliette_conf" --open \
-                --mapper "$_oubliette_mapper" > /dev/null; then
-            unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try
+                --mapper "$_oubliette_mapper" 2>&1 > /dev/null); then
+            oubliette_say_helper "$_oubliette_said"
+            unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try \
+                _oubliette_said
             return 0
         else
             _oubliette_status=$?
         fi
+        oubliette_say_helper "$_oubliette_said"
         # 3 is the helper's CANNOT_MAP: the passphrase was right and this initramfs
         # cannot map the container -- no cryptsetup, as in Fedora's live initrd and
         # Debian's. Asking again would spend another Argon2id derivation on the same
         # answer, and the helper has already said why on stderr, so the loop stops.
         if [ "$_oubliette_status" = 3 ]; then
             unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try \
-                _oubliette_status
+                _oubliette_status _oubliette_said
             return 1
         fi
         _oubliette_try=$((_oubliette_try + 1))
     done
 
     unset _oubliette_conf _oubliette_mapper _oubliette_helper _oubliette_try \
-        _oubliette_status
+        _oubliette_status _oubliette_said
     return 1
 }
 
