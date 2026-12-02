@@ -307,6 +307,26 @@ impl Scratch {
     }
 }
 
+/// Whether the tests that need root -- and, as root, the tools such a test uses --
+/// must run rather than skip: `OUBLIETTE_REQUIRE_PRIVILEGED=1`, and this process is
+/// root.
+///
+/// Two refusal tests skip where they cannot do their work: a directory owned by
+/// someone else can only be made as root, and boot-install's ESP probe needs mtools.
+/// The one CI job that runs unit tests has neither, so both skipped there on every run
+/// and a change that removed either refusal stayed green. The workflow runs them again
+/// as root with this set, where a skip is a failure. Only as root: the flag is
+/// exported for every check scripts/ci.sh runs, and an unprivileged run of the unit
+/// tests should still skip them rather than fail.
+#[doc(hidden)]
+pub fn privileged_tests_required() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::env::var("OUBLIETTE_REQUIRE_PRIVILEGED").as_deref() == Ok("1")
+        && std::fs::metadata("/proc/self")
+            .map(|m| m.uid() == 0)
+            .unwrap_or(false)
+}
+
 /// Reduce an arbitrary tag to a single safe path component.
 ///
 /// Only `[A-Za-z0-9_-]` survives; everything else becomes `_`. Notably that includes
@@ -609,6 +629,11 @@ mod tests {
             .unwrap_or(false);
         if !chowned.map(|s| s.success()).unwrap_or(false) || !is_theirs {
             let _ = std::fs::remove_dir_all(&base);
+            assert!(
+                !privileged_tests_required(),
+                "OUBLIETTE_REQUIRE_PRIVILEGED=1 and this is root, but a directory could \
+                 not be given to another user"
+            );
             return;
         }
 

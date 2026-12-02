@@ -79,7 +79,7 @@ IMAGE_BUILT=no
 REQUIRE_FLAGS="OUBLIETTE_REQUIRE_CRYPTSETUP OUBLIETTE_REQUIRE_E2E \
 OUBLIETTE_REQUIRE_XORRISO OUBLIETTE_REQUIRE_GRUB OUBLIETTE_REQUIRE_QEMU \
 OUBLIETTE_REQUIRE_IMAGE OUBLIETTE_REQUIRE_EXFAT OUBLIETTE_REQUIRE_NODE \
-OUBLIETTE_REQUIRE_REPRODUCIBLE OUBLIETTE_KEEP_WORK"
+OUBLIETTE_REQUIRE_REPRODUCIBLE OUBLIETTE_KEEP_WORK OUBLIETTE_REQUIRE_PRIVILEGED"
 
 # --- output ---------------------------------------------------------------------------
 
@@ -301,7 +301,7 @@ fi
 
 NO_CARGO=''; NO_PYTHON=''; NO_SHELLCHECK=''; NO_DENY=''; NO_NODE=''
 NO_GRUB=''; NO_XORRISO=''; NO_CRYPTSETUP=''; NO_QEMU=''; NO_MUSL=''; NO_MMDEBSTRAP=''
-NO_ROOT=''; NO_LOOP=''; NO_DM=''; NO_EXFAT=''
+NO_ROOT=''; NO_LOOP=''; NO_DM=''; NO_EXFAT=''; NO_MTOOLS=''
 
 if [ "$MODE" != "manifest" ]; then
     have cargo || NO_CARGO='cargo'
@@ -315,6 +315,7 @@ if [ "$MODE" != "manifest" ]; then
     { have qemu-system-x86_64 && have_ovmf; } || NO_QEMU='qemu-system-x86_64 and OVMF'
     have_musl_target || NO_MUSL='the x86_64-unknown-linux-musl target'
     have mmdebstrap || NO_MMDEBSTRAP='mmdebstrap'
+    have mtype || NO_MTOOLS='mtools'
 
     { is_root || have sudo; } || NO_ROOT='root or sudo'
     NO_LOOP="$NO_ROOT"
@@ -423,6 +424,15 @@ run_check 'build the loop-device suite' "$NO_CARGO" \
     cargo test -p oubliette-cli --test end_to_end --no-run
 run_check 'Ctrl-C at a passphrase prompt gives the terminal back' "${NO_CARGO:-$NO_PYTHON}" \
     python3 -I tests/prompt_ctrl_c.py target/debug/oubliette
+run_check 'build the unit tests the next check runs as root' "$NO_CARGO" \
+    cargo test -p oubliette-cli --lib --bins --no-run
+# The two refusal tests the unit-test check above skips without root or mtools, run
+# where they cannot skip: OUBLIETTE_REQUIRE_PRIVILEGED, exported with the rest, makes
+# a skip a failure as root.
+run_check 'the unit tests that need root and mtools' "${NO_CARGO:-${NO_ROOT:-$NO_MTOOLS}}" \
+    as_root cargo test -p oubliette-cli --lib --bins -- \
+    boot_install_refuses_a_disk_that_was_not_provisioned_unless_yes \
+    a_scratch_directory_someone_else_owns_is_refused
 # The initramfs archive suite reads its archive through this example. The suite builds
 # it itself when it runs here, but on the host --with-dm-vm exists for, the suite is
 # skipped for want of device-mapper and the machine has no cargo, so the harness found

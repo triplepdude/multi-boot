@@ -2603,6 +2603,10 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status();
         if probe.is_err() {
+            assert!(
+                !oubliette_cli::scratch::privileged_tests_required(),
+                "OUBLIETTE_REQUIRE_PRIVILEGED=1 and this is root, but mtype is not installed"
+            );
             eprintln!("mtype is not installed; the decision itself is tested in boot.rs");
             return;
         }

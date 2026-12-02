@@ -164,6 +164,18 @@ jobs:
         # On a pseudo-terminal, because only a real terminal shows what the prompt's
         # stty calls leave behind. Needs no root, and runs before the steps that do.
         run: python3 -I tests/prompt_ctrl_c.py target/debug/oubliette
+      - name: build the unit tests the next step runs as root
+        # Compiled as the runner, for the reason above.
+        run: cargo test -p oubliette-cli --lib --bins --no-run
+      - name: the unit tests that need root and mtools
+        # Two refusal tests skip where they cannot do their work -- boot-install's
+        # probe of an ESP needs mtools, and a directory owned by another user can only
+        # be made as root -- and the check job, the only one that runs unit tests, has
+        # neither: both skipped on every run, and taking either refusal out stayed
+        # green. Here, as root and with this flag, a skip is a failure.
+        env:
+          OUBLIETTE_REQUIRE_PRIVILEGED: "1"
+        run: ./scripts/as-root.sh cargo test -p oubliette-cli --lib --bins -- boot_install_refuses_a_disk_that_was_not_provisioned_unless_yes a_scratch_directory_someone_else_owns_is_refused
       - name: end to end on a loop device
         # Needs root for losetup and sgdisk. Every elevation in this workflow goes
         # through scripts/as-root.sh, which carries PATH, the runner's rustup and cargo
