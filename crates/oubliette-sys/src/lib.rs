@@ -1233,11 +1233,14 @@ impl<R: Runner> Sys<R> {
 
     /// Mount `device` at `mountpoint`.
     ///
-    /// Only ever the exFAT payload: the graphical installer mounts it to copy the
-    /// images on, and the command-line tool's `copy-images`, `status` and `unlock` to
-    /// write or read it. Provisioning itself writes the ESP with mtools instead, so
-    /// that it needs no mount and no FAT driver on whatever host it runs on; but
-    /// copying multi-gigabyte images onto the payload has no mount-free equivalent.
+    /// Two kinds of filesystem come through here. The exFAT payload: the graphical
+    /// installer mounts it to copy the images on, and the command-line tool's
+    /// `copy-images`, `status` and `unlock` to write or read it. And, during
+    /// provisioning, the ext4 filesystem inside each container, through its mapping,
+    /// while its persistence layout is written. The ESP is not: provisioning writes it
+    /// with mtools, so that it needs no mount and no FAT driver on whatever host it
+    /// runs on; copying multi-gigabyte images onto the payload has no mount-free
+    /// equivalent.
     pub fn mount(
         &mut self,
         device: &Path,

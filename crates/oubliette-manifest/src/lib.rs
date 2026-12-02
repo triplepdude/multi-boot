@@ -181,10 +181,10 @@ pub struct ContainerSpec {
     /// promised, and of nothing.
     ///
     /// So such an entry names the container it opens and has no volume of its own: it
-    /// contributes no bytes to the layout and gets no extent. Provisioning gives the
-    /// named container's header a second keyslot for this passphrase and seals a copy
-    /// of that header, carrying only this keyslot, into this entry's vault slot. A
-    /// container can have at most one, because the header carries two keyslots.
+    /// contributes no bytes to the layout and gets no extent. Provisioning formats a
+    /// second LUKS2 header for this passphrase from the named container's volume key,
+    /// and seals that header into this entry's vault slot. A container can have at
+    /// most one: provisioning makes one second header per volume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opens: Option<String>,
 }
@@ -618,11 +618,11 @@ pub enum ManifestError {
     },
     /// Two entries named the same volume as the one they open.
     #[error(
-        "containers '{a}' and '{b}' both open '{target}'. A detached LUKS2 header here \
-         carries two keyslots -- the volume's own passphrase and one second passphrase \
-         -- so only one of these is provisioned, and the other would be asked for, \
-         typed, and then never sealed into any vault slot: a passphrase that opens \
-         nothing. Give each volume at most one duress or read-only entry."
+        "containers '{a}' and '{b}' both open '{target}'. Provisioning makes a volume \
+         one second header -- the volume's own passphrase has the first -- so only one \
+         of these is provisioned, and the other would be asked for, typed, and then \
+         never sealed into any vault slot: a passphrase that opens nothing. Give each \
+         volume at most one duress or read-only entry."
     )]
     TwoEntriesForOneVolume {
         /// The first entry.
@@ -1059,8 +1059,8 @@ impl Recipe {
             match (&c.opens, c.role) {
                 // The two roles that are a second passphrase for a volume another
                 // container owns: `duress` for the decoy, and `read-only` for any
-                // volume. Both get a keyslot on that container's header and a copy of
-                // it, carrying only their own keyslot, in their own vault slot.
+                // volume. Both get a header of their own, formatted from that
+                // container's volume key, in their own vault slot.
                 (Some(target), RoleSpec::Duress | RoleSpec::ReadOnly) => {
                     if target == &c.name {
                         return Err(ManifestError::OpensItself(c.name.clone()));
@@ -1098,11 +1098,11 @@ impl Recipe {
                             role: t.role.as_str(),
                         });
                     }
-                    // One second passphrase per target. A detached header here carries
-                    // two keyslots, and `provision::run` collects these into a map keyed
-                    // by the target, so a second entry for the same volume replaced the
-                    // first: its passphrase was demanded and consumed and then sealed
-                    // into nothing, leaving a passphrase that opens no slot.
+                    // One second passphrase per target. `provision::run` makes one
+                    // second header per volume, collecting these into a map keyed by the
+                    // target, so a second entry for the same volume replaced the first:
+                    // its passphrase was demanded and consumed and then sealed into
+                    // nothing, leaving a passphrase that opens no slot.
                     if let Some(first) = claimed.insert(target.as_str(), c.name.as_str()) {
                         return Err(ManifestError::TwoEntriesForOneVolume {
                             a: first.to_string(),
@@ -1674,9 +1674,9 @@ mod tests {
          * so `opens = "real"` validated.
          *
          * What it then provisions: `provision::run` keys its duress map by the target
-         * name, so the duress passphrase is added as a second keyslot on the REAL
-         * volume's LUKS2 header, and the real volume's extent is sealed into the duress
-         * vault slot. Surrendering that passphrase under coercion opens the real volume
+         * name, so the duress passphrase gets a header formatted from the REAL volume's
+         * key, and the real volume's extent is sealed into the duress vault slot.
+         * Surrendering that passphrase under coercion opens the real volume
          * read-write, and the duress scrub erases every other slot -- the real
          * passphrase's and the decoy's. The decoy that was supposed to open is the one
          * destroyed.
@@ -1930,8 +1930,8 @@ mod tests {
 
     #[test]
     fn one_volume_cannot_carry_two_second_passphrases() {
-        // A detached header here has two keyslots: the volume's own passphrase and one
-        // second passphrase. `provision::run` keys these by target, so a second entry
+        // A volume gets one second header, beside its own passphrase's.
+        // `provision::run` keys these by target, so a second entry
         // for the same volume replaced the first -- its passphrase demanded at the
         // prompt, consumed, and then sealed into nothing.
         let mut r = three_role_recipe();
