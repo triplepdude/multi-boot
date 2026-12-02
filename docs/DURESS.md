@@ -128,6 +128,16 @@ accepted the writes. On USB flash it does not mean the previous bytes are gone â
 flash translation layer writes out of place and may retain them, which is the limitation
 no host-side code can fix.
 
+**What the output does not hide: the write itself.** The screen is the same, and the
+work done before the write is the same, but only a duress unlock writes anything: the
+whole 16 MiB vault, `fsync`'d, before the volume opens. On a slow stick that is a pause
+a normal or decoy unlock never has, and a stick with an activity light shows it, as does
+anything recording the device's I/O. Someone who has watched the same stick open with
+the same passphrase before, or who knows what to look for, can tell. Making every unlock
+write the vault back would close that, at the cost of a 16 MiB write on every boot and
+an unlock that fails, or behaves differently, on a write-protected stick; this does not
+do it.
+
 ### How one volume has two passphrases
 
 A duress passphrase is not a volume. It is a second passphrase for the decoy, and that
