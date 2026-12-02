@@ -32,10 +32,15 @@ RestartSec=2
 StateDirectory=oubliette
 
 # Hardening that does not get in the way of its actual job. It must keep CAP_SYS_ADMIN
-# to mount, and raw block device access, so most of the usual confinement is moot —
-# but there is no reason for it to see other users' home directories or to be able to
-# reach the network.
-ProtectHome=yes
+# to mount, and raw block device access, so most of the usual confinement is moot.
+#
+# Home directories read-only rather than hidden. `yes` mounted an empty directory over
+# /root and /home in its namespace, and the Alt+F2 shell INSTALLING.md sends people to
+# is root's, at home in /root: an image downloaded there, or a disk mounted under it,
+# was reported to the page as "No such file or directory" while it sat in plain view of
+# the person typing its path. Reading an image from there is the job; writing there is
+# not, and read-only keeps it from that.
+ProtectHome=read-only
 PrivateNetwork=no
 NoNewPrivileges=no
 ProtectKernelLogs=no
