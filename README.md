@@ -1,4 +1,4 @@
-# multi-boot
+# multi-boot - Work in progress, currently not functional
 
 A multi-boot USB tool with encrypted, multi-container persistence, a duress
 passphrase, and portability of one encrypted workload across many x86_64 machines.
